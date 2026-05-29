@@ -1,3 +1,7 @@
+# Project .claude/ is a git worktree of the dot-claude repo
+# (branch project/cc-session-scribe) — tracked there, not in this repo.
+.claude/
+
 # macOS
 .DS_Store
 
