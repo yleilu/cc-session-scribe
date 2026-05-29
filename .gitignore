@@ -1,0 +1,13 @@
+# macOS
+.DS_Store
+
+# Editor
+*.swp
+*~
+
+# Runtime state (lives in $HOME, never committed — listed here as a guard
+# in case someone runs the scripts from inside the repo dir)
+.cc-session-scribe.json
+.cc-session-scribe.log
+.cc-session-scribe-locks/
+*.broken.*
