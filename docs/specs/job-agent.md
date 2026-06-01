@@ -177,9 +177,10 @@ spend. One of these forms:
 
 - `<n>msg` — after `n` new transcript messages (user/assistant turns counted since this
   job's last scribe run). e.g. `5msg`.
-- `<n>m` / `<n>h` — at most once per that interval (minutes / hours). e.g. `30m`, `2h`.
+- `<n>m` / `<n>h` — at most once per that interval (minutes / hours), measured **since this
+  job's last scribe run** (not a wall-clock bucket). e.g. `30m`, `2h`.
 - `<n>msg | <interval>` — fire when **either** is reached, whichever comes first. e.g.
-  `5msg | 30m`.
+  `5msg | 30m` → fires at 5 new messages *or* 30 min since the last run.
 
 `|` (OR) is the only combinator; no other units or forms in v1.
 
@@ -310,7 +311,7 @@ multi+helper), the three acts (create / modify-in-project / modify-global), and 
 locations (the store, the project's own tree, a global sensitive dir). Not exercised:
 `allow-bash` and single-phase jobs.
 
-## Open questions
+## Resolved decisions & VM-verified facts
 
 **Verified on the VM (CC v2.1.145–.149):**
 - **V1 — custom frontmatter keys tolerated.** A normal agent file carrying `cc-session-scribe`
@@ -330,9 +331,10 @@ locations (the store, the project's own tree, a global sensitive dir). Not exerc
   `acceptEdits` auto-approves in-dir writes (no prompt) and never executes out-of-dir writes;
   an `Agent`-tool helper **inherits** the dir scope. Two separate guarantees: the
   **no-out-of-dir-write** block holds in *both* modes; the **no-stall** property holds only
-  **headless** — in **interactive** an out-of-dir write raises a permission prompt, so the
-  send-keys driver must auto-deny it (a not-yet-built component), else the worker stalls
-  (the write still never happens).
+  **headless** — in **interactive** an out-of-default write raises a permission prompt, which
+  the send-keys driver resolves (grant-if-allowlisted via `/add-dir`, else deny — see
+  *Write-scope → Granting via the interactive relay*); until that driver is built such a write
+  stalls the worker (the write still never happens).
 
 **Spawn mechanism — DECIDED (interactive `claude --agent`, spike-confirmed):**
 Entry workers launch as **interactive `claude --agent <worker>` in tmux, driven by
