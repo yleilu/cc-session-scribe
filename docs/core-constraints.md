@@ -39,17 +39,19 @@ as a job-agent. The framework owns only the arrows: **trigger, gate, dispatch, p
 A Dream **act** is whatever the job does with its analysis — writing a report is one
 kind of act, alongside updating a doc, proposing a change, and so on.
 
+A job may participate in **one or both** pipelines — scribe-only, dream-only, or both. The
+framework imposes no requirement to use both.
+
 ## What the framework provides — and nothing more
 
 1. **Job structure + example jobs** — the shape of a job and the two pipelines, plus
    starter jobs the user copies and edits (not framework-owned workflow logic).
 2. **Frontmatter API** — the knobs a job declares: scribe frequency, dream frequency,
-   model, and the like.
+   and the like. (`model` is the agent's own native Claude Code field, not a framework key.)
 3. **Job creation / verification skill** — helps the user author a valid job and
    validates it.
 4. **Hooks + scripts** — the glue that runs the pipelines (trigger, gate, dispatch,
-   persist), including the optional **review-before-live gate** for jobs that change
-   sensitive things.
+   persist).
 
 Four provisions. Anything outside them is not the framework's job.
 
@@ -68,14 +70,33 @@ Question — and justify or reject — anything that:
 
 ## Safety constraint
 
-Safety guarantees must be enforced by the framework's **glue and the permission/tools
-model — never by instructions in a job's text** — so user-authored (or user-overridden)
-behavior cannot weaken them. *How* that's done is a design decision; *that* it's
-structural is the constraint.
+Safety guarantees are enforced by the framework's **glue and the permission/tools model —
+never by instructions in a job's text** — so user-authored behavior can't weaken them
+through prose. This structural envelope is the **default**; a user may lift it only by an
+**explicit, declarative, `job-verify`-flagged opt-in** (e.g. `allow-bash`), never by what a
+job's text says or does. *How* it's enforced is a design decision; *that* it's
+structural-by-default and lifted only by explicit opt-in is the constraint.
+
+## Interactive-only constraint (billing)
+
+The framework drives Claude Code **only in interactive mode** — a real TUI session (in
+tmux, fed via `send-keys`) — and **never** headless `claude -p` or the Agent SDK.
+
+From **2026-06-15**, Anthropic bills programmatic usage (`-p` / SDK) against a small,
+capped monthly *Agent-SDK credit* at API rates, **separate from the subscription**;
+interactive sessions keep drawing on the subscription. Because the framework spawns many
+sessions, headless mode would exhaust that credit fast. Helper agents spawned *within* an
+interactive session (via the Agent tool) stay on the interactive side.
+
+> **Accepted-risk assumption (monitor):** that an automated tmux + `send-keys` session
+> bills as *interactive*. Mechanically it is a TUI session (indistinguishable from human
+> keystrokes), but the policy wording says "human at the terminal." Verify against the
+> usage dashboard after 2026-06-15; if it ever bills as programmatic, the cost model must
+> be revisited.
 
 ## Where design decisions live
 
-*How* these constraints are met — orchestration, dispatch, session lifecycle, the git
-review path — belongs in `core.md` (and `design-legacy.md`), **not here.** Keeping
-mechanism out of the charter is what lets it stay a stable north star as the design
-evolves.
+*How* these constraints are met — the job-agent contract, the scribe/dream mechanism,
+session lifecycle, write-scope — belongs in the **spec docs** (`specs/job-agent.md`,
+`specs/scribe.md`, `specs/dream.md`), **not here**; `design-legacy.md` is superseded.
+Keeping mechanism out of the charter is what lets it stay a stable north star.

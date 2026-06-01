@@ -15,8 +15,9 @@ related:
 # cc-session-scribe — Core Design
 
 > **Scope.** This doc describes the **flow** and **what's expected in each phase** — nothing
-> more. Mechanism, structure, file layout, and dispatch detail are implementation
-> (`design-legacy.md`, pending reconciliation) and deliberately out of scope here. Governed by
+> more. Mechanism, structure, file layout, and dispatch detail live in the spec docs
+> (`specs/job-agent.md`, `specs/scribe.md`, `specs/dream.md`) and are deliberately out of
+> scope here. Governed by
 > [[cc-session-scribe/docs/core-constraints|the charter]].
 
 ## The flow
@@ -54,9 +55,10 @@ A job-agent is the user's program. It:
 
 1. may be a **single file** or a **multi-agent (folder) layout**;
 2. **describes a workflow**;
-3. includes **frontmatter** for parameters — scribe frequency, dream frequency / schedule,
-   model, and the like;
-4. its workflow covers **both phases**:
+3. includes **frontmatter** for the parameters the framework consumes — scribe frequency,
+   dream frequency / schedule, and the like (`model` is the agent's own native field);
+4. its workflow covers **one or both phases** (a job may be scribe-only, dream-only, or
+   both):
    - **Scribe phase** — how to analyze the transcript; how to output to a file.
    - **Dream phase** — how to analyze the scribe-output files; what to do with the result (the act — e.g. write a report, update a doc, propose a change).
 
@@ -75,6 +77,6 @@ A job-agent is the user's program. It:
 - Per job: analyze the scribe output accumulated since the last run, then **act** on it
   per the job's dream workflow.
 - **An act is whatever the job decides** — writing a report, updating a doc, proposing a
-  change. A report is one kind of act, not a required separate output.
-- By default acts just write files; a review-before-live path is available for jobs that
-  change sensitive things.
+  change. A report is one kind of act, not a required separate output. *How* an act is
+  persisted or reviewed (e.g. any git handling) is the job's design, specified in the
+  scribe/dream specs — not here.

@@ -36,7 +36,7 @@ no-op gate → heartbeat log); install/verify steps.
 **Exit criteria.** On the VM: enabling the plugin makes the Stop hook fire on a session
 and write a heartbeat to the log; disabling stops it.
 
-**Spec.** _to be written._
+**Spec.** [[cc-session-scribe/docs/specs/overview|specs/overview]]
 **Status.** `planned`
 
 ---
@@ -61,7 +61,7 @@ each job's session **resumes warm** across turns (fast, not a cold boot); trivia
 are skipped by the gate; jobs don't observe or interfere with each other; a deliberately
 invalid job is skipped with a logged reason; an idle session is reaped.
 
-**Spec.** _to be written._
+**Spec.** [[cc-session-scribe/docs/specs/scribe|specs/scribe]]
 **Status.** `planned`
 
 ---
@@ -82,7 +82,7 @@ the watermark, the job acts (e.g. writes a report), and the watermark advances o
 success; an opt-in sensitive job leaves a review branch for manual merge; a crash leaves
 the window un-advanced (re-processed next cycle), nothing on the live checkout.
 
-**Spec.** _to be written._
+**Spec.** [[cc-session-scribe/docs/specs/dream|specs/dream]]
 **Status.** `planned`
 
 ---
@@ -99,7 +99,7 @@ verify; migration steps off the live M1 `session-scribe`.
 **Exit criteria.** A new user authors a working job from the skill + an example; install
 and verify are documented and validated on the VM; migration is rehearsed.
 
-**Spec.** _to be written._
+**Spec.** [[cc-session-scribe/docs/specs/distribution|specs/distribution]]
 **Status.** `planned`
 
 ---
