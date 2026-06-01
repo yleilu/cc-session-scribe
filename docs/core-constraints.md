@@ -8,13 +8,12 @@ tags:
 type: spec
 related:
   - "[[cc-session-scribe/docs/core]]"
-  - "[[cc-session-scribe/docs/design-legacy]]"
 ---
 
 # cc-session-scribe — Core Constraints (Charter)
 
-This is the **governing document**. Every other design (`core.md`, and the superseded
-`design-legacy.md`) and every implementation decision is subordinate to it. When a
+This is the **governing document**. Every other design (`core.md`, the `specs/` docs)
+and every implementation decision is subordinate to it. When a
 proposal and this charter disagree, the charter wins — or the charter is changed
 deliberately, first.
 
@@ -98,5 +97,5 @@ interactive session (via the Agent tool) stay on the interactive side.
 
 *How* these constraints are met — the job-agent contract, the scribe/dream mechanism,
 session lifecycle, write-scope — belongs in the **spec docs** (`specs/job-agent.md`,
-`specs/scribe.md`, `specs/dream.md`), **not here**; `design-legacy.md` is superseded.
+`specs/scribe.md`, `specs/dream.md`), **not here**.
 Keeping mechanism out of the charter is what lets it stay a stable north star.

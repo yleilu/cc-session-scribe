@@ -14,8 +14,8 @@ agents orchestrate; you define the jobs.
 
 > **Status: early development.** The observation half (the "scribe" phase) is
 > proven and running. The plugin packaging and the daily "dream" phase are under
-> construction. See [`docs/design.md`](docs/design.md) for the full design and
-> current milestone state.
+> construction. See [`docs/core.md`](docs/core.md) and the [`docs/specs/`](docs/specs/)
+> set for the full design, and [`docs/milestones.md`](docs/milestones.md) for milestone state.
 
 ## How it works
 
@@ -55,8 +55,9 @@ metered API billing.
 
 ## Installation
 
-> Install instructions land once plugin packaging (M1a) is complete. See
-> [`docs/design.md`](docs/design.md) → *Permissions setup* and *Migration*.
+> Install instructions land once plugin packaging (M0) is complete. See
+> [`docs/specs/distribution.md`](docs/specs/distribution.md) (install & migration) and
+> [`docs/specs/job-agent.md`](docs/specs/job-agent.md) (write-scope).
 
 ## License
 

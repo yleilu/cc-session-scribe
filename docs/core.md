@@ -9,7 +9,6 @@ tags:
 type: spec
 related:
   - "[[cc-session-scribe/docs/core-constraints]]"
-  - "[[cc-session-scribe/docs/design-legacy]]"
 ---
 
 # cc-session-scribe — Core Design

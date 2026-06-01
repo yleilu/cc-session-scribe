@@ -111,6 +111,3 @@ and verify are documented and validated on the VM; migration is rehearsed.
 - **Every milestone is charter-checked.** Before adding a milestone's spec, run it through
   the charter's test (does it keep detail user-owned, avoid a third pipeline, stay within
   the four provisions, keep jobs independent, keep permissions minimal?).
-- **`design-legacy.md`** holds prior detailed mechanism (permissions syntax, scheduling
-  math, safety, test matrix) worth mining when writing M1/M2 specs — but reconcile it to
-  the current core first; where they disagree, core wins.
