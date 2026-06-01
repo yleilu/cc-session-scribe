@@ -41,7 +41,7 @@ output (the framework imposes no file layout — see Output).
 
 ## Diff & gate
 
-- **Cursor:** the registry holds a per-observed-session transcript cursor. Each dispatch
+- **Cursor:** the `cursors` file holds a per-`(session, job)` transcript cursor. Each dispatch
   reads the new content since the cursor (≤ ~2 KB cap), then advances it.
 - **Gate:** per-job `scribe-cadence` (default `5msg`; grammar + cost stance in job-agent).
   Below threshold → skip (cheap, no worker touched). The diff is computed **once per
@@ -63,13 +63,16 @@ output (the framework imposes no file layout — see Output).
   (job-agent → Write-scope).
 - **Spawn / resume:** first qualifying signal spawns the job's scribe worker as an
   **interactive `claude --agent`** in the `cc-session-scribe` tmux session (one window per
-  pair), scoped with the default dirs (the store partition `<store>/<job>/<project>/<session>/`
-  + the session's project dir), `--disallowed-tools "Bash"`, and the marker env (all per the
-  job-agent spawn mechanism). Subsequent turns **resume** the same session (cache-hot) and
-  `send-keys` the diff — so each turn sends only the small diff.
-- **Registry** (`~/.cc-session-scribe.json`): per observed session → `cursor`,
-  `last_event_ts`, `project`; per (session, job) → the resumable session id + tmux window.
-  Atomic updates, per-key `mkdir` locks (`~/.cc-session-scribe-locks/`) — proven M1 forms,
+  pair, **named deterministically** `<job>-<session-hash>`), scoped with the default dirs (the
+  store partition `<store>/<job>/<project>/<session>/` + the session's project dir),
+  `--disallowed-tools "Bash"`, and the marker env (all per the job-agent spawn mechanism).
+  Subsequent turns find that warm window **by its deterministic name** and `send-keys` the diff
+  (cache-hot) — so each turn sends only the small diff, and **no worker→window map is stored**
+  (the live tmux server is the map).
+- **State** (`~/.cc-session-scribe/cursors`, TSV): one line per `(session, job)` → `cursor` +
+  `last-run-ts` — the only persisted scribe state. `project` is re-derived from cwd each
+  dispatch; the worker's window is found by deterministic name; job definitions are re-scanned.
+  Atomic line rewrites under per-key `mkdir` locks (`~/.cc-session-scribe/locks/`) —
   BSD/bash-3.2 safe.
 - **Driving (shared by dream):** the dispatcher `send-keys` the phase + diff into the
   session and watches the pane. On an **out-of-default write prompt** it consults the job's
@@ -78,7 +81,7 @@ output (the framework imposes no file layout — see Output).
   worker never stalls and write-scope still holds (job-agent → *Granting via the interactive
   relay*). It must distinguish the permission dialog from the ready prompt (cf. the
   trust-dialog gotcha in `.claude/CLAUDE.md`).
-- **Lifecycle:** `recycle.sh` kills windows idle ≥ 12 h, prunes registry entries idle ≥ 7 d,
+- **Lifecycle:** `recycle.sh` kills windows idle ≥ 12 h, prunes cursor lines idle ≥ 7 d,
   sweeps stale temp/locks. Reaping is safe — the next qualifying signal re-spawns cold and
   resumes from the cursor.
 

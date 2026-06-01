@@ -1,0 +1,168 @@
+---
+title: cc-session-scribe Spec — Overview
+created: 2026-05-30T22:33:14+08:00
+tags:
+  - spec
+  - cc-session-scribe
+  - overview
+type: spec
+related:
+  - "[[cc-session-scribe/docs/core]]"
+  - "[[cc-session-scribe/docs/core-constraints]]"
+  - "[[cc-session-scribe/docs/specs/job-agent]]"
+  - "[[cc-session-scribe/docs/specs/scribe]]"
+  - "[[cc-session-scribe/docs/specs/dream]]"
+---
+
+# Spec — Overview
+
+> Status: `draft`. Implements [[cc-session-scribe/docs/core|the core design]]; governed by
+> [[cc-session-scribe/docs/core-constraints|the charter]]. This is the **implementation-level
+> map** — what the plugin *is as an artifact* (files, install, hook wiring, the bash glue,
+> runtime state). Phase mechanics live in
+> [[cc-session-scribe/docs/specs/job-agent|job-agent]] /
+> [[cc-session-scribe/docs/specs/scribe|scribe]] / [[cc-session-scribe/docs/specs/dream|dream]]
+> and are **referenced, not restated**.
+
+## Summary
+
+The plugin is a **thin bash layer + warm per-job interactive `claude` sessions** that run the
+two pipelines. It ships only glue and authoring aids — the **workers are the user's
+job-agents** in `~/.claude/agents/`, never framework-owned. Concretely it ships:
+
+- a **`Stop` hook** (the scribe trigger) and a **launchd timer** (the dream trigger);
+- the **bash glue** under `scripts/` (the four arrows: trigger → gate → dispatch → persist);
+- a **`job-author` agent** + **`job-author` skill** (with example jobs bundled in the skill)
+  to author and verify a job;
+- these design docs.
+
+Everything job-specific — what to observe, where to write, how to analyze, what to act on — is
+in the user's job-agent. The framework owns only the arrows. See
+[[cc-session-scribe/docs/core-constraints|the charter]].
+
+## Plugin file structure
+
+One concrete tree (recognized component dirs marked ⚙; everything else is plain shipped files
+reached via `${CLAUDE_PLUGIN_ROOT}`):
+
+```
+cc-session-scribe/
+  .claude-plugin/plugin.json              # manifest
+  hooks/hooks.json                     ⚙  # Stop hook → ${CLAUDE_PLUGIN_ROOT}/scripts/hook.sh
+  scripts/                                 # the GLUE (plain files; the hook invokes them)
+    lib.sh                                 # shared: plugin-root discovery, paths, state, locks
+    hook.sh                                # fast Stop front-end (self-exclusion; hand off)
+    hook-dispatcher.sh                     # backgrounded: diff → gate → route per job
+    spawn-worker.sh                        # spawn/resume interactive `claude --agent` in tmux
+    recycle.sh                             # reap idle windows, prune stale cursor lines, sweep locks
+    dream-trigger.sh                       # scheduled dream cycle (launchd target)
+  agents/
+    job-author.md                       ⚙  # the ONE framework agent; reads the job-author skill
+  skills/
+    job-author/                         ⚙  # authoring + verification guidance
+      SKILL.md
+      examples/                            # the 3 example jobs (templates — NOT registered)
+        daily-journal.md
+        doc-updater/{main,scribe,dream}.md
+        insight-observer/{main,scribe,dream,reviewer}.md
+  docs/                                    # this design-doc set
+```
+
+Why this shape (vs. a framework that owns workers):
+
+- **No framework worker agents.** Scribe/dream workers *are* the user's job-agents; reviewers
+  and reporters are a job's own helpers (job-agent → *Beyond the minimum*), not framework
+  machinery.
+- **Glue ships as plain files, not components.** Only `agents/`, `skills/`, `hooks/` (and a few
+  others) auto-load; `scripts/` is ordinary files the hook runs by path. (Verified against the
+  CC plugins reference.)
+- **Examples live inside the skill.** Placing them under `skills/job-author/examples/` keeps
+  them with the authoring guidance and — crucially — a non-`agents/` dir **does not register**
+  them as live agents. They are templates the user copies into `~/.claude/agents/`.
+- **No `commands/` yet.** Dream runs on its launchd schedule; a manual force-run command is a
+  later addition.
+
+## Install & enable
+
+- **Install** is via the Claude Code plugin system (a git-URL / marketplace plugin; exact CLI
+  is an open question — see below). A marketplace plugin is copied into the plugin cache at
+  **`~/.claude/plugins/cache/<plugin-id>/`**; a `--plugin-dir` install runs in place.
+- **`${CLAUDE_PLUGIN_ROOT}`** resolves to the plugin's install dir and is available to the hook
+  command, so `hooks.json` can invoke `${CLAUDE_PLUGIN_ROOT}/scripts/hook.sh`.
+- **Plugin-root discovery fallback (load-bearing).** The backgrounded dispatcher and the
+  spawned `claude` workers do **not** reliably inherit `${CLAUDE_PLUGIN_ROOT}`, so `lib.sh`
+  derives the root from its own path:
+  ```bash
+  SS_LIB_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+  SS_PLUGIN_ROOT="${SS_PLUGIN_ROOT:-$(dirname "$SS_LIB_DIR")}"
+  ```
+- **Dream scheduler setup.** The launchd timer that fires `dream-trigger.sh` must be
+  registered out-of-band (a plugin cannot auto-install a `LaunchAgent`). The setup step
+  (and whether the `job-author` agent or a small installer drives it) is an open detail below.
+
+## Hook wiring
+
+- `hooks/hooks.json` registers a **`Stop`** hook whose command runs
+  `${CLAUDE_PLUGIN_ROOT}/scripts/hook.sh`.
+- **`hook.sh` is the front-end:** fast (<100 ms), returns **exit 0** (never blocks the user's
+  turn — exit 2 would block, which we never want here), and hands off to a **backgrounded**
+  `hook-dispatcher.sh`.
+- **Self-exclusion (first line):** workers are spawned with `CC_SESSION_SCRIBE_WORKER=1`;
+  `hook.sh` exits immediately if that marker is set, so the framework's own sessions aren't
+  observed. (Safe because Task sub-agents fire `SubagentStop`, not `Stop` — job-agent V-notes.)
+- **cwd caveat:** a hook runs in the *user's* cwd, not the plugin root — hence every script
+  path goes through `${CLAUDE_PLUGIN_ROOT}` / `SS_PLUGIN_ROOT`, never a relative path.
+- Mechanism of the diff/gate/dispatch that follows is in
+  [[cc-session-scribe/docs/specs/scribe|scribe]].
+
+## Bash glue
+
+The shared `lib.sh` + five scripts implement the charter's four arrows. macOS bash 3.2,
+BSD-safe forms, `mkdir`-based locks (proven M1 forms — preserved, not reinvented).
+
+| script | arrow(s) | role |
+|---|---|---|
+| `lib.sh` | (shared) | plugin-root discovery; path/state constants; TSV-state + `mkdir`-lock helpers |
+| `hook.sh` | **trigger** | fast Stop front-end; self-exclusion; background hand-off |
+| `hook-dispatcher.sh` | **gate + dispatch** | compute transcript diff, apply per-job cadence gate, route to each due job's worker |
+| `spawn-worker.sh` | **dispatch** | spawn or resume the interactive `claude --agent` worker in the `cc-session-scribe` tmux session; `send-keys` the payload |
+| `dream-trigger.sh` | **trigger (dream)** | launchd-fired dream cycle: due-check, window, spawn dream workers |
+| `recycle.sh` | **persist (hygiene)** | reap idle tmux windows, prune stale cursor lines, sweep locks |
+
+"**Persist**" proper is split: the *worker* writes its output (the framework imposes no
+layout), and the framework tracks only the **cursor** (scribe) and **`committed_through`
+watermark** (dream). Details in [[cc-session-scribe/docs/specs/scribe|scribe]] /
+[[cc-session-scribe/docs/specs/dream|dream]].
+
+## Runtime state & paths
+
+The framework keeps **minimal, line-oriented state** — no JSON, and **job definitions are never
+persisted** (they're re-scanned from `~/.claude/agents/` each dispatch). Everything lives under
+**one directory**, `~/.cc-session-scribe/`, isolated from the user's still-live M1 system
+(`.claude/CLAUDE.md` → transform 2):
+
+| path | what |
+|---|---|
+| `~/.cc-session-scribe/cursors` | **scribe progress** — TSV, one line per `(session, job)`: `session  job  cursor  last-run-ts`. The non-derivable bit: where each job last read the transcript (for the next diff + the message-count gate) |
+| `~/.cc-session-scribe/watermarks` | **dream progress** — TSV, one line per `(unit, job)`: `unit  job  committed-through  last-run  status`. Advanced only on success (crash-safe, incremental) |
+| `~/.cc-session-scribe/locks/` | transient `mkdir`-based per-key locks (atomic line rewrites; BSD/bash-3.2 safe) |
+| `~/.cc-session-scribe/store/` | the **store** — scribe output, partitioned `<store>/<job>/<project>/<session>/` |
+| `~/.cc-session-scribe/log` | **debug log** — opt-in (off by default) |
+| tmux session `cc-session-scribe` | one window per warm `(session, job)` worker; the window is **named deterministically** (`<job>-<session-hash>`), so the live tmux server *is* the worker map — no stored worker ids |
+| `~/.claude/agents/` | the **user's job-agents** — re-scanned each dispatch for `cc-session-scribe`-tagged jobs (never persisted) |
+| `~/.claude/plugins/cache/<plugin-id>/` | the **installed plugin** (glue, `job-author` agent, skill + examples). Plugin agents register from here, *outside* `~/.claude/agents/`, so they're never mistaken for user jobs |
+
+**Deliberately *not* stored:** job definitions (re-scanned), the session's `project` (re-derived
+from cwd each dispatch), and the worker→window map (deterministic tmux naming). Only the two
+irreducible progress markers — `cursors` and `watermarks` — persist; everything else is derived
+or lives in the live tmux server.
+
+## Open questions
+
+- **Exact install CLI** — the precise plugin-install command for the target Claude Code
+  version (mechanism is a git-URL plugin install; pin the exact syntax when drafting
+  distribution and locking a target version).
+- **Dream-scheduler registration** — how the launchd `LaunchAgent` that fires
+  `dream-trigger.sh` gets installed on enable (a plugin can't auto-install one). Candidates:
+  the `job-author` agent walks the user through it, a small `bin/` installer, or a documented
+  manual step. Resolve when drafting distribution / M2.

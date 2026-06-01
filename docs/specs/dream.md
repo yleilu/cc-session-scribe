@@ -42,11 +42,12 @@ bash dispatcher finds due jobs, windows the new scribe output, and drives an int
   evaluate `dream-schedule` against the dream-state, and run if the schedule fires **and** the
   unit has new scribe output past its watermark. (The framework knows which projects are
   "dirty since last dream" because it routed their scribe diffs — it need not read the store.)
-  Sequential by default (`concurrency`); `/cc-session-scribe:dream [job]` force-runs.
-- **Dream-state** (`~/.cc-session-scribe-dream.json`): per **`(unit, job)`** — one row per
-  project (default), or a single row for a `global` job — →
-  `committed_through` (ISO watermark), `last_run`, `status` (`idle`/`running`), `started_at`.
-  Per-project rows advance **independently** (a crash on one project doesn't reprocess others).
+  Sequential by default (`concurrency`). (A manual force-run command is deferred — dream runs
+  only on its schedule for now.)
+- **State** (`~/.cc-session-scribe/watermarks`, TSV): one line per **`(unit, job)`** — one per
+  project (default), or a single line for a `global` job — `committed_through` (ISO watermark) +
+  `last_run` + `status` (`idle`/`running`). Per-project lines advance **independently** (a crash
+  on one project doesn't reprocess others). Atomic line rewrites under `mkdir` locks.
 
 ## Windowing & watermark
 
