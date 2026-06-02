@@ -30,7 +30,9 @@ The plugin is a **thin bash layer + warm per-job interactive `claude` sessions**
 two pipelines. It ships only glue and authoring aids — the **workers are the user's
 job-agents** in `~/.claude/agents/`, never framework-owned. Concretely it ships:
 
-- a **`Stop` hook** (the scribe trigger) and a **launchd timer** (the dream trigger);
+- a **`Stop` hook** (the scribe trigger) and the **dream trigger** `dream-trigger.sh` — the
+  platform-agnostic cycle entry point, fired by launchd on macOS (production) or invoked
+  directly on Linux / the test VM;
 - the **bash glue** under `scripts/` (the four arrows: trigger → gate → dispatch → persist);
 - a **`job-author` agent** + **`job-author` skill** (with example jobs bundled in the skill)
   to author and verify a job;
@@ -55,7 +57,7 @@ cc-session-scribe/
     hook-dispatcher.sh                     # backgrounded: diff → gate → route per job
     spawn-worker.sh                        # spawn/resume interactive `claude --agent` in tmux
     recycle.sh                             # reap idle windows, prune stale cursor lines, sweep locks
-    dream-trigger.sh                       # scheduled dream cycle (launchd target)
+    dream-trigger.sh                       # platform-agnostic dream cycle (launchd on Mac; run directly on Linux/VM)
   agents/
     job-author.md                       ⚙  # the ONE framework agent; reads the job-author skill
   skills/
@@ -79,8 +81,8 @@ Why this shape (vs. a framework that owns workers):
 - **Examples live inside the skill.** Placing them under `skills/job-author/examples/` keeps
   them with the authoring guidance and — crucially — a non-`agents/` dir **does not register**
   them as live agents. They are templates the user copies into `~/.claude/agents/`.
-- **No `commands/` yet.** Dream runs on its launchd schedule; a manual force-run command is a
-  later addition.
+- **No `commands/` yet.** Dream runs from `dream-trigger.sh` — fired by launchd on macOS or
+  invoked directly on Linux / the test VM; a manual force-run command is a later addition.
 
 ## Install & enable
 
@@ -96,9 +98,14 @@ Why this shape (vs. a framework that owns workers):
   SS_LIB_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
   SS_PLUGIN_ROOT="${SS_PLUGIN_ROOT:-$(dirname "$SS_LIB_DIR")}"
   ```
-- **Dream scheduler setup.** The launchd timer that fires `dream-trigger.sh` must be
-  registered out-of-band (a plugin cannot auto-install a `LaunchAgent`). The setup step
-  (and whether the `job-author` agent or a small installer drives it) is an open detail below.
+- **Dream scheduler setup.** `dream-trigger.sh` is the **platform-agnostic** cycle entry point
+  (due-check → window → spawn → watermark); the scheduler only has to invoke it. On macOS the
+  **launchd** timer is the production scheduler, and it must be registered out-of-band (a plugin
+  cannot auto-install a `LaunchAgent`). On Linux / the test VM there is no launchd: invoke
+  `dream-trigger.sh` **directly** (it *is* the "forced cycle"). A cross-platform installer
+  (launchd on Mac / systemd-timer or cron on Linux) is **deferred to M3 / distribution**; until
+  then the registration step (and whether the `job-author` agent or a small installer drives it)
+  is an open detail below.
 
 ## Hook wiring
 
@@ -126,8 +133,8 @@ BSD-safe forms, `mkdir`-based locks (proven M1 forms — preserved, not reinvent
 | `hook.sh` | **trigger** | fast Stop front-end; self-exclusion; background hand-off |
 | `hook-dispatcher.sh` | **gate + dispatch** | compute transcript diff, apply per-job cadence gate, route to each due job's worker |
 | `spawn-worker.sh` | **dispatch** | spawn or resume the interactive `claude --agent` worker in the `cc-session-scribe` tmux session; `send-keys` the payload |
-| `dream-trigger.sh` | **trigger (dream)** | launchd-fired dream cycle: due-check, window, spawn dream workers |
-| `recycle.sh` | **persist (hygiene)** | reap idle tmux windows, prune stale cursor lines, sweep locks |
+| `dream-trigger.sh` | **trigger (dream)** | platform-agnostic dream cycle (due-check → window → spawn → watermark); launchd-fired on macOS, run directly on Linux/VM |
+| `recycle.sh` | **persist (hygiene)** | reap idle tmux windows, prune store entries below the `committed_through` watermark + a safety-net age cap (scribe-only output is kept), prune stale cursor lines, sweep locks |
 
 "**Persist**" proper is split: the *worker* writes its output (the framework imposes no
 layout), and the framework tracks only the **cursor** (scribe) and **`committed_through`
@@ -143,12 +150,12 @@ persisted** (they're re-scanned from `~/.claude/agents/` each dispatch). Everyth
 
 | path | what |
 |---|---|
-| `~/.cc-session-scribe/cursors` | **scribe progress** — TSV, one line per `(session, job)`: `session  job  cursor  last-run-ts`. The non-derivable bit: where each job last read the transcript (for the next diff + the message-count gate) |
-| `~/.cc-session-scribe/watermarks` | **dream progress** — TSV, one line per `(unit, job)`: `unit  job  committed-through  last-run  status`. Advanced only on success (crash-safe, incremental) |
+| `~/.cc-session-scribe/cursors` | **scribe progress** — TSV, one line per `(session, job)`: `session  job  cursor  last-run-ts`. The non-derivable bit: where each job last read the transcript (for the next diff + the message-count gate). Advances **at dispatch** (not coupled to worker success) — **lossy by design** and **not crash-safe**; contrast the `watermarks` row |
+| `~/.cc-session-scribe/watermarks` | **dream progress** — TSV, one line per `(unit, job)`: `unit  job  committed_through  last_run  status`. Advanced only on success (crash-safe, incremental ledger) |
 | `~/.cc-session-scribe/locks/` | transient `mkdir`-based per-key locks (atomic line rewrites; BSD/bash-3.2 safe) |
-| `~/.cc-session-scribe/store/` | the **store** — scribe output, partitioned `<store>/<job>/<project>/<session>/` |
+| `~/.cc-session-scribe/store/` | the **store** — scribe output, partitioned `<store>/<job>/<project>/<session>/`. GC'd by `recycle.sh`: entries with mtime **below** the `(unit, job)` `committed_through` watermark are reclaimed (provably consumed by dream); scribe-only jobs (no dream → no watermark) **keep** their output; a safety-net age cap also prunes even-unconsumed output older than a long window (logged warning) |
 | `~/.cc-session-scribe/log` | **debug log** — opt-in (off by default) |
-| tmux session `cc-session-scribe` | one window per warm `(session, job)` worker; the window is **named deterministically** (`<job>-<session-hash>`), so the live tmux server *is* the worker map — no stored worker ids |
+| tmux session `cc-session-scribe` | one window per warm `(session, job)` worker; the window is **named deterministically** — see [[cc-session-scribe/docs/specs/scribe#Per-(session × job) warm workers|scribe's window-name definition]] — so the live tmux server *is* the worker map, no stored worker ids |
 | `~/.claude/agents/` | the **user's job-agents** — re-scanned each dispatch for `cc-session-scribe`-tagged jobs (never persisted) |
 | `~/.claude/plugins/cache/<plugin-id>/` | the **installed plugin** (glue, `job-author` agent, skill + examples). Plugin agents register from here, *outside* `~/.claude/agents/`, so they're never mistaken for user jobs |
 
@@ -162,7 +169,10 @@ or lives in the live tmux server.
 - **Exact install CLI** — the precise plugin-install command for the target Claude Code
   version (mechanism is a git-URL plugin install; pin the exact syntax when drafting
   distribution and locking a target version).
-- **Dream-scheduler registration** — how the launchd `LaunchAgent` that fires
-  `dream-trigger.sh` gets installed on enable (a plugin can't auto-install one). Candidates:
-  the `job-author` agent walks the user through it, a small `bin/` installer, or a documented
-  manual step. Resolve when drafting distribution / M2.
+- **Dream-scheduler registration** — how the platform scheduler that fires the agnostic
+  `dream-trigger.sh` gets installed on enable (a plugin can't auto-install one). On macOS this
+  is a launchd `LaunchAgent`; on Linux a systemd-timer or cron entry; on the test VM there is no
+  installer at all — `dream-trigger.sh` is invoked directly. A cross-platform installer is
+  **deferred to M3 / distribution**. Candidates for it: the `job-author` agent walks the user
+  through it, a small `bin/` installer, or a documented manual step. Resolve when drafting
+  distribution / M2–M3.

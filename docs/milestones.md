@@ -44,22 +44,32 @@ and write a heartbeat to the log; disabling stops it.
 ## M1 — Scribe (multi-job)
 
 **Goal.** The scribe pipeline end-to-end for **multiple** jobs: `hook → gate → bash
-discovers job specs → routes the diff to N warm per-job sessions (spec injected, resumed
-across turns) → each writes its file, isolated`. Ports the proven session-scribe
-worker-driving (`send-keys` the diff into a resumable session) into the plugin's
-multi-job model — going multi-job directly, no single-job intermediate.
+discovers job specs → routes the diff to N warm per-job sessions (each a claude --agent
+warm session, resumed across turns) → each writes its file, isolated`. Ports the proven
+session-scribe worker-driving (`send-keys` the diff into a resumable session) into the
+plugin's multi-job model — going multi-job directly, no single-job intermediate.
 
 **In scope.** Diff computation (cursor); the message-count gate; job discovery
 (identification tag); single-file and folder job layouts; scribe-side frontmatter API
-(cadence/model); spawning a session with a job spec body injected and **resuming** it
-across turns (warm/cache-hot); the session registry + lifecycle reap (idle kill / prune);
+(cadence/model); spawning `claude --agent <worker>` (loads the registered agent) and
+resuming it across turns by send-keys'ing the phase + diff into the warm tmux window; the
+`cursors` TSV + deterministic tmux window naming ([[cc-session-scribe/docs/specs/scribe|the
+window name]] — `<job>-<first 8 hex chars of the session UUID>`, matched whole; the live
+tmux server is the worker map — no stored registry) + lifecycle reap (idle kill / prune);
 `job-verify` gate (skip/refuse invalid jobs, incl. the no-`Bash`-worker rule); per-job
 isolation.
 
 **Exit criteria.** On the VM: 2+ jobs each write their own file from a single dispatch;
 each job's session **resumes warm** across turns (fast, not a cold boot); trivial turns
 are skipped by the gate; jobs don't observe or interfere with each other; a deliberately
-invalid job is skipped with a logged reason; an idle session is reaped.
+invalid job is skipped with a logged reason; an idle session is reaped. Plus the riskiest
+permission code: (a) an out-of-allowlist write is **denied by the driver** (the only
+runtime permission job is to deny an off-script prompt) and the worker does **not** stall;
+(b) the `--disallowed-tools Bash` clamp holds even when the agent file's `tools:` lists
+Bash, and only `allow-bash: true` lifts it; (c) an in-allowlist `dirs` location (granted
+at spawn via `--add-dir`) is writable under `acceptEdits` (no prompt). Exercising (a)
+requires a scribe-phase `dirs` (or a synthetic-payload test) so M1 actually drives the
+allowlist deny path.
 
 **Spec.** [[cc-session-scribe/docs/specs/scribe|specs/scribe]]
 **Status.** `planned`
@@ -68,19 +78,27 @@ invalid job is skipped with a logged reason; an idle session is reaped.
 
 ## M2 — Dream
 
-**Goal.** The dream pipeline: `scheduled wake → due-check → spawn worker session over
-accumulated files → act`. Includes the bash-controlled review loop and the **opt-in**
-review-before-live (git) path for jobs that change sensitive things.
+**Goal.** The dream pipeline: `scheduled wake → due-check → window since the watermark →
+spawn a fresh dream-worker over that window within its allowlist → act`. The framework's
+job is scheduling, windowing, spawning within scope, and persisting what the worker writes
+— **no** framework git/worktree/commit/branch/merge and **no** framework review loop.
 
-**In scope.** The scheduler/dispatcher (per-job dream cadence + success watermark);
-windowing (entries since the watermark); the worker session over the window; "act"
-handling (write a report and/or other outputs); the optional review loop; the opt-in git
-review path (bash does worktree/commit, human merges — nothing auto-merges).
+**In scope.** The scheduler/dispatcher (`dream-trigger.sh`, the platform-agnostic cycle
+entry point — per-(unit, job) cadence + `committed_through` success watermark); windowing
+(entries since the watermark); spawning the **fresh** dream-worker (`claude --agent`) over
+the window with its `--add-dir` allowlist — the full allowlist (the store partition + the
+unit's project dir, unioned with the unit's `dirs`) is resolvable at spawn and **granted
+at spawn**, in-scope writes auto-approve under `acceptEdits` and the driver's only runtime
+job is to deny an out-of-allowlist prompt — plus the `--disallowed-tools Bash` clamp; and
+"act" = persisting what the worker writes within scope. Any reviewer, review-rounds, or
+git is the **job's own** design (a reviewer is a job's own helper); the user reviews the
+worker's changes **post-hoc via their own git** — the framework neither reviews nor merges.
 
-**Exit criteria.** On the VM: a forced/scheduled dream cycle reads only the window since
-the watermark, the job acts (e.g. writes a report), and the watermark advances on
-success; an opt-in sensitive job leaves a review branch for manual merge; a crash leaves
-the window un-advanced (re-processed next cycle), nothing on the live checkout.
+**Exit criteria.** On the VM: a forced dream cycle — invoke `dream-trigger.sh` directly
+(the platform-agnostic "forced cycle"; launchd is the macOS production scheduler only) —
+runs end to end: due-check, window since the watermark, spawn within `--add-dir` scope, the
+job acts (e.g. writes a report) within its allowlist, and the watermark advances **only on
+success**; a crash leaves the window un-advanced (re-processed next cycle).
 
 **Spec.** [[cc-session-scribe/docs/specs/dream|specs/dream]]
 **Status.** `planned`
@@ -92,9 +110,11 @@ the window un-advanced (re-processed next cycle), nothing on the live checkout.
 **Goal.** A user can author and validate a new job from the skill + examples, and install
 the plugin cleanly. Includes migration from the live M1 system.
 
-**In scope.** `job-author` skill (+ `job-verify` polish); example jobs spanning the
-matrix (a `direct` job, a scheduled job, a git-review job); user docs; git-URL install +
-verify; migration steps off the live M1 `session-scribe`.
+**In scope.** `job-author` skill (+ `job-verify` polish); example jobs spanning the axes —
+**daily-journal** (single, auto per-project, create-in-store), **doc-updater** (multi,
+auto per-project, modify-in-project), and **insight-observer** (multi + reviewer-helper,
+scope: global, modify-global); user docs; git-URL install + verify; migration steps off
+the live M1 `session-scribe`.
 
 **Exit criteria.** A new user authors a working job from the skill + an example; install
 and verify are documented and validated on the VM; migration is rehearsed.

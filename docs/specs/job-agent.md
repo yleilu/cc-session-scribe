@@ -143,10 +143,10 @@ Detection is **dual** — both read the *same* plain-text frontmatter:
   the value as the job name. Job-level keys come from that file; **`dirs` is the exception** —
   bash also scans the job's role files (`<dir>/*.md`) and **unions** every `dirs` (see
   Write-scope). (Other keys are parsed only for matched jobs.)
-- **LLM:** Claude Code lists every registered agent (name + description) in a session's
-  context, so a worker already sees its namespace-mates by name; and any agent or skill
-  that opens a file reads the `cc-session-scribe:` value directly. No tooling; it's plain
-  text.
+- **LLM:** Claude Code is assumed (but not relied on) to list every registered agent (name
+  + description) in a session's context, so a worker likely sees its namespace-mates by
+  name; and any agent or skill that opens a file reads the `cc-session-scribe:` value
+  directly. No tooling; it's plain text.
 
 ### Keys — only what bash consumes
 
@@ -175,19 +175,23 @@ How often the scribe-worker may run (**default `5msg`**). How much to spend is t
 spend less; the framework ships a sane default and the knob, and does **not** police token
 spend. One of these forms:
 
-- `<n>msg` — after `n` new transcript messages (user/assistant turns counted since this
-  job's last scribe run). e.g. `5msg`.
+- `<n>msg` — after `n` new transcript messages (USER turns counted since this job's last
+  scribe run). e.g. `5msg`.
 - `<n>m` / `<n>h` — at most once per that interval (minutes / hours), measured **since this
   job's last scribe run** (not a wall-clock bucket). e.g. `30m`, `2h`.
 - `<n>msg | <interval>` — fire when **either** is reached, whichever comes first. e.g.
   `5msg | 30m` → fires at 5 new messages *or* 30 min since the last run.
 
-`|` (OR) is the only combinator; no other units or forms in v1.
+`|` (OR) is the only combinator; no other units or forms in v1. **Validation:** `<n>` is a
+positive integer; whitespace around `|` is optional; `job-verify` rejects malformed input
+(bash never silently coerces).
 
 ### `dream-schedule` grammar
 
-When the dream-worker runs (required only if the job has a dream phase). Clock times are
-in the **machine's local timezone** (a global config may override). One of these forms:
+When the dream-worker runs (required only if the job has a dream phase). Clock times are in
+the **machine's local timezone** (the host running the timer); there is **no override knob
+in v1** — see the [[cc-session-scribe/docs/specs/dream|dream]] spec, which owns this. One of
+these forms:
 
 - `<n>m` / `<n>h` / `<n>d` — every interval (minutes / hours / days). e.g. `6h`, `90m`, `1d`.
 - `HH:MM` — daily at a clock time. e.g. `08:00`.
@@ -195,7 +199,9 @@ in the **machine's local timezone** (a global config may override). One of these
 - `<interval> @ HH:MM` — every interval, **anchored** to a start time and wrapping the day.
   e.g. `6h @ 08:00` → fires at 08:00, 14:00, 20:00, 02:00.
 
-No other forms in v1. The two unit sets differ **by design**: scribe throttles by
+No other forms in v1. **Validation:** `<n>` is a positive integer; whitespace around `,` and
+`@` is optional; `job-verify` rejects malformed input (bash never silently coerces). The two
+unit sets differ **by design**: scribe throttles by
 message-count or short interval (no day scale, no clock time); dream is schedule-oriented
 (clock times + intervals, no message trigger). (Due-check / parsing detail is in the
 [[cc-session-scribe/docs/specs/scribe|scribe]] / [[cc-session-scribe/docs/specs/dream|dream]]
@@ -223,10 +229,11 @@ specs.)
     scribe role writes there and the dream role reads there.
 - **Location is the contract's call; the framework stays location-agnostic.** Absent any
   instruction the worker writes to the store partition; the contract may point it at the
-  project or a declared custom dir. The framework tracks only **dirtiness** (via routing — it
-  knows it dispatched a scribe write for a project) and the **`committed_through`
-  watermark** it hands the dream-worker; the worker reads from the contract-known location and
-  windows. A custom location's *contents* are never parsed by the framework.
+  project or a declared custom dir. The framework tracks only **dirtiness** (the dream trigger
+  finds dirty units by **listing the store partition** and comparing mtime to the watermark —
+  never parsing the bytes; see scribe/dream) and the **`committed_through` watermark** it hands
+  the dream-worker; the worker reads from the contract-known location and windows. A custom
+  location's *contents* are never parsed by the framework.
 - **`dirs` is unioned across the job's files (session-wide, not per-agent).** Declare `dirs`
   in **each agent file that needs them** (single mode: the one file); bash scans the job and
   **unions** every `dirs` into one allowlist. Because working dirs are **session-level** and a
@@ -234,29 +241,30 @@ specs.)
   (research-confirmed), the union is granted **session-wide** to the top-level worker and
   shared by every agent it spawns — so per-agent `dirs` is **organizational (co-locate the
   need), not isolation**.
-- **Granting via the interactive relay (the allowlist).** Because the worker is an
-  interactive tmux session, the driver grants dirs **on demand**: on an out-of-default write
-  it `/add-dir`s the target **iff it's in the allowlist** (defaults ∪ the unioned `dirs`) and
-  **denies otherwise** — so the write-scope holds without granting everything upfront, and the
-  prompt is resolved by the driver (no stall). Helpers a worker spawns **inherit** the
-  session's dirs (VM-confirmed); in-scope writes auto-approve under `acceptEdits`; an
-  out-of-allowlist write is never executed. `job-verify` flags broad/sensitive `dirs` (e.g.
-  `~/.claude`).
+- **Granting the full allowlist at spawn (the allowlist).** The full allowlist — the
+  defaults (the store partition + the unit's project dir) **unioned with** the unioned
+  `dirs` — is **fully resolvable at spawn** and is granted via **`--add-dir` AT SPAWN**.
+  In-scope writes **auto-approve under `acceptEdits` (no prompt)**. The driver's **only**
+  runtime job is to **DENY any permission prompt that appears** (= a truly out-of-allowlist,
+  off-script write) so the worker doesn't stall — **no path parsing, no `/add-dir` at
+  runtime, no runtime membership logic**. Helpers a worker spawns **inherit** the session's
+  dirs (VM-confirmed); an out-of-allowlist write is never executed. `job-verify` flags
+  broad/sensitive `dirs` (e.g. `~/.claude`).
   - *Why bash owns dir-granting (docs-confirmed):* working dirs are a **session-level**
     property set only at the **top-level `claude` spawn** (`--add-dir`/settings); the Agent
     tool has **no dir param**, and a dispatched sub-agent **inherits the parent's full dir
     set** with no per-dispatch narrowing. So an in-session "main agent" can't grant a worker
     its dirs — **bash must**, which is why `scope`/`dirs` are machine-readable frontmatter
-    (bash resolves the per-project paths and grants them — at spawn, or on-demand via the
-    relay's `/add-dir`). Workers run **`acceptEdits`, never
-    `bypassPermissions`** (a parent's bypass/accept mode is inherited by sub-agents and
-    cannot be overridden).
+    (bash resolves the per-project paths and `--add-dir`s the full allowlist at spawn).
+    Workers run **`acceptEdits`, never `bypassPermissions`** (a parent's bypass/accept mode
+    is inherited by sub-agents and cannot be overridden).
 - **No `Bash` — clamped at spawn (the core guard).** The framework spawns every worker
   with `--disallowed-tools "Bash"`, which **removes `Bash` from the session regardless of
   the agent file's own `tools:`** (VM-confirmed — a user can't re-enable it by editing the
   file). No `Bash` → no shell, no `tmux`, no way to launch an unrestricted `claude` — the
-  one escape that matters. Workers that don't orchestrate helpers are *also* spawned with
-  the spawn tool (`Task`/`Agent`) denied; **only helper-orchestrating workers keep it.**
+  one escape that matters. The framework keeps the spawn tool (`Task`/`Agent`) in the
+  session **iff it is listed in the worker's `tools:`** — and clamps it otherwise, the same
+  way as `Bash`; so **only helper-orchestrating workers (those that list it) keep it.**
   `job-verify` is a convenience pre-check, not the guard.
   - *Opt-in:* a job that genuinely needs a shell sets **`allow-bash: true`** in its
     frontmatter; the spawner then skips the `Bash` clamp for that job. Editing `tools:`
@@ -267,12 +275,14 @@ specs.)
     deliberate, whole-envelope risk acceptance; `job-verify` flags it **loudly**. (It also
     lets a shell launch a headless `claude -p`, which breaches the charter's interactive-only
     **billing** constraint — not just write-scope.)
-  - *Residual (honest limit):* a helper-orchestrating worker keeps the spawn tool and can
-    dispatch *any* registered agent — so if some unrelated registered agent has `Bash`,
-    that's an indirect path to a shell. The guard's real job is preventing **accidental**
-    worker misbehavior; it is not a hard sandbox against a deliberately hostile job-author.
-    (A session-wide `permissions.deny: ["Bash"]`, which subagents inherit, can harden this
-    if needed — a scribe/dream-spec choice.)
+  - *Residual (honest limit) — accepted as out-of-threat-model:* a helper-orchestrating
+    worker keeps the spawn tool and can dispatch *any* registered agent — so if some
+    unrelated registered agent has `Bash`, that's an indirect path to a shell. The guard's
+    real job is preventing **accidental** worker misbehavior; it is not a hard sandbox
+    against a deliberately hostile job-author. **Decision:** this residual is **accepted as
+    out-of-threat-model** — all dispatchable agents are the user's own. (A session-wide
+    `permissions.deny: ["Bash"]`, which subagents inherit, could close it, but is not adopted
+    in v1.)
 
 ---
 
@@ -331,10 +341,10 @@ locations (the store, the project's own tree, a global sensitive dir). Not exerc
   `acceptEdits` auto-approves in-dir writes (no prompt) and never executes out-of-dir writes;
   an `Agent`-tool helper **inherits** the dir scope. Two separate guarantees: the
   **no-out-of-dir-write** block holds in *both* modes; the **no-stall** property holds only
-  **headless** — in **interactive** an out-of-default write raises a permission prompt, which
-  the send-keys driver resolves (grant-if-allowlisted via `/add-dir`, else deny — see
-  *Write-scope → Granting via the interactive relay*); until that driver is built such a write
-  stalls the worker (the write still never happens).
+  **headless** — in **interactive** an out-of-allowlist write raises a permission prompt,
+  which the send-keys driver resolves by **denying** it (see *Write-scope → Granting the
+  full allowlist at spawn*); until that driver is built such a write stalls the worker (the
+  write still never happens).
 
 **Spawn mechanism — DECIDED (interactive `claude --agent`, spike-confirmed):**
 Entry workers launch as **interactive `claude --agent <worker>` in tmux, driven by

@@ -41,11 +41,14 @@ output (the framework imposes no file layout — see Output).
 
 ## Diff & gate
 
-- **Cursor:** the `cursors` file holds a per-`(session, job)` transcript cursor. Each dispatch
-  reads the new content since the cursor (≤ ~2 KB cap), then advances it.
+- **Cursor:** the `cursors` file holds a per-`(session, job)` transcript cursor. The cursor unit
+  is a **JSONL line offset** (`awk NR`); each dispatch reads the new content since the cursor
+  (≤ ~2 KB cap), then advances it. The `<n>msg` cadence counts **user turns only** (matches the
+  proven counter `ss_count_new_user_msgs`).
 - **Gate:** per-job `scribe-cadence` (default `5msg`; grammar + cost stance in job-agent).
-  Below threshold → skip (cheap, no worker touched). The diff is computed **once per
-  dispatch** and routed to each due job — jobs never re-read the transcript.
+  Below threshold → skip (cheap, no worker touched). The transcript is read and parsed
+  **once per dispatch** (jobs never re-read the file); each **due** job is then handed the
+  slice since **its own** `(session, job)` cursor, and only that job's cursor advances.
 
 ## Per-(session × job) warm workers
 
@@ -63,27 +66,40 @@ output (the framework imposes no file layout — see Output).
   (job-agent → Write-scope).
 - **Spawn / resume:** first qualifying signal spawns the job's scribe worker as an
   **interactive `claude --agent`** in the `cc-session-scribe` tmux session (one window per
-  pair, **named deterministically** `<job>-<session-hash>`), scoped with the default dirs (the
-  store partition `<store>/<job>/<project>/<session>/` + the session's project dir),
-  `--disallowed-tools "Bash"`, and the marker env (all per the job-agent spawn mechanism).
-  Subsequent turns find that warm window **by its deterministic name** and `send-keys` the diff
-  (cache-hot) — so each turn sends only the small diff, and **no worker→window map is stored**
-  (the live tmux server is the map).
+  pair, **named deterministically**), granted the **full allowlist via `--add-dir` at spawn**
+  (the default dirs — the store partition `<store>/<job>/<project>/<session>/` + the session's
+  project dir — ∪ the unioned `dirs`), `--disallowed-tools "Bash"`, and the marker env (all per
+  the job-agent spawn mechanism). Subsequent turns find that warm window **by its deterministic
+  name** and `send-keys` the diff (cache-hot) — so each turn sends only the small diff, and
+  **no worker→window map is stored** (the live tmux server is the map).
+- **Window name (this doc owns it):** the tmux window is named
+  `<job>-<first 8 hex chars of the session UUID>`. The job is **in** the key (multi-job
+  collision-safety); the project is **excluded** (the UUID is globally unique). The name is
+  matched **whole** (`grep -qFx`), never parsed back. Spawn and resume compute it
+  **identically**; a mismatch simply degrades to a correct cold re-spawn.
 - **State** (`~/.cc-session-scribe/cursors`, TSV): one line per `(session, job)` → `cursor` +
-  `last-run-ts` — the only persisted scribe state. `project` is re-derived from cwd each
-  dispatch; the worker's window is found by deterministic name; job definitions are re-scanned.
-  Atomic line rewrites under per-key `mkdir` locks (`~/.cc-session-scribe/locks/`) —
+  `last-run-ts` — the only persisted scribe state. The `cursor` is advanced to the transcript's
+  line count **at dispatch** and is **not coupled** to worker success (a dropped/failed turn
+  still moves it forward — the lossy-by-design contract above). `project` is re-derived from cwd
+  each dispatch; the worker's window is found by deterministic name; job definitions are
+  re-scanned. Atomic line rewrites under per-key `mkdir` locks (`~/.cc-session-scribe/locks/`) —
   BSD/bash-3.2 safe.
 - **Driving (shared by dream):** the dispatcher `send-keys` the phase + diff into the
-  session and watches the pane. On an **out-of-default write prompt** it consults the job's
-  **allowlist** (default dirs ∪ the unioned `dirs`): if the target is allowed it `send-keys`
-  `/add-dir <target>` then approves (granting on-demand); otherwise it **denies** — so the
-  worker never stalls and write-scope still holds (job-agent → *Granting via the interactive
-  relay*). It must distinguish the permission dialog from the ready prompt (cf. the
-  trust-dialog gotcha in `.claude/CLAUDE.md`).
-- **Lifecycle:** `recycle.sh` kills windows idle ≥ 12 h, prunes cursor lines idle ≥ 7 d,
-  sweeps stale temp/locks. Reaping is safe — the next qualifying signal re-spawns cold and
-  resumes from the cursor.
+  session and watches the pane. The full allowlist was granted via `--add-dir` **at spawn**, so
+  in-scope writes auto-approve under `acceptEdits` (no prompt); the driver's **only** runtime
+  job is to **deny** any permission prompt that appears (= a truly out-of-allowlist, off-script
+  write) so the worker doesn't stall. **No** path parsing, **no** runtime `/add-dir`, **no**
+  runtime allowlist-membership logic (job-agent → *Granting*). It must distinguish the
+  permission dialog from the ready prompt (cf. the trust-dialog gotcha in `.claude/CLAUDE.md`).
+  A **busy worker** (mid-turn) causes the dispatch to be **dropped** — the worker is never
+  interrupted; scribe is therefore **lossy by design** (a sampling per-turn observer, not a
+  ledger). Contrast the dream `committed_through` watermark, which is the crash-safe ledger
+  (advance-only-on-success); the scribe cursor is not.
+- **Lifecycle:** `recycle.sh` distinguishes two reclaim actions. A **window-kill** (idle ≥ 12 h)
+  **preserves the cursor** — always safe: the next qualifying signal re-spawns cold and resumes
+  from that cursor. A **cursor-line-prune** is only for **dead sessions** (transcript gone /
+  long-idle ≥ 7 d — nothing left to replay). It also sweeps stale temp/locks. Dream idempotency
+  (keyed entries overwrite) is the backstop against any replay duplicate.
 
 ## Output (feeds the dream phase)
 
@@ -91,7 +107,9 @@ The worker writes/append its file(s) per its scribe workflow, by default under i
 dir in the **store** `<store>/<job>/<project>/<session>/` (or the project / a declared `dirs`
 location, per the contract) — **the framework imposes no layout**; daily, hourly, or one
 append file is the job's choice. The framework never parses the output format, and is
-**location-agnostic** (it tracks dirtiness via routing + the watermark, not the bytes). For
+**location-agnostic**: the (cold) dream trigger detects dirtiness by **listing the store
+partition dirs** `<store>/<job>/*/` (its own path layout — not the user's output) and comparing
+each dir's newest-entry mtime to that unit's `committed_through` — never the bytes. For
 the dream phase to process **incrementally**, the *job* should make its output windowable by time
 (e.g. timestamped entries, or time-named files); the framework only tracks a
 `committed_through` watermark (last-success time) and hands it to the dream-worker, which
@@ -99,7 +117,11 @@ windows by the job's own layout (see [[cc-session-scribe/docs/specs/dream|dream]
 
 ## Porting notes (M1)
 
-- **Pane-state disambiguation** — telling a permission dialog from the ready prompt (and the
-  worker-ready cue) is **solved in the proven M1 scripts** (the `(-- INSERT --|❯ )` ready
-  pattern + the trust-dialog false-match gotcha noted in `.claude/CLAUDE.md`). The mechanism
-  is settled; only the literal match strings get transcribed when the driver is ported.
+- **Ready-detection** — telling the worker-ready cue from other pane states is **solved in the
+  proven M1 scripts** (the `(-- INSERT --|❯ )` ready pattern + the trust-dialog false-match
+  gotcha noted in `.claude/CLAUDE.md`); only the literal match strings get transcribed.
+- **Warm/cold spawn binding** also ports from M1 (the deterministic-window lookup + cold
+  re-spawn path).
+- **Permission handling is NOT ported** — the driver's deny-on-out-of-allowlist-prompt is small
+  **new** code. With decision A (full allowlist granted via `--add-dir` at spawn) there is **no
+  `/add-dir` relay to build**: the driver only denies the rare off-script prompt.

@@ -30,8 +30,11 @@ bash dispatcher finds due jobs, windows the new scribe output, and drives an int
 
 ## Scheduler / dispatcher
 
-- A launchd **`StartInterval`** tick (fires on wake, so a missed slot catches up) runs
-  `dream-trigger.sh`.
+- **`dream-trigger.sh` is the platform-agnostic cycle entry point** (due-check → window →
+  spawn → watermark). On macOS **production**, a launchd **`StartInterval`** tick (fires on
+  wake, so a missed slot catches up) invokes it. On **Linux / the test VM**, invoke
+  `dream-trigger.sh` **directly** — that is the "forced cycle". A cross-platform installer
+  (launchd on Mac / systemd-timer or cron on Linux) is **deferred to M3 / distribution**.
 - **Global lock:** an `mkdir` lock guards the whole cycle — if a prior (possibly long)
   cycle is still running, the tick **skips** (no overlapping cycles, no colliding workers).
   Stale-lock reclaim by age / dead-PID; `recycle.sh` also sweeps it.
@@ -40,14 +43,19 @@ bash dispatcher finds due jobs, windows the new scribe output, and drives an int
   A **`scope: global`** job instead runs **once across all projects**. The unit is therefore
   the **project** (default) or **all projects** (`global`). For each due `(unit, job)`:
   evaluate `dream-schedule` against the dream-state, and run if the schedule fires **and** the
-  unit has new scribe output past its watermark. (The framework knows which projects are
-  "dirty since last dream" because it routed their scribe diffs — it need not read the store.)
-  Sequential by default (`concurrency`). (A manual force-run command is deferred — dream runs
-  only on its schedule for now.)
+  unit has new scribe output past its watermark. (The scheduled trigger runs **cold** — no
+  session/cwd/routing context — so it enumerates candidate `(project, job)` units by **listing
+  the store partition `<store>/<job>/*/`** — the framework's own path layout, NOT parsing user
+  output, so still location-agnostic — and comparing each dir's newest-entry mtime to its
+  `committed_through`; a project with store output but no watermark line yet is **dirty**.)
+  Sequential for now (no concurrency knob; deferred). (A manual force-run command is deferred —
+  dream runs only on its schedule for now.)
 - **State** (`~/.cc-session-scribe/watermarks`, TSV): one line per **`(unit, job)`** — one per
   project (default), or a single line for a `global` job — `committed_through` (ISO watermark) +
   `last_run` + `status` (`idle`/`running`). Per-project lines advance **independently** (a crash
-  on one project doesn't reprocess others). Atomic line rewrites under `mkdir` locks.
+  on one project doesn't reprocess others). Atomic line rewrites under `mkdir` locks. The
+  `status` field is **advisory / observational only** — the global lock serializes cycles, so
+  `status` self-heals on the next run (a crash leaving a stale `running` does not block).
 
 ## Windowing & watermark
 
@@ -71,14 +79,15 @@ bash dispatcher finds due jobs, windows the new scribe output, and drives an int
 ## Spawn & drive the dream-worker
 
 - Per due `(unit, job)`: spawn the dream worker as an **interactive `claude --agent`**
-  (tmux), scoped with the **default** dirs — the **project dir** (per-project default, so e.g.
-  doc-updater writes into this project's tree; a `global` job gets no single project dir) **+
-  its store subtree** (to read scribe output) — `--disallowed-tools "Bash"`, the marker env —
-  all per the job-agent spawn mechanism — then `send-keys` the watermark. Any **extra `dirs:`**
-  (unioned across the job's files, `<project>` resolved to *this* project) are granted
-  **on-demand via the relay** — `/add-dir` iff the target is in the allowlist (defaults ∪ the
-  unioned `dirs`),
-  else denied — exactly the write-scope mechanism in [[cc-session-scribe/docs/specs/scribe|scribe]].
+  (tmux), `--disallowed-tools "Bash"`, the marker env — all per the job-agent spawn mechanism —
+  then `send-keys` the watermark. The worker is spawned with **`--add-dir` over the full
+  allowlist AT SPAWN** — the defaults (the unit's store subtree to read scribe output + the
+  unit's project dir, so e.g. doc-updater writes into this project's tree; a `global` job gets
+  no single project dir) **unioned with the job's unioned `dirs:`** (`<project>` resolved to
+  *this* project). In-scope writes auto-approve under `acceptEdits`; the driver's only runtime
+  job is to **deny** any permission prompt that appears (a truly out-of-allowlist, off-script
+  write) so the worker doesn't stall — see Write-scope in
+  [[cc-session-scribe/docs/specs/job-agent|job-agent]].
 - **Fresh, not warm:** dream cycles are hours apart, so the cache won't survive between
   them — each cycle spawns fresh (unlike the scribe phase's warm resume).
 - **Helpers are the worker's own workflow.** A reviewer / review rounds / consensus are the
@@ -98,9 +107,10 @@ bash dispatcher finds due jobs, windows the new scribe output, and drives an int
 
 ## Deferred & porting notes
 
-- **`dream-schedule` clock times use the system local TZ** (decided — no config knob; `08:00`
-  means 08:00 on the host running the cron). The exact bash-3.2 BSD `date -j` due-check
-  formula is a plan-phase porting detail.
+- **`dream-schedule` clock times use the machine's local TZ** (decided — no override knob in
+  v1; `08:00` means 08:00 on the host running the timer). dream.md owns this; job-agent
+  defers to it. The exact bash-3.2 BSD `date -j` due-check formula is a plan-phase porting
+  detail.
 - **Concurrency — sequential for now (deferred).** Dream processes due jobs, and a job's
   per-project workers, sequentially; parallelizing is safe (separate workers, separate
   watermarks) but deferred — turn it on only if cycle wall-time hurts.

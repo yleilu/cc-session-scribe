@@ -40,8 +40,11 @@ Shared facts (so the traces don't repeat them):
 - Scribe is **always per-session** and **scope-free**; it writes the fixed partition
   `<store>/<job>/<project>/<session>/` (`<store>` = `~/.cc-session-scribe/store/`).
 - Workers spawn as **interactive `claude --agent`** (tmux + `send-keys`),
-  `--disallowed-tools "Bash"`, `acceptEdits`, marker env. Default dirs are granted; extra
-  `dirs` are granted **on-demand via the relay** (allowlist = defaults ∪ unioned `dirs`).
+  `--disallowed-tools "Bash"`, `acceptEdits`, marker env. The full allowlist — defaults (the
+  store partition + the unit's project dir) ∪ the unioned `dirs` — is granted **via `--add-dir`
+  at spawn**; in-scope writes auto-approve under `acceptEdits`. The driver's only runtime job is
+  to **deny** any permission prompt that appears (a truly out-of-allowlist, off-script write) so
+  the worker doesn't stall — no path parsing, no runtime `/add-dir`, no membership logic.
 - Dream fans out **per-project automatically** unless `scope: global`. `committed_through`
   advances only on success; per-project rows advance independently.
 
@@ -100,7 +103,10 @@ project's session notes since the watermark and appends today's entry to
 `<store>/daily-journal/<project>/JOURNAL.md` → on success, that project's `committed_through`
 advances. (Note the dream grant is **one level up** — `…/<project>/` — from the per-session
 scribe grant `…/<project>/<session>/`, so it spans all the project's sessions *and* can write
-the project-level `JOURNAL.md`.)
+the project-level `JOURNAL.md`.) Because `JOURNAL.md` lands in the same `<project>/` subtree it
+reads notes from, the worker should read the `<session>/` partitions specifically, not the
+subtree root, to avoid re-ingesting its own output — the framework won't enforce this, so it's
+a `job-author` skill contract concern.
 
 **Design checks.**
 - ✅ **Auto per-project with no field** — bash already keys by project, so the per-project
@@ -175,8 +181,8 @@ their format, then edits them in place → success advances the project's waterm
 - ✅ **Multi-agent without a helper** — `main.md` + two role files exists purely to give the
   scribe and dream phases **different `tools:`** (dream needs `Edit`; scribe doesn't). Tests
   the multi layout distinct from insight-observer's *with-helper* case.
-- ✅ **Write into the project tree = default** — `scope: project` (auto) grants the project
-  dir, so modifying the project's own docs needs **no `dirs`**.
+- ✅ **Write into the project tree = default** — (auto per-project — the default grants the
+  project dir; no scope key), so modifying the project's own docs needs **no `dirs`**.
 - ✅ **Per-project location/format is the contract's job** — bash hands the worker the project
   dir; the **worker reads** the project's conventions. This is exactly the "framework is
   location-agnostic; the contract owns where/how" line — and `--add-dir` grants read+write, so
@@ -199,7 +205,7 @@ their format, then edits them in place → success advances the project's waterm
 Stresses everything the other two don't: **`scope: global`** (one cross-project run, single
 watermark), a **multi-agent job with a helper** (a reviewer spawned via the Agent tool), a
 **declared `dirs`** for a **sensitive global** location (`~/.claude`, `job-verify`-flagged),
-**on-demand relay granting**, **session-wide dir inheritance** (the helper inherits the
+**spawn-time `--add-dir` granting**, **session-wide dir inheritance** (the helper inherits the
 grant), and **no-framework-git** (the user reviews the global edits themselves).
 
 **Layout & frontmatter** — folder `~/.claude/agents/insight-observer/`:
@@ -245,25 +251,27 @@ model: opus
 identical regardless of `scope`** (scope is dream-only).
 
 **Dream trace.** 08:00 (or 20:00) tick → `scope: global` ⇒ **one** unit for the whole job →
-spawn one fresh `insight-observer--dream` worker, granted the **whole** store subtree
-`<store>/insight-observer/` (read all projects) — **no single project dir** (global has none) —
+spawn one fresh `insight-observer--dream` worker, granted **at spawn** (via `--add-dir`) the
+full allowlist: the **whole** store subtree `<store>/insight-observer/` (read all projects) ∪
+the declared `dirs` (`~/.claude`) — **no single project dir** (global has none) —
 `send-keys` the single watermark → worker synthesizes across projects, drafts an edit to
-`~/.claude/…`, spawns **`insight-observer--reviewer`** (Agent tool) to vet it; first write into
-`~/.claude` raises a prompt → the relay sees the target in the allowlist (declared `dirs`) →
-`/add-dir ~/.claude` + approve → worker writes approved edits → the single
-`committed_through` advances on success. The user later reviews the `~/.claude` diff with
-their **own git**.
+`~/.claude/…`, spawns **`insight-observer--reviewer`** (Agent tool) to vet it; the write into
+`~/.claude` is in-allowlist, so it **auto-approves** under `acceptEdits` (no prompt) → worker
+writes approved edits → the single `committed_through` advances on success. The user later
+reviews the `~/.claude` diff with their **own git**.
 
 **Design checks.**
 - ✅ **`scope: global` = one run, one watermark** — bash spawns a single worker over all
   projects' store; the cross-project view (impossible per-project) is exactly what justifies
   the one opt-in field.
 - ✅ **Helper via the Agent tool, namespaced** — the dream-worker spawns
-  `insight-observer--reviewer` because `Agent` is in its `tools:` and the helper is a
-  registered `<job>--<role>` agent. Tests multi-agent **with** orchestration.
-- ✅ **`dirs` in the role file, granted on-demand** — `~/.claude` is declared in `dream.md`
-  (not `main.md`), unioned, and `/add-dir`-granted only when the write is attempted; an
-  out-of-allowlist write would be denied with no stall.
+  `insight-observer--reviewer` because the framework keeps `Task`/`Agent` **iff** it is in the
+  worker's `tools:` (here it is), and the helper is a registered `<job>--<role>` agent. Tests
+  multi-agent **with** orchestration.
+- ✅ **`dirs` in the role file, granted at spawn** — `~/.claude` is declared in `dream.md`
+  (not `main.md`), unioned into the allowlist, and `--add-dir`-granted **at spawn**; in-scope
+  writes auto-approve under `acceptEdits`. A truly out-of-allowlist write raises a prompt the
+  driver **denies** — no stall, no runtime membership logic.
 - ✅ **Session-wide inheritance is a feature here** — the reviewer sub-agent inherits the
   `~/.claude` grant (it may need to read the proposed target). Confirms "union is session-wide,
   not per-agent" is the *intended* behavior, not just a limitation.
@@ -305,5 +313,13 @@ their **own git**.
 - **`~/.claude` review affordance assumes git** — README should state the global-edit review
   workflow expects a versioned target. *(M3 — user docs.)*
 - **Not exercised by any fixture:** `allow-bash`, single-phase (scribe-only / dream-only)
-  jobs, and the `scribe-cadence` interval form (`<n>m`/`<n>h`). Consider a fourth, smaller
-  fixture or explicit unit coverage in the verification suite. *(M1/M3 — test coverage.)*
+  jobs, the `scribe-cadence` interval form (`<n>m`/`<n>h`) and its `<n>msg | <interval>`
+  OR-combinator, and the `dream-schedule` `<n>d` (days) form plus the anchored
+  `<interval> @ HH:MM` form (all clock-time forms — not only the anchored one — need
+  `date -j` math). Consider a fourth, smaller fixture or explicit unit coverage in the
+  verification suite. *(M1/M3 — test coverage.)*
+- **Scribe-phase allowlist deny not triggered by any fixture:** daily-journal and doc-updater
+  declare no `dirs`, and insight-observer's `dirs` are dream-phase — so no reference fixture
+  ever attempts a scribe-phase out-of-allowlist write that the driver must deny. **M1 must
+  exercise the relay deny** via a synthetic scribe-phase out-of-allowlist write (or an interim
+  test fixture). *(M1 — test coverage.)*
