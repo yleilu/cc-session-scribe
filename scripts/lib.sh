@@ -189,6 +189,22 @@ ss_tmux_wait_ready() {
   return 1
 }
 
+# A worker is fully initialized (input-ready, not just showing a transient `❯`
+# during startup) once the acceptEdits footer is painted. spawn-worker waits for
+# THIS before the first paste — a bare `❯` matches too early and the paste is lost.
+SS_SPAWN_READY_PATTERN="${SS_SPAWN_READY_PATTERN:-accept edits on}"
+
+# ss_tmux_wait_for <window> <pattern> [<timeout>] — generic pane-pattern wait.
+ss_tmux_wait_for() {
+  local name="$1" pat="$2" timeout="${3:-$SS_READY_TIMEOUT}"
+  local deadline=$(( $(date +%s) + timeout ))
+  while (( $(date +%s) < deadline )); do
+    ss_tmux_capture "$name" | grep -qE "$pat" && return 0
+    sleep 0.5
+  done
+  return 1
+}
+
 # Send a line then Enter. The 1s gap lets the TUI consume the literal text before
 # Enter is treated as submit (0.1s is unreliable on a fresh spawn).
 ss_tmux_send_line() {
@@ -216,15 +232,17 @@ ss_tmux_is_perm_dialog() {
   ss_tmux_capture "$1" | grep -qE "$SS_PERM_DIALOG_PATTERN"
 }
 
-# ss_tmux_drive_turn <window> [<max_secs>] — drive one worker turn to completion.
-# First wait for the turn to START (the ready prompt leaves — up to 15s; a
-# trivial instant turn just proceeds), then wait for it to FINISH (ready
-# returns), DENYING any out-of-allowlist permission dialog meanwhile so the
-# worker never stalls. Returns 0 (done) or 1 (timeout). This start-then-done
-# handshake avoids matching the stale pre-turn `❯` as a premature completion.
-ss_tmux_drive_turn() {
-  local name="$1" max="${2:-200}"
-  local start_deadline=$(( $(date +%s) + 15 ))
+# ss_tmux_run_turn <window> <file> [<max_secs>] — paste <file> as one turn and
+# drive it to completion. Send; wait for the turn to START (the idle `❯` leaves —
+# tolerating a slow opus start, up to 90s; or a perm dialog); then wait for it to
+# FINISH (`❯` returns), DENYING any out-of-allowlist permission dialog meanwhile.
+# Returns 0 (done) or 1 (timeout). The long start window is what a slow/complex
+# (opus, multi-agent) worker needs; the start-then-done order avoids matching the
+# stale pre-turn `❯` as a premature completion.
+ss_tmux_run_turn() {
+  local name="$1" file="$2" max="${3:-240}"
+  ss_tmux_send_file "$name" "$file"
+  local start_deadline=$(( $(date +%s) + 90 ))
   while (( $(date +%s) < start_deadline )); do
     ss_tmux_is_perm_dialog "$name" && break
     ss_tmux_capture "$name" | grep -qE "$SS_READY_PATTERN" || break

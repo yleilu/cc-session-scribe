@@ -79,12 +79,10 @@ while IFS=$'\t' read -r JOB MODE MANIFEST; do
       printf '[dream job:%s unit:%s store:%s since_epoch:%s]\n' "$JOB" "$UNIT" "$SUBTREE" "$WM"
       printf 'Read the new scribe output under the store dir above and act per your dream workflow.\n'
     } > "$SIG"
-    ss_tmux_send_file "$WINDOW" "$SIG"
-    rm -f "$SIG"
     ss_log "dream: dispatched job=$JOB unit=$UNIT worker=$WORKER wm=$WM newest=$NEWEST"
-
     OK=0
-    ss_tmux_drive_turn "$WINDOW" 200 && OK=1
+    ss_tmux_run_turn "$WINDOW" "$SIG" 240 && OK=1
+    rm -f "$SIG"
 
     if (( OK == 1 )); then
       ss_flock watermarks ss_wm_set "$UNIT" "$JOB" "$NEWEST" "$NOW_ISO" "idle"

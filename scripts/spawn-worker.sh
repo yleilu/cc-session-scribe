@@ -25,7 +25,11 @@ CMD="CC_SESSION_SCRIBE_WORKER=1 '$SS_CLAUDE_BIN' --agent '$WORKER' --permission-
 tmux new-window -t "$SS_TMUX_SESSION" -n "$WINDOW" -c "$CWD" "$CMD"
 ss_log "spawn: window=$WINDOW worker=$WORKER cwd=$CWD"
 
-if ss_tmux_wait_ready "$WINDOW"; then
+# Wait for the worker to be FULLY initialized (the acceptEdits footer painted),
+# not just a transient startup `❯`, then settle briefly — so the caller's first
+# paste lands on a ready input and isn't dropped.
+if ss_tmux_wait_for "$WINDOW" "$SS_SPAWN_READY_PATTERN" 90; then
+  sleep 2
   ss_log "spawn: ready window=$WINDOW"
 else
   ss_log "spawn: WARN not-ready window=$WINDOW (continuing)"

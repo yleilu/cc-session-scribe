@@ -32,16 +32,13 @@ else
   "$SCRIPT_DIR/spawn-worker.sh" "$WINDOW" "$WORKER" "$CWD" $ADD_DIR
 fi
 
-# Hand the worker its diff slice (cold first turn or warm resume — same paste).
-ss_tmux_send_file "$WINDOW" "$DISPATCH_FILE"
-rm -f "$DISPATCH_FILE"
-ss_log "dispatch: sent job=$JOB session=$SID kind=$KIND window=$WINDOW"
-
-# Drive the turn to completion (start-then-done handshake), denying any
-# out-of-allowlist permission prompt so the worker never stalls.
-if ss_tmux_drive_turn "$WINDOW" 150; then
+# Hand the worker its diff slice (cold first turn or warm resume) and drive the
+# turn to completion (busy-state handshake), denying any out-of-allowlist prompt.
+ss_log "dispatch: sending job=$JOB session=$SID kind=$KIND window=$WINDOW"
+if ss_tmux_run_turn "$WINDOW" "$DISPATCH_FILE" 150; then
   ss_log "dispatch: done job=$JOB session=$SID window=$WINDOW"
 else
   ss_log "dispatch: TIMEOUT job=$JOB session=$SID window=$WINDOW"
 fi
+rm -f "$DISPATCH_FILE"
 exit 0
