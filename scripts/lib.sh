@@ -159,8 +159,11 @@ ss_window_name() {
 }
 
 ss_tmux_ensure_session() {
-  if ! tmux has-session -t "$SS_TMUX_SESSION" 2>/dev/null; then
-    tmux new-session -d -s "$SS_TMUX_SESSION" -n main
+  tmux has-session -t "$SS_TMUX_SESSION" 2>/dev/null && return 0
+  # Tolerate a concurrent create: on a single Stop, hook.sh forks one dispatcher
+  # per due job in parallel, so several may reach here at once — the loser's
+  # new-session errors harmlessly rather than aborting the spawn.
+  if tmux new-session -d -s "$SS_TMUX_SESSION" -n main 2>/dev/null; then
     ss_log "tmux: created session $SS_TMUX_SESSION"
   fi
 }
@@ -190,9 +193,11 @@ ss_tmux_wait_ready() {
 }
 
 # A worker is fully initialized (input-ready, not just showing a transient `❯`
-# during startup) once the acceptEdits footer is painted. spawn-worker waits for
-# THIS before the first paste — a bare `❯` matches too early and the paste is lost.
-SS_SPAWN_READY_PATTERN="${SS_SPAWN_READY_PATTERN:-accept edits on}"
+# during startup) once the permission-mode footer is painted. spawn-worker waits
+# for THIS before the first paste — a bare `❯` matches too early and the paste is
+# lost. Match either footer: "accept edits on" (default jobs) or "bypass
+# permissions on" (allow-bash jobs run in bypassPermissions — see spawn-worker).
+SS_SPAWN_READY_PATTERN="${SS_SPAWN_READY_PATTERN:-(accept edits on|bypass permissions on)}"
 
 # ss_tmux_wait_for <window> <pattern> [<timeout>] — generic pane-pattern wait.
 ss_tmux_wait_for() {
@@ -232,22 +237,52 @@ ss_tmux_is_perm_dialog() {
   ss_tmux_capture "$1" | grep -qE "$SS_PERM_DIALOG_PATTERN"
 }
 
+# --- Busy-state signature (turn running vs idle/done) ---
+# A turn is RUNNING while the live spinner shows its working line, which carries a
+# token-rate counter and an elapsed-in-parens, e.g.
+#   ✻ Coalescing… (7s · ↑ 237 tokens · thinking)
+# When the turn ENDS the line collapses to a static past-tense summary that KEEPS
+# the spinner glyph and an elapsed "Ns" but DROPS the counter, e.g.
+#   ✻ Baked for 18s
+# so neither the glyph nor a bare "Ns" can tell busy from done — and the `❯`
+# prompt is present the whole turn. The only busy-ONLY signals are the live
+# "tokens" counter and the "(Ns ·" elapsed-in-parens (both gone in the done-form).
+# We match those in pure ASCII (locale-safe; the arrows/glyphs are multibyte) plus
+# "esc to interrupt" so a build that prints it still works. Verified on the VM
+# against claude v2.1.145, which does NOT print "esc to interrupt".
+SS_BUSY_PATTERN="${SS_BUSY_PATTERN:-(esc to interrupt|tokens|\\([0-9]+s)}"
+ss_tmux_is_busy() {
+  # Bottom region only — the spinner sits just above the input box, so a stray
+  # "tokens" in scrollback transcript can't false-trigger a running state.
+  ss_tmux_capture "$1" | tail -15 | grep -qE "$SS_BUSY_PATTERN"
+}
+
 # ss_tmux_run_turn <window> <file> [<max_secs>] — paste <file> as one turn and
-# drive it to completion. Send; wait for the turn to START (the idle `❯` leaves —
-# tolerating a slow opus start, up to 90s; or a perm dialog); then wait for it to
-# FINISH (`❯` returns), DENYING any out-of-allowlist permission dialog meanwhile.
-# Returns 0 (done) or 1 (timeout). The long start window is what a slow/complex
-# (opus, multi-agent) worker needs; the start-then-done order avoids matching the
-# stale pre-turn `❯` as a premature completion.
+# drive it to completion via a busy-state handshake. Send; wait for the turn to
+# START (the spinner's token counter appears — tolerating a slow opus start, up to
+# SS_TURN_START_WINDOW; or a perm dialog); then wait for it to FINISH (the spinner
+# goes — sustained not-busy), DENYING any out-of-allowlist permission dialog
+# meanwhile. Returns 0 (done), 1 (never started / timed out). Keying on the busy
+# spinner (not the `❯` prompt, which persists through the whole turn) avoids both
+# the stale-prompt false-completion and the fixed-window latency floor of the old
+# `❯`-based driver.
+SS_TURN_START_WINDOW="${SS_TURN_START_WINDOW:-90}"
 ss_tmux_run_turn() {
   local name="$1" file="$2" max="${3:-240}"
   ss_tmux_send_file "$name" "$file"
-  local start_deadline=$(( $(date +%s) + 90 ))
-  while (( $(date +%s) < start_deadline )); do
-    ss_tmux_is_perm_dialog "$name" && break
-    ss_tmux_capture "$name" | grep -qE "$SS_READY_PATTERN" || break
+  # Phase 1 — confirm the turn STARTED (busy spinner, or a perm dialog). If it
+  # never goes busy within the window, the paste/submit was lost.
+  local sd=$(( $(date +%s) + SS_TURN_START_WINDOW )) started=0
+  while (( $(date +%s) < sd )); do
+    if ss_tmux_is_perm_dialog "$name" || ss_tmux_is_busy "$name"; then started=1; break; fi
     sleep 0.5
   done
+  if (( ! started )); then
+    ss_log "drive: turn never started (submit lost?) window=$name"
+    return 1
+  fi
+  # Phase 2 — drive to completion: wait for sustained not-busy, denying any
+  # out-of-allowlist permission prompt so the worker never stalls.
   local deadline=$(( $(date +%s) + max ))
   while (( $(date +%s) < deadline )); do
     if ss_tmux_is_perm_dialog "$name"; then
@@ -256,7 +291,12 @@ ss_tmux_run_turn() {
       sleep 1
       continue
     fi
-    ss_tmux_capture "$name" | grep -qE "$SS_READY_PATTERN" && return 0
+    if ! ss_tmux_is_busy "$name"; then
+      # A single blank repaint frame isn't completion — require it to STAY idle.
+      sleep 2
+      ss_tmux_is_perm_dialog "$name" && continue
+      ss_tmux_is_busy "$name" || return 0
+    fi
     sleep 0.5
   done
   return 1
@@ -379,6 +419,16 @@ ss_dirs_add_args() {
   for d in ${dirs//,/ }; do
     d="${d/<project>/$project_cwd}"
     d="${d/#\~/$HOME}"
+    # A declared dir may use a glob suffix to mean "this whole subtree" (the spec's
+    # canonical form, e.g. `~/.claude/**`). --add-dir takes a plain directory and
+    # already grants it recursively, so strip a trailing /** or /* (and any
+    # trailing /) — otherwise the literal glob path doesn't exist and the subtree
+    # is never granted, so the worker's in-scope writes get denied.
+    case "$d" in
+      */\*\*) d="${d%/\*\*}" ;;
+      */\*)   d="${d%/\*}" ;;
+    esac
+    d="${d%/}"
     [[ -n "$d" ]] && printf -- '--add-dir %s ' "$d"
   done
 }
