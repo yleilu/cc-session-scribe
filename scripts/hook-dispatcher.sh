@@ -37,22 +37,11 @@ ss_tmux_send_file "$WINDOW" "$DISPATCH_FILE"
 rm -f "$DISPATCH_FILE"
 ss_log "dispatch: sent job=$JOB session=$SID kind=$KIND window=$WINDOW"
 
-# Drive: let the turn start, then poll. An out-of-allowlist write raises a
-# permission dialog -> deny it (Escape) so the worker continues; ready = done.
-sleep 4
-DEADLINE=$(( $(date +%s) + 150 ))
-while (( $(date +%s) < DEADLINE )); do
-  if ss_tmux_is_perm_dialog "$WINDOW"; then
-    tmux send-keys -t "$SS_TMUX_SESSION:$WINDOW" Escape 2>/dev/null || true
-    ss_log "dispatch: denied off-script prompt job=$JOB window=$WINDOW"
-    sleep 1
-    continue
-  fi
-  if ss_tmux_capture "$WINDOW" | grep -qE "$SS_READY_PATTERN"; then
-    ss_log "dispatch: done job=$JOB session=$SID window=$WINDOW"
-    exit 0
-  fi
-  sleep 0.5
-done
-ss_log "dispatch: TIMEOUT job=$JOB session=$SID window=$WINDOW"
+# Drive the turn to completion (start-then-done handshake), denying any
+# out-of-allowlist permission prompt so the worker never stalls.
+if ss_tmux_drive_turn "$WINDOW" 150; then
+  ss_log "dispatch: done job=$JOB session=$SID window=$WINDOW"
+else
+  ss_log "dispatch: TIMEOUT job=$JOB session=$SID window=$WINDOW"
+fi
 exit 0

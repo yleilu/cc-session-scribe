@@ -46,6 +46,10 @@ while IFS=$'\t' read -r JOB MODE MANIFEST; do
 
   GRAIN="$(ss_scribe_grain_dir "$JOB" "$PROJECT" "$SESSION_ID")"
   mkdir -p "$GRAIN" 2>/dev/null || true
+  # Record the project's absolute path once, so the COLD dream trigger can grant
+  # the project dir later (it has only the project basename from the partition).
+  PROJ_DIR_MARK="$SS_STORE/$JOB/$PROJECT/.project"
+  [[ -n "$CWD" && ! -f "$PROJ_DIR_MARK" ]] && printf '%s\n' "$CWD" > "$PROJ_DIR_MARK" 2>/dev/null || true
   DISPATCH_FILE="$(printf '%s.%s.%s.%s.%s.txt' "$SS_TMP_PREFIX" "$SESSION_ID" "$JOB" "$NOW_TS" "$$")"
   {
     printf '[scribe diff session:%s job:%s project:%s cursor:%d->%d store:%s]\n' \

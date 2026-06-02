@@ -216,6 +216,34 @@ ss_tmux_is_perm_dialog() {
   ss_tmux_capture "$1" | grep -qE "$SS_PERM_DIALOG_PATTERN"
 }
 
+# ss_tmux_drive_turn <window> [<max_secs>] — drive one worker turn to completion.
+# First wait for the turn to START (the ready prompt leaves — up to 15s; a
+# trivial instant turn just proceeds), then wait for it to FINISH (ready
+# returns), DENYING any out-of-allowlist permission dialog meanwhile so the
+# worker never stalls. Returns 0 (done) or 1 (timeout). This start-then-done
+# handshake avoids matching the stale pre-turn `❯` as a premature completion.
+ss_tmux_drive_turn() {
+  local name="$1" max="${2:-200}"
+  local start_deadline=$(( $(date +%s) + 15 ))
+  while (( $(date +%s) < start_deadline )); do
+    ss_tmux_is_perm_dialog "$name" && break
+    ss_tmux_capture "$name" | grep -qE "$SS_READY_PATTERN" || break
+    sleep 0.5
+  done
+  local deadline=$(( $(date +%s) + max ))
+  while (( $(date +%s) < deadline )); do
+    if ss_tmux_is_perm_dialog "$name"; then
+      tmux send-keys -t "$SS_TMUX_SESSION:$name" Escape 2>/dev/null || true
+      ss_log "drive: denied off-script prompt window=$name"
+      sleep 1
+      continue
+    fi
+    ss_tmux_capture "$name" | grep -qE "$SS_READY_PATTERN" && return 0
+    sleep 0.5
+  done
+  return 1
+}
+
 # --- Job discovery: scan ~/.claude/agents/ for cc-session-scribe-tagged jobs ---
 # Prints one TSV line per job: job_name \t mode(single|multi) \t manifest_path
 SS_AGENTS_DIR="${SS_AGENTS_DIR:-$HOME/.claude/agents}"
@@ -267,6 +295,45 @@ ss_scribe_worker() {
   if [[ "$mode" == "multi" ]]; then printf '%s--scribe' "$job"; else printf '%s' "$job"; fi
 }
 
+# ss_dream_worker <job> <mode> — the registered agent for the dream phase.
+ss_dream_worker() {
+  local job="$1" mode="$2"
+  if [[ "$mode" == "multi" ]]; then printf '%s--dream' "$job"; else printf '%s' "$job"; fi
+}
+
+# --- watermarks TSV: unit \t job \t committed_through \t last_run_ts \t status ---
+# Wrap in ss_flock "watermarks". committed_through is an epoch; the cold dream
+# trigger compares it to the store subtree's newest file mtime (decision S6).
+ss_wm_get() {
+  local unit="$1" job="$2"
+  [[ -f "$SS_WATERMARKS" ]] || { echo 0; return; }
+  awk -F'\t' -v u="$unit" -v j="$job" \
+    '$1==u && $2==j {print ($3==""?0:$3); f=1; exit} END{if(!f) print 0}' "$SS_WATERMARKS"
+}
+
+ss_wm_set() {
+  local unit="$1" job="$2" ct="$3" last="$4" status="$5"
+  ss_state_init
+  local tmp; tmp="$(mktemp "${SS_WATERMARKS}.XXXXXX")"
+  [[ -f "$SS_WATERMARKS" ]] && awk -F'\t' -v u="$unit" -v j="$job" '!($1==u && $2==j)' "$SS_WATERMARKS" > "$tmp"
+  printf '%s\t%s\t%s\t%s\t%s\n' "$unit" "$job" "$ct" "$last" "$status" >> "$tmp"
+  mv "$tmp" "$SS_WATERMARKS"
+}
+
+# ss_newest_mtime <dir> — epoch mtime of the newest file under dir (0 if none).
+# Portable: BSD `stat -f %m` then GNU `stat -c %Y`. Excludes dotfiles markers.
+ss_newest_mtime() {
+  local dir="$1" newest=0 m f
+  while IFS= read -r f; do
+    # GNU `stat -c %Y` first (validate numeric — GNU's `-f` means filesystem,
+    # not a format, so we must not rely on it); fall back to BSD `stat -f %m`.
+    m="$(stat -c %Y "$f" 2>/dev/null)"
+    [[ "$m" =~ ^[0-9]+$ ]] || m="$(stat -f %m "$f" 2>/dev/null)"
+    [[ "$m" =~ ^[0-9]+$ ]] && (( m > newest )) && newest=$m
+  done < <(find "$dir" -type f ! -name '.project' 2>/dev/null)
+  echo "$newest"
+}
+
 # ss_job_cadence_threshold <manifest> — the <n> from scribe-cadence (default 5).
 ss_job_cadence_threshold() {
   local v; v="$(ss_frontmatter_value "$1" "scribe-cadence")"
@@ -282,21 +349,27 @@ ss_scribe_grain_dir() {
   printf '%s/%s/%s/%s' "$SS_STORE" "$job" "$project" "$sid"
 }
 
+# ss_dirs_add_args <manifest> <project_cwd> — extra declared `dirs` as --add-dir
+# args (<project> resolved to cwd, ~ expanded). The `dirs` frontmatter is a
+# YAML/JSON-ish list; we strip brackets/quotes and split on commas.
+ss_dirs_add_args() {
+  local manifest="$1" project_cwd="$2"
+  local dirs; dirs="$(ss_frontmatter_value "$manifest" "dirs")"
+  [[ -z "$dirs" ]] && return 0
+  dirs="${dirs//[\[\]\"\x27]/}"
+  local d
+  for d in ${dirs//,/ }; do
+    d="${d/<project>/$project_cwd}"
+    d="${d/#\~/$HOME}"
+    [[ -n "$d" ]] && printf -- '--add-dir %s ' "$d"
+  done
+}
+
 ss_build_add_dir_args() {
-  # ss_build_add_dir_args <grain_dir> <project_cwd> <manifest>
+  # ss_build_add_dir_args <grain_dir> <project_cwd> <manifest>  (scribe)
   local grain="$1" project_cwd="$2" manifest="$3"
   mkdir -p "$grain" 2>/dev/null || true
   printf -- '--add-dir %s ' "$grain"
   [[ -n "$project_cwd" && -d "$project_cwd" ]] && printf -- '--add-dir %s ' "$project_cwd"
-  # extra dirs: `dirs` frontmatter is a YAML/JSON-ish list; <project> resolves to cwd.
-  local dirs; dirs="$(ss_frontmatter_value "$manifest" "dirs")"
-  if [[ -n "$dirs" ]]; then
-    dirs="${dirs//[\[\]\"\x27]/}"
-    local d
-    for d in ${dirs//,/ }; do
-      d="${d/<project>/$project_cwd}"
-      d="${d/#\~/$HOME}"
-      [[ -n "$d" ]] && printf -- '--add-dir %s ' "$d"
-    done
-  fi
+  ss_dirs_add_args "$manifest" "$project_cwd"
 }
