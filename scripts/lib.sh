@@ -26,6 +26,9 @@ SS_CURSORS="${SS_CURSORS:-$SS_STATE_DIR/cursors}"        # TSV: session  job  cu
 SS_WATERMARKS="${SS_WATERMARKS:-$SS_STATE_DIR/watermarks}" # TSV: unit  job  committed_through  last_run  status (M2)
 SS_TMUX_SESSION="${SS_TMUX_SESSION:-cc-session-scribe}"
 SS_DISPATCHER="${SS_DISPATCHER:-$SS_PLUGIN_ROOT/scripts/hook-dispatcher.sh}"
+# claude binary: prefer PATH (hook runs inside a claude session), fall back to
+# the common install location (tmux's spawned shell may lack ~/.local/bin).
+SS_CLAUDE_BIN="${SS_CLAUDE_BIN:-$(command -v claude 2>/dev/null || echo "$HOME/.local/bin/claude")}"
 SS_TMP_PREFIX="${SS_TMP_PREFIX:-/tmp/cc-session-scribe-dispatch}"
 
 # Scribe cadence default (5 user messages); the interval form lands in M1.
@@ -33,7 +36,10 @@ SS_THRESHOLD="${SS_THRESHOLD:-5}"
 
 # Worker-ready detection (M1 driving).
 SS_READY_TIMEOUT="${SS_READY_TIMEOUT:-60}"
-SS_READY_PATTERN="${SS_READY_PATTERN:-(-- INSERT --|❯ )}"
+# Ready prompt is a bare `❯` (capture-pane -J strips the trailing space, so do
+# NOT require one). Safe because the drive loop checks the permission dialog
+# (`❯ 1.`) FIRST, and worker dirs are pre-trusted (no trust-dialog `❯`).
+SS_READY_PATTERN="${SS_READY_PATTERN:-(-- INSERT --|❯)}"
 
 # --- Logging ---
 ss_log() {
@@ -89,4 +95,208 @@ ss_flock() {
   "$@" || rc=$?
   ss_release_lock "$lockdir"
   return $rc
+}
+
+# ============================================================================
+# M1 additions — scribe multi-job: TSV cursors, diff, tmux driving, discovery.
+# ============================================================================
+
+# --- cursors TSV: one line per (session, job): sid \t job \t cursor \t last_run_ts ---
+# Read/write should be wrapped in ss_flock "cursors" by the caller.
+ss_cursor_get() {
+  local sid="$1" job="$2"
+  [[ -f "$SS_CURSORS" ]] || { echo 0; return; }
+  awk -F'\t' -v s="$sid" -v j="$job" \
+    '$1==s && $2==j {print $3; f=1; exit} END{if(!f) print 0}' "$SS_CURSORS"
+}
+
+ss_cursor_set() {
+  local sid="$1" job="$2" cursor="$3" ts="$4"
+  ss_state_init
+  local tmp; tmp="$(mktemp "${SS_CURSORS}.XXXXXX")"
+  if [[ -f "$SS_CURSORS" ]]; then
+    awk -F'\t' -v s="$sid" -v j="$job" '!($1==s && $2==j)' "$SS_CURSORS" > "$tmp"
+  fi
+  printf '%s\t%s\t%s\t%s\n' "$sid" "$job" "$cursor" "$ts" >> "$tmp"
+  mv "$tmp" "$SS_CURSORS"
+}
+
+# --- Count new USER messages in JSONL since cursor (user-only — decision S4) ---
+ss_count_new_user_msgs() {
+  local jsonl="$1" cursor="$2" total
+  total=$(awk 'END{print NR}' "$jsonl")
+  if (( cursor >= total )); then echo 0; return; fi
+  sed -n "$((cursor + 1)),${total}p" "$jsonl" \
+    | jq -r 'select(.type == "user") | "u"' 2>/dev/null \
+    | wc -l | tr -d ' ' || true
+}
+
+# --- Transcript line count (cursor unit = JSONL line offset, awk NR) ---
+ss_transcript_lines() { awk 'END{print NR}' "$1"; }
+
+# --- Extract diff text (user + assistant text only), capped ---
+ss_extract_diff() {
+  local jsonl="$1" from="$2" to="$3" cap="${4:-2000}"
+  { sed -n "$((from + 1)),${to}p" "$jsonl" \
+    | jq -r 'select(.type == "user" or .type == "assistant") |
+        if .message.content then
+          "[" + .type + "] " + (
+            if (.message.content | type) == "string" then .message.content
+            elif (.message.content | type) == "array" then
+              [.message.content[] | select(.type == "text") | .text] | join("\n")
+            else "" end
+          )
+        else empty end' 2>/dev/null \
+    | head -c "$cap"; } || true
+}
+
+# --- Deterministic tmux window name (decision S14): <worker>-<first8(sid)> ---
+# The live tmux server is the worker->window map; spawn and resume compute this
+# identically, so a mismatch degrades to a (correct) cold re-spawn.
+ss_window_name() {
+  local worker="$1" sid="$2"
+  printf '%s-%s' "$worker" "${sid:0:8}"
+}
+
+ss_tmux_ensure_session() {
+  if ! tmux has-session -t "$SS_TMUX_SESSION" 2>/dev/null; then
+    tmux new-session -d -s "$SS_TMUX_SESSION" -n main
+    ss_log "tmux: created session $SS_TMUX_SESSION"
+  fi
+}
+
+ss_tmux_has_window() {
+  tmux list-windows -t "$SS_TMUX_SESSION" -F '#W' 2>/dev/null | grep -qFx "$1"
+}
+
+ss_tmux_kill_window() {
+  tmux kill-window -t "${SS_TMUX_SESSION}:$1" 2>/dev/null || true
+}
+
+ss_tmux_capture() {
+  tmux capture-pane -t "${SS_TMUX_SESSION}:$1" -p -J 2>/dev/null
+}
+
+# Wait for the ready prompt. Dirs are pre-trusted so the only bottom-line `❯`
+# is the real input prompt (not the trust dialog — see CLAUDE.md gotcha).
+ss_tmux_wait_ready() {
+  local name="$1" timeout="${2:-$SS_READY_TIMEOUT}"
+  local deadline=$(( $(date +%s) + timeout ))
+  while (( $(date +%s) < deadline )); do
+    ss_tmux_capture "$name" | grep -qE "$SS_READY_PATTERN" && return 0
+    sleep 0.5
+  done
+  return 1
+}
+
+# Send a line then Enter. The 1s gap lets the TUI consume the literal text before
+# Enter is treated as submit (0.1s is unreliable on a fresh spawn).
+ss_tmux_send_line() {
+  local name="$1" line="$2"
+  tmux send-keys -t "${SS_TMUX_SESSION}:${name}" -l -- "$line"
+  sleep 1
+  tmux send-keys -t "${SS_TMUX_SESSION}:${name}" Enter
+}
+
+# Send multi-line content (a diff) as a single paste, then submit. Pasting
+# avoids per-line Enter mis-submits that `send-keys -l` would cause.
+ss_tmux_send_file() {
+  local name="$1" file="$2"
+  tmux load-buffer -b ss-diff "$file" 2>/dev/null || return 1
+  tmux paste-buffer -t "${SS_TMUX_SESSION}:${name}" -b ss-diff -d 2>/dev/null || true
+  sleep 1
+  tmux send-keys -t "${SS_TMUX_SESSION}:${name}" Enter
+}
+
+# --- Permission-dialog signature (out-of-allowlist write → the driver denies) ---
+# A permission/confirm dialog shows a numbered "❯ 1." choice list with a
+# "Do you want to" / "allow" prompt; the ready prompt has none of that.
+SS_PERM_DIALOG_PATTERN="${SS_PERM_DIALOG_PATTERN:-(Do you want|❯ 1\.|allow all edits)}"
+ss_tmux_is_perm_dialog() {
+  ss_tmux_capture "$1" | grep -qE "$SS_PERM_DIALOG_PATTERN"
+}
+
+# --- Job discovery: scan ~/.claude/agents/ for cc-session-scribe-tagged jobs ---
+# Prints one TSV line per job: job_name \t mode(single|multi) \t manifest_path
+SS_AGENTS_DIR="${SS_AGENTS_DIR:-$HOME/.claude/agents}"
+
+ss_frontmatter_value() {
+  # ss_frontmatter_value <file> <key> — value of `key:` in the YAML frontmatter.
+  local file="$1" key="$2"
+  awk -v k="$key" '
+    /^---[[:space:]]*$/ { c++; if (c>=2) exit; next }
+    c==1 {
+      line=$0
+      if (line ~ "^[[:space:]]*" k "[[:space:]]*:") {
+        sub("^[[:space:]]*" k "[[:space:]]*:[[:space:]]*", "", line)
+        gsub(/^["'\''[:space:]]+|["'\''[:space:]]+$/, "", line)
+        print line; exit
+      }
+    }' "$file" 2>/dev/null
+}
+
+ss_list_jobs() {
+  [[ -d "$SS_AGENTS_DIR" ]] || return 0
+  local f name
+  # single-file jobs: ~/.claude/agents/*.md
+  for f in "$SS_AGENTS_DIR"/*.md; do
+    [[ -f "$f" ]] || continue
+    name="$(ss_frontmatter_value "$f" "cc-session-scribe")"
+    [[ -n "$name" ]] && printf '%s\tsingle\t%s\n' "$name" "$f"
+  done
+  # multi-agent jobs: ~/.claude/agents/<job>/main.md
+  for f in "$SS_AGENTS_DIR"/*/main.md; do
+    [[ -f "$f" ]] || continue
+    name="$(ss_frontmatter_value "$f" "cc-session-scribe")"
+    [[ -n "$name" ]] && printf '%s\tmulti\t%s\n' "$name" "$f"
+  done
+}
+
+# ss_agent_registered <name> — path of the agent file declaring `name: <name>`,
+# or empty if none. Minimal job-verify: an unregistered worker would silently
+# run as the DEFAULT agent (job-agent gotcha), so the hook skips it.
+ss_agent_registered() {
+  local name="$1"
+  grep -rlE "^name:[[:space:]]*${name}[[:space:]]*$" "$SS_AGENTS_DIR" --include='*.md' 2>/dev/null | head -1
+}
+
+# ss_scribe_worker <job> <mode> — the registered agent name for the scribe phase.
+# single → the job name itself; multi → <job>--scribe (must be registered).
+ss_scribe_worker() {
+  local job="$1" mode="$2"
+  if [[ "$mode" == "multi" ]]; then printf '%s--scribe' "$job"; else printf '%s' "$job"; fi
+}
+
+# ss_job_cadence_threshold <manifest> — the <n> from scribe-cadence (default 5).
+ss_job_cadence_threshold() {
+  local v; v="$(ss_frontmatter_value "$1" "scribe-cadence")"
+  v="${v%%msg*}"; v="${v%% *}"
+  [[ "$v" =~ ^[0-9]+$ ]] && echo "$v" || echo "$SS_THRESHOLD"
+}
+
+# --- Allowlist (decision S12=A): the full set, granted via --add-dir AT SPAWN ---
+# Defaults: the store grain dir + the session's project dir. Plus the job's
+# unioned `dirs` (with <project> resolved). Echoes ready-to-use --add-dir args.
+ss_scribe_grain_dir() {
+  local job="$1" project="$2" sid="$3"
+  printf '%s/%s/%s/%s' "$SS_STORE" "$job" "$project" "$sid"
+}
+
+ss_build_add_dir_args() {
+  # ss_build_add_dir_args <grain_dir> <project_cwd> <manifest>
+  local grain="$1" project_cwd="$2" manifest="$3"
+  mkdir -p "$grain" 2>/dev/null || true
+  printf -- '--add-dir %s ' "$grain"
+  [[ -n "$project_cwd" && -d "$project_cwd" ]] && printf -- '--add-dir %s ' "$project_cwd"
+  # extra dirs: `dirs` frontmatter is a YAML/JSON-ish list; <project> resolves to cwd.
+  local dirs; dirs="$(ss_frontmatter_value "$manifest" "dirs")"
+  if [[ -n "$dirs" ]]; then
+    dirs="${dirs//[\[\]\"\x27]/}"
+    local d
+    for d in ${dirs//,/ }; do
+      d="${d/<project>/$project_cwd}"
+      d="${d/#\~/$HOME}"
+      [[ -n "$d" ]] && printf -- '--add-dir %s ' "$d"
+    done
+  fi
 }
