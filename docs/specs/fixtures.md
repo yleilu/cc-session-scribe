@@ -39,10 +39,12 @@ production agent prose.
 Shared facts (so the traces don't repeat them):
 - Scribe is **always per-session** and **scope-free**; it writes the fixed partition
   `<store>/<job>/<project>/<session>/` (`<store>` = `~/.cc-session-scribe/store/`).
-- Workers spawn as **interactive `claude --agent`** (tmux + `send-keys`),
-  `--disallowed-tools "Bash"`, `acceptEdits`, marker env. The full allowlist — defaults (the
-  store partition + the unit's project dir) ∪ the unioned `dirs` — is granted **via `--add-dir`
-  at spawn**; in-scope writes auto-approve under `acceptEdits`. The driver's only runtime job is
+- Workers spawn as **interactive `claude --agent`** (tmux + `send-keys`), marker env. Safe-write
+  jobs use `--disallowed-tools "Bash"` + `acceptEdits` + a generated allow-list; **`allow-bash`
+  jobs (doc-updater, insight-observer) use `bypassPermissions`** (no clamp, unconfined by
+  `--add-dir`). The full allowlist — defaults (the store partition + the unit's project dir) ∪
+  the unioned `dirs` — is granted **via `--add-dir` at spawn**; under `acceptEdits` in-scope
+  writes auto-approve and the driver's only runtime job is
   to **deny** any permission prompt that appears (a truly out-of-allowlist, off-script write) so
   the worker doesn't stall — no path parsing, no runtime `/add-dir`, no membership logic.
 - Dream fans out **per-project automatically** unless `scope: global`. `committed_through`
@@ -255,8 +257,9 @@ spawn one fresh `insight-observer--dream` worker, granted **at spawn** (via `--a
 full allowlist: the **whole** store subtree `<store>/insight-observer/` (read all projects) ∪
 the declared `dirs` (`~/.claude`) — **no single project dir** (global has none) —
 `send-keys` the single watermark → worker synthesizes across projects, drafts an edit to
-`~/.claude/…`, spawns **`insight-observer--reviewer`** (Agent tool) to vet it; the write into
-`~/.claude` is in-allowlist, so it **auto-approves** under `acceptEdits` (no prompt) → worker
+`~/.claude/…`, spawns **`insight-observer--reviewer`** (Agent tool) to vet it; insight-observer
+is `allow-bash` so the worker runs `bypassPermissions` — the write into `~/.claude` (its declared
+`dirs` grant) proceeds with **no prompt** (bypass does not gate writes) → worker
 writes approved edits → the single `committed_through` advances on success. The user later
 reviews the `~/.claude` diff with their **own git**.
 
@@ -269,9 +272,10 @@ reviews the `~/.claude` diff with their **own git**.
   worker's `tools:` (here it is), and the helper is a registered `<job>--<role>` agent. Tests
   multi-agent **with** orchestration.
 - ✅ **`dirs` in the role file, granted at spawn** — `~/.claude` is declared in `dream.md`
-  (not `main.md`), unioned into the allowlist, and `--add-dir`-granted **at spawn**; in-scope
-  writes auto-approve under `acceptEdits`. A truly out-of-allowlist write raises a prompt the
-  driver **denies** — no stall, no runtime membership logic.
+  (not `main.md`), unioned into the allowlist, and `--add-dir`-granted **at spawn**. Because
+  insight-observer is `allow-bash` (→ `bypassPermissions`), `--add-dir`/`dirs` is **advisory,
+  not runtime-enforced** (bypass ignores it; `job-verify` still flags `~/.claude` loudly), and
+  the driver's deny-out-of-scope guard — an `acceptEdits` property — does **not** apply here.
 - ✅ **Session-wide inheritance is a feature here** — the reviewer sub-agent inherits the
   `~/.claude` grant (it may need to read the proposed target). Confirms "union is session-wide,
   not per-agent" is the *intended* behavior, not just a limitation.
@@ -312,7 +316,8 @@ reviews the `~/.claude` diff with their **own git**.
   *(Authoring decision, M1/M3.)*
 - **`~/.claude` review affordance assumes git** — README should state the global-edit review
   workflow expects a versioned target. *(M3 — user docs.)*
-- **Not exercised by any fixture:** `allow-bash`, single-phase (scribe-only / dream-only)
+- **`allow-bash` IS exercised** — by doc-updater and insight-observer (both run `bypassPermissions`).
+- **Not exercised by any fixture:** single-phase (scribe-only / dream-only)
   jobs, the `scribe-cadence` interval form (`<n>m`/`<n>h`) and its `<n>msg | <interval>`
   OR-combinator, and the `dream-schedule` `<n>d` (days) form plus the anchored
   `<interval> @ HH:MM` form (all clock-time forms — not only the anchored one — need

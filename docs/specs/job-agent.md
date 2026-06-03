@@ -244,7 +244,10 @@ specs.)
 - **Granting the full allowlist at spawn (the allowlist).** The full allowlist — the
   defaults (the store partition + the unit's project dir) **unioned with** the unioned
   `dirs` — is **fully resolvable at spawn** and is granted via **`--add-dir` AT SPAWN**.
-  In-scope writes **auto-approve under `acceptEdits` (no prompt)**. The driver's **only**
+  In-scope writes **auto-approve with no prompt** — natively under `acceptEdits`, except claude
+  **v2.1.161** regressed to prompt even on in-scope `--add-dir` writes, so safe-write workers spawn
+  with a generated `--settings` **allow-list** (`Write(<dir>/**)`/`Edit(<dir>/**)` per granted dir)
+  that restores the silent in-scope write; an **out-of-scope** write still raises a prompt. The driver's **only**
   runtime job is to **DENY any permission prompt that appears** (= a truly out-of-allowlist,
   off-script write) so the worker doesn't stall — **no path parsing, no `/add-dir` at
   runtime, no runtime membership logic**. Helpers a worker spawns **inherit** the session's
@@ -256,8 +259,10 @@ specs.)
     set** with no per-dispatch narrowing. So an in-session "main agent" can't grant a worker
     its dirs — **bash must**, which is why `scope`/`dirs` are machine-readable frontmatter
     (bash resolves the per-project paths and `--add-dir`s the full allowlist at spawn).
-    Workers run **`acceptEdits`, never `bypassPermissions`** (a parent's bypass/accept mode
-    is inherited by sub-agents and cannot be overridden).
+    **Safe-write workers run `acceptEdits`** (plus the generated allow-list above);
+    **`allow-bash` workers run `bypassPermissions`** (the declared whole-envelope grant —
+    see *No `Bash`* below). A worker's mode is inherited by any sub-agent it spawns and
+    cannot be overridden, so the framework selects the mode **per job at the top-level spawn**.
 - **No `Bash` — clamped at spawn (the core guard).** The framework spawns every worker
   with `--disallowed-tools "Bash"`, which **removes `Bash` from the session regardless of
   the agent file's own `tools:`** (VM-confirmed — a user can't re-enable it by editing the
@@ -271,7 +276,8 @@ specs.)
     alone never works — only this explicit flag does (default off). **This makes the job
     effectively unconfined** — a shell bypasses *every* structural guard, not just the
     `Bash` one: it can run `git`/`tmux`/`claude`, **write anywhere regardless of
-    `--add-dir`**, and spawn unrestricted processes. So `allow-bash` is the user's
+    `--add-dir`** (doubly so — `allow-bash` runs the worker in `bypassPermissions`, which by
+    itself ignores `--add-dir`; see V5), and spawn unrestricted processes. So `allow-bash` is the user's
     deliberate, whole-envelope risk acceptance; `job-verify` flags it **loudly**. (It also
     lets a shell launch a headless `claude -p`, which breaches the charter's interactive-only
     **billing** constraint — not just write-scope.)
@@ -318,8 +324,9 @@ doc, an edit, a proposal; a report is one kind of act, not a required separate o
 
 Together they span the grain (auto per-project ×2, `scope: global` ×1), both layouts (single,
 multi+helper), the three acts (create / modify-in-project / modify-global), and three write
-locations (the store, the project's own tree, a global sensitive dir). Not exercised:
-`allow-bash` and single-phase jobs.
+locations (the store, the project's own tree, a global sensitive dir). `allow-bash` **is**
+exercised — doc-updater and insight-observer both set it (and so run `bypassPermissions`).
+Not exercised: single-phase jobs.
 
 ## Resolved decisions & VM-verified facts
 
@@ -336,11 +343,18 @@ locations (the store, the project's own tree, a global sensitive dir). Not exerc
   "Bash"` removes `Bash` from the session at init **even when the agent's own `tools:` lists
   it** — surgically (Read/Edit/Write remain), and the spawn tool (`Task`/`Agent`) is clampable
   the same way. So the framework can guarantee no-`Bash` workers regardless of the user's file.
-  CLI flag preferred over `--settings` (which a prior spike found suppressive).
+  The **Bash clamp** uses the CLI flag `--disallowed-tools` (a prior spike found `--settings`
+  suppressed the *tool set*). `--settings` is used **only** for the permission **allow-list**
+  (verified 2026-06-03 — it pre-approves `Write`/`Edit` to granted dirs and does **not** affect
+  the `--disallowed-tools` clamp; the two are independent).
 - **V5 — `--add-dir` = write-scope, and it propagates.** Spawning with `--add-dir <dirs>` +
-  `acceptEdits` auto-approves in-dir writes (no prompt) and never executes out-of-dir writes;
-  an `Agent`-tool helper **inherits** the dir scope. Two separate guarantees: the
-  **no-out-of-dir-write** block holds in *both* modes; the **no-stall** property holds only
+  `acceptEdits` (+ the generated allow-list) auto-approves in-dir writes (no prompt) and an
+  out-of-dir write raises a prompt the driver denies — so `--add-dir` **is** the write boundary;
+  an `Agent`-tool helper **inherits** the dir scope. **This boundary is an `acceptEdits` property
+  only:** under **`bypassPermissions`**, `--add-dir` does **not** bound writes (verified 2026-06-03
+  — a bypass-mode worker wrote a file outside every granted dir), so `allow-bash` (bypass) workers
+  are **unconfined by `--add-dir`**. The **no-out-of-dir-write** block (under `acceptEdits`) holds
+  in *both* headless and interactive; the **no-stall** property holds only
   **headless** — in **interactive** an out-of-allowlist write raises a permission prompt,
   which the send-keys driver resolves by **denying** it (see *Write-scope → Granting the
   full allowlist at spawn*); until that driver is built such a write stalls the worker (the
