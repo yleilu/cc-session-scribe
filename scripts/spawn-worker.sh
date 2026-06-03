@@ -18,23 +18,19 @@ ss_tmux_ensure_session
 [[ -d "$CWD" ]] || CWD="$HOME"
 
 # Permission MODE keyed on the allow-bash opt-in:
-#   default (safe-write, no opt-in) — acceptEdits + the Bash clamp (--disallowed-tools
-#     Bash) so no shell exists. claude v2.1.161 acceptEdits regressed to prompt even on
-#     in-scope --add-dir writes, so we pass a generated --settings allow-list (Write/Edit
-#     per granted dir) that auto-approves in-scope writes; an OUT-of-allowlist write still
-#     prompts and the driver denies it, so --add-dir stays the write boundary.
-#   allow-bash: true — the user's explicit trusted-shell grant. acceptEdits does NOT
-#     auto-approve Bash commands (each hits a prompt the driver would deny), so run in
-#     bypassPermissions: in-scope git/Bash never stalls. bypassPermissions does NOT honour
-#     --add-dir (the job is effectively unconfined; its SAFE-MODE + the host sandbox bound
-#     the rest).
+#   default (no opt-in) — acceptEdits auto-approves in-scope file edits, and Bash
+#     is clamped OFF entirely (--disallowed-tools Bash) so no Bash-command prompt
+#     can arise; an out-of-allowlist file write still prompts and the driver denies.
+#   allow-bash: true — the user's explicit trusted-shell grant. acceptEdits does
+#     NOT auto-approve Bash (each command hits a safety prompt the driver would
+#     deny), so run in bypassPermissions: in-scope git/Bash never stalls. --add-dir
+#     still scopes the workspace; the job's SAFE-MODE + the host sandbox bound the rest.
 if [[ "${SS_DISALLOW_BASH:-1}" == "0" ]]; then
-  PERM="bypassPermissions"; CLAMP=""; SETTINGS=""
+  PERM="bypassPermissions"; CLAMP=""
 else
   PERM="acceptEdits"; CLAMP="--disallowed-tools Bash"
-  SETTINGS="--settings $(ss_gen_allow_settings "$ADD_DIR_ARGS")"
 fi
-CMD="CC_SESSION_SCRIBE_WORKER=1 '$SS_CLAUDE_BIN' --agent '$WORKER' --permission-mode $PERM $ADD_DIR_ARGS $CLAMP $SETTINGS"
+CMD="CC_SESSION_SCRIBE_WORKER=1 '$SS_CLAUDE_BIN' --agent '$WORKER' --permission-mode $PERM $ADD_DIR_ARGS $CLAMP"
 
 # Create the worker window robustly. Two hazards:
 #   1) TARGET FORM: target the session as "<sess>:" (trailing colon), NOT bare

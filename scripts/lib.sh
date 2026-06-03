@@ -441,28 +441,3 @@ ss_build_add_dir_args() {
   [[ -n "$project_cwd" && -d "$project_cwd" ]] && printf -- '--add-dir %s ' "$project_cwd"
   ss_dirs_add_args "$manifest" "$project_cwd"
 }
-
-# ss_gen_allow_settings <add_dir_args> — write a settings JSON pre-approving Write/Edit to
-# each GRANTED dir, built from the --add-dir set ONLY, so claude v2.1.161 acceptEdits does NOT
-# prompt on in-scope writes while OUT-of-scope writes still prompt (and the driver denies
-# them). Do NOT add the cwd separately: the project/cwd dir is already in the --add-dir set,
-# and a `scope: global` job's cwd is $HOME (deliberately NOT --add-dir'd) — adding it would
-# auto-approve the whole home dir and break the --add-dir write boundary. Echoes the temp
-# settings-file path. (Paths with spaces remain an existing framework limitation.)
-ss_gen_allow_settings() {
-  local add_args="$1" tok grab=0
-  local dirs=()
-  for tok in $add_args; do
-    if [ "$grab" = 1 ]; then dirs+=("$tok"); grab=0; continue; fi
-    [ "$tok" = "--add-dir" ] && grab=1
-  done
-  local f; f="$(mktemp "${SS_TMP_PREFIX}.settings.XXXXXX")"
-  if [ "${#dirs[@]}" -eq 0 ]; then
-    printf '{"permissions":{"allow":[]}}\n' > "$f"
-  else
-    printf '%s\n' "${dirs[@]}" | jq -R . | jq -s \
-      '{ permissions: { allow: ( map("Write(" + . + "/**)") + map("Edit(" + . + "/**)") ) } }' \
-      > "$f" 2>/dev/null
-  fi
-  printf '%s' "$f"
-}
