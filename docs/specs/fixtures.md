@@ -40,7 +40,7 @@ Shared facts (so the traces don't repeat them):
 - Scribe is **always per-session** and **scope-free**; it writes the fixed partition
   `<store>/<job>/<project>/<session>/` (`<store>` = `~/.cc-session-scribe/store/`).
 - Workers spawn as **interactive `claude --agent`** (tmux + `send-keys`), marker env. Safe-write
-  jobs use `--disallowed-tools "Bash"` + `acceptEdits` + a generated allow-list; **`allow-bash`
+  jobs use `--disallowed-tools "Bash"` + `acceptEdits`; **`allow-bash`
   jobs (doc-updater, insight-observer) use `bypassPermissions`** (no clamp, unconfined by
   `--add-dir`). The full allowlist — defaults (the store partition + the unit's project dir) ∪
   the unioned `dirs` — is granted **via `--add-dir` at spawn**; under `acceptEdits` in-scope

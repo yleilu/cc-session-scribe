@@ -211,7 +211,7 @@ specs.)
 
 - **The act is the agent's decision.** What the dream-worker does with its findings —
   create a file, edit specific files, edit a git-tracked location — is up to the job. The
-  framework just **persists what the agent writes** (bounded by the permission allow-list);
+  framework just **persists what the agent writes** (bounded by the `--add-dir` allowlist);
   there is no framework "apply" mode. *How* an act is persisted or reviewed (any git
   handling, review-before-live, etc.) is a scribe/dream-spec concern, not part of this
   contract.
@@ -244,10 +244,11 @@ specs.)
 - **Granting the full allowlist at spawn (the allowlist).** The full allowlist — the
   defaults (the store partition + the unit's project dir) **unioned with** the unioned
   `dirs` — is **fully resolvable at spawn** and is granted via **`--add-dir` AT SPAWN**.
-  In-scope writes **auto-approve with no prompt** — natively under `acceptEdits`, except claude
-  **v2.1.161** regressed to prompt even on in-scope `--add-dir` writes, so safe-write workers spawn
-  with a generated `--settings` **allow-list** (`Write(<dir>/**)`/`Edit(<dir>/**)` per granted dir)
-  that restores the silent in-scope write; an **out-of-scope** write still raises a prompt. The driver's **only**
+  In-scope writes **auto-approve with no prompt** under `acceptEdits`; an **out-of-scope** write
+  raises a prompt. **Gotcha (verified 2026-06-03):** writes under **`~/.claude`** are protected by
+  `claude` **regardless of permission mode** — `acceptEdits` won't auto-approve them and a
+  `permissions.allow` rule **cannot** override it — so the store and any write target must live
+  **outside `~/.claude`**. The driver's **only**
   runtime job is to **DENY any permission prompt that appears** (= a truly out-of-allowlist,
   off-script write) so the worker doesn't stall — **no path parsing, no `/add-dir` at
   runtime, no runtime membership logic**. Helpers a worker spawns **inherit** the session's
@@ -259,7 +260,7 @@ specs.)
     set** with no per-dispatch narrowing. So an in-session "main agent" can't grant a worker
     its dirs — **bash must**, which is why `scope`/`dirs` are machine-readable frontmatter
     (bash resolves the per-project paths and `--add-dir`s the full allowlist at spawn).
-    **Safe-write workers run `acceptEdits`** (plus the generated allow-list above);
+    **Safe-write workers run `acceptEdits`** (+ the `--disallowed-tools Bash` clamp);
     **`allow-bash` workers run `bypassPermissions`** (the declared whole-envelope grant —
     see *No `Bash`* below). A worker's mode is inherited by any sub-agent it spawns and
     cannot be overridden, so the framework selects the mode **per job at the top-level spawn**.
@@ -344,11 +345,10 @@ Not exercised: single-phase jobs.
   it** — surgically (Read/Edit/Write remain), and the spawn tool (`Task`/`Agent`) is clampable
   the same way. So the framework can guarantee no-`Bash` workers regardless of the user's file.
   The **Bash clamp** uses the CLI flag `--disallowed-tools` (a prior spike found `--settings`
-  suppressed the *tool set*). `--settings` is used **only** for the permission **allow-list**
-  (verified 2026-06-03 — it pre-approves `Write`/`Edit` to granted dirs and does **not** affect
-  the `--disallowed-tools` clamp; the two are independent).
+  suppressed the *tool set*). The framework uses **no `--settings`**: once the store lives outside
+  `~/.claude`, in-scope writes need no allow-rule — `acceptEdits` auto-approves them natively (V5).
 - **V5 — `--add-dir` = write-scope, and it propagates.** Spawning with `--add-dir <dirs>` +
-  `acceptEdits` (+ the generated allow-list) auto-approves in-dir writes (no prompt) and an
+  `acceptEdits` auto-approves in-dir writes (no prompt) and an
   out-of-dir write raises a prompt the driver denies — so `--add-dir` **is** the write boundary;
   an `Agent`-tool helper **inherits** the dir scope. **This boundary is an `acceptEdits` property
   only:** under **`bypassPermissions`**, `--add-dir` does **not** bound writes (verified 2026-06-03

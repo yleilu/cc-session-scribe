@@ -84,8 +84,9 @@ bash dispatcher finds due jobs, windows the new scribe output, and drives an int
   allowlist AT SPAWN** — the defaults (the unit's store subtree to read scribe output + the
   unit's project dir, so e.g. doc-updater writes into this project's tree; a `global` job gets
   no single project dir) **unioned with the job's unioned `dirs:`** (`<project>` resolved to
-  *this* project). Safe-write workers run `acceptEdits` (+ a spawn-time allow-list) so in-scope
-  writes don't prompt; **`allow-bash` workers (e.g. doc-updater, insight-observer) run
+  *this* project). Safe-write workers run `acceptEdits` so in-scope
+  writes don't prompt (the store lives **outside `~/.claude`**, which `claude` write-protects
+  regardless of mode); **`allow-bash` workers (e.g. doc-updater, insight-observer) run
   `bypassPermissions`** and are unconfined by `--add-dir`. For `acceptEdits` workers the driver's
   only runtime job is to **deny** any permission prompt that appears (a truly out-of-allowlist,
   off-script write) so the worker doesn't stall — see Write-scope in
