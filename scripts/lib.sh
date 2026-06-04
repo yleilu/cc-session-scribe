@@ -307,6 +307,12 @@ ss_tmux_run_turn() {
   # consecutive captures. Compare consecutive in-loop captures (NOT a pre-send
   # baseline): a lost submit shows the static unsubmitted paste, whose captures
   # are identical, so it never trips "started" and correctly fails.
+  # NB: the is_busy/perm fast-hint is safe to lean on for the WATERMARK-advancing
+  # caller (dream) only because dream spawns a FRESH window per cycle — no stale
+  # prior-turn spinner can false-start it. (A warm scribe worker's completed prior
+  # turn shows the done-form, which carries no "(Ns" anyway, and scribe advances
+  # its cursor at dispatch, so a false-start there cannot false-advance.) If dream
+  # workers ever become warm, gate this hint on a fresh-window check.
   local sd=$(( $(date +%s) + SS_TURN_START_WINDOW )) started=0
   local prev cur; prev="$(ss_tmux_pane_sig "$name")"
   while (( $(date +%s) < sd )); do

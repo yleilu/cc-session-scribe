@@ -85,7 +85,10 @@ output (the framework imposes no file layout — see Output).
   re-scanned. Atomic line rewrites under per-key `mkdir` locks (`~/.cc-session-scribe/locks/`) —
   BSD/bash-3.2 safe.
 - **Driving (shared by dream):** the dispatcher `send-keys` the phase + diff into the
-  session and watches the pane. The full allowlist was granted via `--add-dir` **at spawn**, so
+  session and watches the pane to drive the turn to completion — the worker is **busy** while the
+  pane keeps changing (thinking / streaming / a tool or sub-agent running) and **done** once it
+  stays quiescent; this activity signal is version-robust and not tied to any spinner text. The
+  full allowlist was granted via `--add-dir` **at spawn**, so
   in-scope writes auto-approve under `acceptEdits` (no prompt); the driver's **only** runtime
   job is to **deny** any permission prompt that appears (= a truly out-of-allowlist, off-script
   write) so the worker doesn't stall. **No** path parsing, **no** runtime `/add-dir`, **no**
