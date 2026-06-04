@@ -22,6 +22,15 @@ SS_STATE_DIR="${CC_SESSION_SCRIBE_DIR:-$HOME/.cc-session-scribe}"
 SS_LOG="${SS_LOG:-$SS_STATE_DIR/log}"
 SS_LOCKS_DIR="${SS_LOCKS_DIR:-$SS_STATE_DIR/locks}"
 SS_STORE="${SS_STORE:-$SS_STATE_DIR/store}"
+# Resolve the store to its REAL path when it exists. The store may be a symlink
+# (e.g. relocated into an Obsidian vault outside ~/.claude). --add-dir and the
+# worker's canonicalized write must agree, or claude treats the write as
+# out-of-scope, prompts, and the driver denies a LEGITIMATE write — the artifact
+# is lost while the turn still "completes" (watermark wrongly advanced). pwd -P
+# canonicalizes; BSD-safe.
+if [ -e "$SS_STORE" ]; then
+  SS_STORE="$(cd "$SS_STORE" 2>/dev/null && pwd -P || printf '%s' "$SS_STORE")"
+fi
 SS_CURSORS="${SS_CURSORS:-$SS_STATE_DIR/cursors}"        # TSV: session  job  cursor  last-run-ts (M1)
 SS_WATERMARKS="${SS_WATERMARKS:-$SS_STATE_DIR/watermarks}" # TSV: unit  job  committed_through  last_run  status (M2)
 SS_TMUX_SESSION="${SS_TMUX_SESSION:-cc-session-scribe}"
