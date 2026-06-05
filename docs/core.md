@@ -45,8 +45,11 @@ flowchart TB
     File --> DA
 ```
 
-The **framework** owns the triggers, gating, and persistence. The **user** owns the
-analysis and the decisions — expressed in a job-agent.
+The **framework** owns the four arrows — trigger, gate, dispatch, and persist — plus the
+**scope it grants** a job (its read/write dirs). Here *persist* means tracking **progress
+markers** (cursor / watermark / units ledger), not the job's output: the framework is
+**blind** to what scribe and dream write — it never reads or dictates where or what they
+write. The **user** owns the analysis and the decisions — expressed in a job-agent.
 
 ## Job-agents: the program
 

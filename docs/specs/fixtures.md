@@ -31,24 +31,44 @@ Stop hook → gate → scribe worker → store   …   schedule → dream fan-ou
 ```
 
 **How to review the design with them:** walk each trace. If a step **can't be expressed**
-in the current mechanism — a path the framework can't form, a dir it can't grant, a decision
+in the current mechanism — a component the framework can't hand, a dir it can't grant, a decision
 bash can't make without reading prose — that's a **design gap**, recorded under *Design
 checks*. The frontmatter shown is *illustrative* (enough to trace the mechanics), not
 production agent prose.
 
 Shared facts (so the traces don't repeat them):
-- Scribe is **always per-session** and **scope-free**; it writes the fixed partition
-  `<store>/<job>/<project>/<session>/` (`<store>` = `~/.cc-session-scribe/store/`).
-- Workers spawn as **interactive `claude --agent`** (tmux + `send-keys`), marker env. Safe-write
-  jobs use `--disallowed-tools "Bash"` + `acceptEdits`; **`allow-bash`
-  jobs (doc-updater, insight-observer) use `bypassPermissions`** (no clamp, unconfined by
-  `--add-dir`). The full allowlist — defaults (the store partition + the unit's project dir) ∪
-  the unioned `dirs` — is granted **via `--add-dir` at spawn**; under `acceptEdits` in-scope
-  writes auto-approve and the driver's only runtime job is
-  to **deny** any permission prompt that appears (a truly out-of-allowlist, off-script write) so
-  the worker doesn't stall — no path parsing, no runtime `/add-dir`, no membership logic.
+- The framework is **blind to a job's output** — it never resolves, stats, or scans WHERE a job
+  writes. The **contract** owns the output (location + format); the framework hands the worker a
+  closed **COMPONENT SET** and grants the **scope**, then runs the pipeline. The component set is:
+  `<store>` (the granted-scope root, `~/.cc-session-scribe/store/`), `<project>` (the writing
+  session's human-readable project label, e.g. repo basename), `<project-root>` (that project's
+  resolved cwd), `<date>`, `<session>`, `<job>`. Each fixture references these; the framework
+  imposes no layout of its own.
+- **Named default layout** (the *contract's* convention the fixtures follow, NOT a framework
+  partition): per-project scribe writes `<store>/<project>/<date>/<session>/<job>.md`;
+  a `scope: global` scribe is project-LESS and writes `<store>/_global/<date>/<session>/<job>.md`.
+  A **filename guard** holds in both phases: a scribe leaf is **always** `<job>.md`; a dream-out
+  leaf is **never** `<job>.md` (anti-self-ingest). Scribe is **always per-session**; only its
+  `_global` vs per-`<project>` partition reflects the job's `scope`.
+- **Grant model.** The framework grants the **`<store>/<project>` subtree** (per-project jobs) — or
+  **`<store>/_global`** for a `scope: global` job — plus the **project-root** (default, per-project
+  jobs only; omitted for global) plus the contract's declared **`dirs`** — the full allowlist,
+  `--add-dir`-granted **at spawn**. (The store subtree is what lets a worker reach its own I/O:
+  scribe writes its scribe-out under `<store>/<project>/…` and dream reads it there; the
+  project-root is not the store.)
+  Workers spawn as **interactive `claude --agent`** (tmux + `send-keys`), marker env. Safe-write
+  jobs use `--disallowed-tools "Bash"` + `acceptEdits`; **`allow-bash` jobs (doc-updater,
+  insight-observer) use `bypassPermissions`** (no clamp, unconfined by `--add-dir`). Under
+  `acceptEdits` in-scope writes auto-approve and the driver's only runtime job is to **deny** any
+  permission prompt that appears (a truly out-of-allowlist, off-script write) so the worker
+  doesn't stall — no path parsing, no runtime `/add-dir`, no membership logic.
+- **Dirtiness via the units registry, not a store scan.** A scribe `wrote` signal touches the
+  **units registry** (`~/.cc-session-scribe/units`: `unit  job  cwd  project_label  last_wrote_ts`),
+  setting `last_wrote_ts`. A `(unit, job)` is **due** when `last_wrote_ts` exceeds its
+  `committed_through` (in `watermarks`). The framework **never scans the store** to find work.
 - Dream fans out **per-project automatically** unless `scope: global`. `committed_through`
-  advances only on success; per-project rows advance independently.
+  advances only on success — to the consumed frontier — clearing that unit's dirtiness;
+  per-project rows advance independently.
 
 ## Review workflow
 
@@ -82,33 +102,39 @@ cc-session-scribe: daily-journal     # identification (single-file = job name)
 scribe-cadence: 5msg                 # default; throttle trivial turns
 dream-schedule: "02:00"              # nightly
 # no scope  → auto per-project
-# no dirs   → writes the store (default)
+# dirs: project-root is granted by default; this contract adds none for scribe
+#        (dream writes into <project-root>, already in the default grant)
 ---
 # daily-journal
 Scribe: append one terse, ISO-timestamped bullet of what this session did
-(files touched, decisions, blockers) to this session's notes file.
-Dream: read this project's session notes new since the watermark; append/overwrite
-**one dated entry** in the project's JOURNAL, keyed by date (idempotent on re-run).
+(files touched, decisions, blockers) to this session's scribe-out
+`<store>/<project>/<date>/<session>/daily-journal.md`.
+Dream: read this project's session scribe-out new since the watermark; append/overwrite
+**one dated entry** in the project's OWN journal at
+`<project-root>/daily-journal/<date>.md`, keyed by date (idempotent on re-run).
 ```
 
 **Scribe trace.** Session Stop → `hook.sh` (marker absent) → dispatcher computes the diff,
 gate passes at ≥5 msgs → warm `daily-journal` worker for *(this session, daily-journal)*,
-granted `<store>/daily-journal/<project>/<session>/` + the project dir → it appends a bullet
-to `…/<session>/notes.md`. Subsequent turns resume the warm session, `send-keys` the new
-diff.
+handed the component set (`<store>`, `<project>`, `<project-root>`, `<date>`, `<session>`,
+`<job>`) and granted the **`<store>/<project>` subtree** + the **project-root** (default; no extra
+`dirs`) → the contract writes its scribe-out
+`<store>/<project>/<date>/<session>/daily-journal.md` (inside the granted store subtree). On its `wrote` signal the
+dispatcher touches the **units registry** (sets `last_wrote_ts` for unit = this session's cwd).
+Subsequent turns resume the warm session, `send-keys` the new diff.
 
-**Dream trace.** 02:00 tick → due-check: for **each project** with output past its watermark
-(auto per-project — bash routed every note by project) → spawn a fresh `daily-journal` worker
-for *(project, daily-journal)*, granted the project's store subtree
-`<store>/daily-journal/<project>/` + project dir, `send-keys` the watermark → it reads the
-project's session notes since the watermark and appends today's entry to
-`<store>/daily-journal/<project>/JOURNAL.md` → on success, that project's `committed_through`
-advances. (Note the dream grant is **one level up** — `…/<project>/` — from the per-session
-scribe grant `…/<project>/<session>/`, so it spans all the project's sessions *and* can write
-the project-level `JOURNAL.md`.) Because `JOURNAL.md` lands in the same `<project>/` subtree it
-reads notes from, the worker should read the `<session>/` partitions specifically, not the
-subtree root, to avoid re-ingesting its own output — the framework won't enforce this, so it's
-a `job-author` skill contract concern.
+**Dream trace.** 02:00 tick → due-check against the **units registry**: for **each unit** whose
+`last_wrote_ts` exceeds its `committed_through` (auto per-project — each per-project session cwd
+is its own unit) → spawn a fresh `daily-journal` worker for *(unit, daily-journal)*, handed the
+component set and granted the **`<store>/<project>` subtree** (to read the scribe-out) + the
+**project-root** (default; no extra `dirs`), `send-keys` the
+watermark → the contract reads the project's session scribe-out new since the watermark and
+appends today's entry to its dream-out `<project-root>/daily-journal/<date>.md` — into the
+**project's own repo**, and with a `<date>.md` leaf that is **not** `<job>.md` (filename guard,
+anti-self-ingest) → on success, that unit's `committed_through` advances to the consumed
+frontier, clearing its dirtiness. (Scribe-out and dream-out live in **different** trees —
+`<store>/…` vs `<project-root>/…` — so the dream can't re-ingest its own output; the framework
+imposes none of this, it's the contract's layout, a `job-author` skill concern.)
 
 **Design checks.**
 - ✅ **Auto per-project with no field** — bash already keys by project, so the per-project
@@ -116,13 +142,13 @@ a `job-author` skill contract concern.
 - ✅ **Single file, both phases** — the same file is spawned for scribe and dream; the
   framework signals which phase. Confirms single-mode covers both phases.
 - ✅ **Independent watermarks** — a crash journaling project A doesn't reprocess project B.
-- ✅ **Append idempotency** — keying the entry by date means a re-run (crash before watermark
-  advance) overwrites rather than duplicates (dream-spec idempotency rule).
-- ⚠️ **Open question — is the store the right home for a *user-facing* journal?** As written
-  the journal lands in `~/.cc-session-scribe/store/`, which is plumbing. A real user likely
-  wants it in their vault/project — expressible today by adding `dirs` + a contract path, but
-  worth deciding whether the *default* example should model that. (No mechanism gap; a
-  defaults/ergonomics choice.)
+- ✅ **Append idempotency** — keying the entry by date (`<date>.md`) means a re-run (crash before
+  watermark advance) overwrites rather than duplicates (dream-spec idempotency rule).
+- ✅ **User-facing output in the project, not plumbing** — the **scribe-out** stays in the
+  opaque `<store>`, but the **dream-out** is the user-facing journal and lands in the project's
+  **own repo** (`<project-root>/daily-journal/<date>.md`), reachable under the **default**
+  project-root grant with **no `dirs`**. Confirms a contract can keep raw notes in the store yet
+  deliver the consolidated artifact where the user actually wants it.
 
 ---
 
@@ -130,9 +156,10 @@ a `job-author` skill contract concern.
 
 **What & why.** Keep each project's **own docs** in step with what its sessions actually did.
 Stresses **multi-agent layout without a helper** (separate scribe/dream roles for distinct
-tools/model), **auto per-project**, the **modify-existing** act **inside the project tree**
-(the default project dir — no `dirs`), and **per-project convention discovery** (each project
-has its own doc location + format, which the worker must read out of the project).
+tools/model), **auto per-project**, a **reviewable-patch** act (a git patch saved to the store,
+reviewed then applied by the user — nothing auto-applied) using only the **default project-root
+grant — no `dirs`**, and **per-project convention discovery** (each project has its own doc
+location + format, which the worker must read out of the project).
 
 **Layout & frontmatter** — folder `~/.claude/agents/doc-updater/`:
 
@@ -149,51 +176,64 @@ doc-updater/
 cc-session-scribe: doc-updater
 scribe-cadence: 5msg
 dream-schedule: "6h"
-# no scope → auto per-project ;  no dirs → writes the project tree (default)
+# no scope → auto per-project ;  default project-root grant covers reading conventions
 ---
 # doc-updater
 Brief: keep each project's docs consistent with its sessions.
 ## Workflow
 - scribe (doc-updater--scribe): note doc-relevant changes (new commands, renamed
-  files, changed behavior) for this session.
-- dream (doc-updater--dream): per project, read the session notes; **discover this
-  project's doc conventions** (read its CLAUDE.md / docs/ / README); update the
-  affected docs **in place**, matching the project's location + format.
+  files, changed behavior) to this session's scribe-out
+  `<store>/<project>/<date>/<session>/doc-updater.md`.
+- dream (doc-updater--dream): per project, read the session scribe-out; **discover
+  this project's doc conventions** (read its CLAUDE.md / docs/ / README); emit a
+  reviewable **git patch** as dream-out `<store>/<project>/docs/<date>.patch` —
+  the user reviews it, then applies it; nothing is auto-applied.
 ```
 
 ```yaml
-# dream.md  (distinct tools from scribe — needs Edit + Glob/Grep to find & modify docs)
+# dream.md  (distinct tools from scribe — needs Glob/Grep to find docs + Bash to diff a patch)
 ---
 name: doc-updater--dream
-description: Update this project's own docs from its session notes.
-tools: [Read, Edit, Write, Glob, Grep]
+description: Draft a reviewable doc-update patch for this project from its session scribe-out.
+tools: [Read, Write, Glob, Grep, Bash]
 model: sonnet
+# allow-bash (Bash → git diff to build the patch) ⇒ bypassPermissions
 ---
 ```
 
 **Scribe trace.** Same shape as daily-journal: per-session `doc-updater--scribe` worker writes
-doc-relevant notes to `<store>/doc-updater/<project>/<session>/`.
+doc-relevant notes to its scribe-out `<store>/<project>/<date>/<session>/doc-updater.md`; the
+`wrote` signal touches the **units registry** for this session's unit.
 
-**Dream trace.** 6h tick → per project with new output → spawn `doc-updater--dream` for
-*(project, doc-updater)*, granted `<store>/doc-updater/<project>/` (read notes) + the **project
-dir** (read conventions + write docs) → worker globs the project to learn where docs live and
-their format, then edits them in place → success advances the project's watermark.
+**Dream trace.** 6h tick → due-check against the **units registry** → per dirty per-project unit,
+spawn `doc-updater--dream` for *(unit, doc-updater)*, handed the component set and granted the
+**`<store>/<project>` subtree** (read the scribe notes + write the patch under it) + the
+**project-root** (default — read conventions + diff the tree) → worker globs the project to learn
+where docs live and their format, drafts the changes, then writes a **git patch** as its dream-out
+`<store>/<project>/docs/<date>.patch` (leaf `<date>.patch`, **not** `<job>.md` — filename guard).
+Nothing is auto-applied: the **user reviews then applies** the patch. → success advances that
+unit's `committed_through` to the consumed frontier.
 
 **Design checks.**
 - ✅ **Multi-agent without a helper** — `main.md` + two role files exists purely to give the
-  scribe and dream phases **different `tools:`** (dream needs `Edit`; scribe doesn't). Tests
-  the multi layout distinct from insight-observer's *with-helper* case.
-- ✅ **Write into the project tree = default** — (auto per-project — the default grants the
-  project dir; no scope key), so modifying the project's own docs needs **no `dirs`**.
-- ✅ **Per-project location/format is the contract's job** — bash hands the worker the project
-  dir; the **worker reads** the project's conventions. This is exactly the "framework is
-  location-agnostic; the contract owns where/how" line — and `--add-dir` grants read+write, so
-  discovery works.
-- ⚠️ **Open question — modify-existing idempotency is subtler than append.** On a crash-replay
-  the worker re-edits docs it already edited; edits must **converge** (re-applying yields no
-  change), which is harder to guarantee than date-keyed appends. The dream-spec idempotency
-  note is written around append jobs — does it give enough guidance for *modify* jobs? Flag
-  for the `job-author` skill.
+  scribe and dream phases **different `tools:`** (dream adds `Bash`+`Glob`/`Grep` to discover docs
+  and build a git patch; scribe doesn't). Tests the multi layout distinct from insight-observer's
+  *with-helper* case.
+- ✅ **Read conventions under the default grant; deliver a reviewable patch** — (auto
+  per-project — the default grants the **project-root**; no scope key), so **reading** the
+  project's own docs needs **no `dirs`**, and the contract delivers a `<store>/<project>/docs/
+  <date>.patch` rather than auto-editing. The user reviews then applies — the framework neither
+  edits the project nor knows where the patch went.
+- ✅ **Per-project location/format is the contract's job** — bash hands the worker the
+  project-root; the **worker reads** the project's conventions. This is exactly the "framework is
+  location-agnostic; the contract owns where/how" line — and the project-root grant gives read
+  access, so discovery works.
+- ⚠️ **Open question — patch idempotency is subtler than append.** On a crash-replay the worker
+  re-drafts a patch for docs it already targeted; the date-keyed `<date>.patch` **overwrites**
+  (so re-runs don't accumulate files), but the *patch content* must still **converge** against
+  the current tree, which is harder to guarantee than date-keyed appends. The dream-spec
+  idempotency note is written around append jobs — does it give enough guidance for *patch*
+  jobs? Flag for the `job-author` skill.
 - ⚠️ **Minor — "doc-relevant" is a judgment the scribe worker makes.** Fine (it's the user's
   workflow), but it means the gate (`5msg`) can pass on turns with nothing doc-relevant; the
   worker then writes an empty/no-op note. Acceptable, but confirms the gate is a *cheapness*
@@ -208,7 +248,7 @@ Stresses everything the other two don't: **`scope: global`** (one cross-project 
 watermark), a **multi-agent job with a helper** (a reviewer spawned via the Agent tool), a
 **declared `dirs`** for a **sensitive global** location (`~/.claude`, `job-verify`-flagged),
 **spawn-time `--add-dir` granting**, **session-wide dir inheritance** (the helper inherits the
-grant), and **no-framework-git** (the user reviews the global edits themselves).
+grant), and **no-framework-git** (the user reviews the staged `~/.claude` worktree themselves).
 
 **Layout & frontmatter** — folder `~/.claude/agents/insight-observer/`:
 
@@ -231,10 +271,11 @@ scope: global          # one cross-project dream run
 # insight-observer
 Brief: find cross-project friction; propose improvements to ~/.claude.
 ## Workflow
-- scribe (insight-observer--scribe): note friction/patterns per session.
+- scribe (insight-observer--scribe): note friction/patterns per session to the
+  project-LESS global scribe-out `<store>/_global/<date>/<session>/insight-observer.md`.
 - dream (insight-observer--dream): across ALL projects, synthesize insights;
-  draft edits to ~/.claude; spawn insight-observer--reviewer to vet each edit;
-  write only the approved ones.
+  stage edits in a ~/.claude **worktree** and spawn insight-observer--reviewer to
+  vet each; write a proposal at `<store>/_global/proposals/<date>.md`.
 ```
 
 ```yaml
@@ -248,25 +289,32 @@ model: opus
 ---
 ```
 
-**Scribe trace.** Per-session `insight-observer--scribe` worker notes friction to
-`<store>/insight-observer/<project>/<session>/` — same partition as the others; **scribe is
-identical regardless of `scope`** (scope is dream-only).
+**Scribe trace.** Per-session `insight-observer--scribe` worker notes friction to the
+**project-LESS** global scribe-out `<store>/_global/<date>/<session>/insight-observer.md` — a
+`scope: global` job partitions under `_global`, **not** under a `<project>` (global has none).
+**Scribe is per-session regardless of `scope`** (scope steers only the `_global` vs per-project
+partition). On its `wrote` signal the dispatcher touches the **units registry** with unit =
+`__all__` (the global dirtiness key), while still recording the writing session's `cwd` +
+`project_label` so even a global unit shows which project produced the signal.
 
-**Dream trace.** 08:00 (or 20:00) tick → `scope: global` ⇒ **one** unit for the whole job →
-spawn one fresh `insight-observer--dream` worker, granted **at spawn** (via `--add-dir`) the
-full allowlist: the **whole** store subtree `<store>/insight-observer/` (read all projects) ∪
-the declared `dirs` (`~/.claude`) — **no single project dir** (global has none) —
-`send-keys` the single watermark → worker synthesizes across projects, drafts an edit to
-`~/.claude/…`, spawns **`insight-observer--reviewer`** (Agent tool) to vet it; insight-observer
-is `allow-bash` so the worker runs `bypassPermissions` — the write into `~/.claude` (its declared
-`dirs` grant) proceeds with **no prompt** (bypass does not gate writes) → worker
-writes approved edits → the single `committed_through` advances on success. The user later
-reviews the `~/.claude` diff with their **own git**.
+**Dream trace.** 08:00 (or 20:00) tick → `scope: global` ⇒ the `__all__` unit is the **one** unit
+for the whole job; due when its `last_wrote_ts` exceeds the single `committed_through` → spawn one
+fresh `insight-observer--dream` worker, granted **at spawn** (via `--add-dir`) the full allowlist:
+the **`<store>/_global` subtree** (read all projects' global scribe-out under `<store>/_global/…`)
+∪ the declared `dirs` (`~/.claude`) — **no project-root** (global has none) — `send-keys` the single watermark → worker
+synthesizes across projects, stages edits in a **`~/.claude` worktree**, spawns
+**`insight-observer--reviewer`** (Agent tool) to vet each; insight-observer is `allow-bash` so the
+worker runs `bypassPermissions` — staging into the `~/.claude` worktree (its declared `dirs` grant)
+proceeds with **no prompt** (bypass does not gate writes). It also writes a proposal as dream-out
+`<store>/_global/proposals/<date>.md` (leaf `<date>.md`, **not** `<job>.md` — filename guard) → the
+single `committed_through` advances on success. The user later reviews the staged worktree changes
+with their **own git**.
 
 **Design checks.**
-- ✅ **`scope: global` = one run, one watermark** — bash spawns a single worker over all
-  projects' store; the cross-project view (impossible per-project) is exactly what justifies
-  the one opt-in field.
+- ✅ **`scope: global` = one run, one watermark** — bash spawns a single worker for the
+  `__all__` unit, granted the `<store>/_global` subtree to read every project's `_global`
+  scribe-out; the cross-project view (impossible per-project) is exactly what justifies the one
+  opt-in field.
 - ✅ **Helper via the Agent tool, namespaced** — the dream-worker spawns
   `insight-observer--reviewer` because the framework keeps `Task`/`Agent` **iff** it is in the
   worker's `tools:` (here it is), and the helper is a registered `<job>--<role>` agent. Tests
@@ -279,16 +327,19 @@ reviews the `~/.claude` diff with their **own git**.
 - ✅ **Session-wide inheritance is a feature here** — the reviewer sub-agent inherits the
   `~/.claude` grant (it may need to read the proposed target). Confirms "union is session-wide,
   not per-agent" is the *intended* behavior, not just a limitation.
-- ✅ **No framework git** — the worker just writes `~/.claude`; review is the user's, post-hoc.
+- ✅ **No framework git** — the worker stages a `~/.claude` worktree and writes a proposal to
+  `<store>/_global/proposals/<date>.md`; review is the user's, post-hoc. The framework neither
+  commits nor knows where the proposal landed.
 - ⚠️ **Open question — coarse global watermark wastes work on crash.** One watermark for the
-  whole job means a crash after synthesizing 9/10 projects reprocesses all 10 next cycle. This
-  is the accepted cost of `global` (recorded in the dream/job-agent discussion); the fixture
-  makes it concrete. Acceptable, but the `job-author` skill should warn global jobs to keep
-  the act idempotent.
-- ⚠️ **Open question — `~/.claude` must be a git repo for "user reviews via their own git" to
-  hold.** True for this maintainer; a general user may not version `~/.claude`. The act still
-  *writes* safely (scoped, reviewer-gated); only the *review* affordance assumes git. Worth a
-  README note, not a mechanism change.
+  whole `__all__` unit means a crash after synthesizing 9/10 projects reprocesses all 10 next
+  cycle. This is the accepted cost of `global` (recorded in the dream/job-agent discussion); the
+  fixture makes it concrete. Acceptable, but the `job-author` skill should warn global jobs to
+  keep the act idempotent.
+- ⚠️ **Open question — `~/.claude` must be a git repo for the staged-worktree act + "user
+  reviews via their own git" to hold.** True for this maintainer; a general user may not version
+  `~/.claude`. Staging into a **worktree** presupposes a repo (more than just *review* assuming
+  git now) — a contract for an unversioned `~/.claude` would need a different act. Worth a README
+  note; the fixture documents the assumption rather than forcing a mechanism change.
 
 ---
 
@@ -299,23 +350,23 @@ reviews the `~/.claude` diff with their **own git**.
 | **layout** | single file | multi (no helper) | multi (+ reviewer) |
 | **grain (`scope`)** | auto per-project | auto per-project | `global` |
 | **dream worker count** | one per project | one per project | one (all projects) |
-| **act** | create/append | modify-existing | modify-global |
-| **write location** | store (default) | project tree (default) | `~/.claude` (declared `dirs`) |
+| **act** | create/append | reviewable patch | staged worktree + proposal |
+| **scribe-out (contract)** | `<store>/<project>/<date>/<session>/daily-journal.md` | `<store>/<project>/<date>/<session>/doc-updater.md` | `<store>/_global/<date>/<session>/insight-observer.md` |
+| **dream-out (contract)** | `<project-root>/daily-journal/<date>.md` | `<store>/<project>/docs/<date>.patch` | `~/.claude` worktree + `<store>/_global/proposals/<date>.md` |
+| **grant** | `<store>/<project>` subtree + project-root | `<store>/<project>` subtree + project-root | `<store>/_global` subtree + `~/.claude` (declared `dirs`) |
 | **`dirs` declared?** | no | no | yes (in `dream.md`) |
 | **helper agents?** | no | no | yes (Agent tool) |
 | **watermark** | per-project, independent | per-project, independent | single (global) |
-| **idempotency mode** | date-keyed append | convergent modify | convergent + global |
+| **idempotency mode** | date-keyed append | date-keyed convergent patch | convergent + global |
 
 ## Gaps surfaced (for action)
 
-- **Idempotency guidance for *modify* jobs** (doc-updater, insight-observer) is thinner than
-  for append jobs — the `job-author` skill should cover convergent edits, not just keyed
-  appends. *(M3 — job-author skill.)*
-- **Defaults ergonomics** — should the daily-journal *example* model writing to the vault/
-  project (via `dirs`) rather than the store, so the starter job is immediately useful?
-  *(Authoring decision, M1/M3.)*
-- **`~/.claude` review affordance assumes git** — README should state the global-edit review
-  workflow expects a versioned target. *(M3 — user docs.)*
+- **Idempotency guidance for *convergent* jobs** (doc-updater's patch, insight-observer's
+  staged edits) is thinner than for append jobs — the `job-author` skill should cover convergent
+  patches/edits, not just keyed appends. *(M3 — job-author skill.)*
+- **`~/.claude` act + review affordance assume a git repo** — the staged-worktree act presupposes
+  a versioned `~/.claude`; the README should state this and the review workflow expects the same.
+  *(M3 — user docs.)*
 - **`allow-bash` IS exercised** — by doc-updater and insight-observer (both run `bypassPermissions`).
 - **Not exercised by any fixture:** single-phase (scribe-only / dream-only)
   jobs, the `scribe-cadence` interval form (`<n>m`/`<n>h`) and its `<n>msg | <interval>`

@@ -38,18 +38,18 @@ bash dispatcher finds due jobs, windows the new scribe output, and drives an int
 - **Global lock:** an `mkdir` lock guards the whole cycle — if a prior (possibly long)
   cycle is still running, the tick **skips** (no overlapping cycles, no colliding workers).
   Stale-lock reclaim by age / dead-PID; `recycle.sh` also sweeps it.
-- **Due-check + grain:** by default a dream worker runs **per project** — derived
+- **Due-check + unit:** by default a dream worker runs **per project** — derived
   automatically, since bash already routed every scribe write by project (no `scope` needed).
   A **`scope: global`** job instead runs **once across all projects**. The unit is therefore
   the **project** (default) or **all projects** (`global`). For each due `(unit, job)`:
   evaluate `dream-schedule` against the dream-state, and run if the schedule fires **and** the
   unit has new scribe output past its watermark. (The scheduled trigger runs **cold** — no
-  session/cwd/routing context — so it enumerates candidate `(project, job)` units by **listing
-  the store partition `<store>/<job>/*/`** — the framework's own path layout, NOT parsing user
-  output, so still location-agnostic — and comparing each dir's newest-entry mtime to its
-  `committed_through`; a project with store output but no watermark line yet is **dirty**.)
-  Sequential for now (no concurrency knob; deferred). (A manual force-run command is deferred —
-  dream runs only on its schedule for now.)
+  session/cwd/routing context — so it reads the **units registry** (`ss_units_dirty`): the due
+  candidates are the `(unit, job)` rows whose `last_wrote_ts` exceeds that `(unit, job)`'s
+  `committed_through`. A `scope: global` job folds all its dirtiness to one `__all__` unit. This
+  is the **sole** dirtiness source — **no store scan**: the framework never lists or stats the
+  store.) Sequential for now (no concurrency knob; deferred). (A manual force-run
+  command is deferred — dream runs only on its schedule for now.)
 - **State** (`~/.cc-session-scribe/watermarks`, TSV): one line per **`(unit, job)`** — one per
   project (default), or a single line for a `global` job — `committed_through` (ISO watermark) +
   `last_run` + `status` (`idle`/`running`). Per-project lines advance **independently** (a crash
@@ -59,18 +59,25 @@ bash dispatcher finds due jobs, windows the new scribe output, and drives an int
 
 ## Windowing & watermark
 
-- The framework hands the dream-worker its unit's **store** subtree —
-  `--add-dir <store>/<job>/<project>/` per-project (default), or `<store>/<job>/` for a
-  `global` job — **and that unit's `committed_through`
-  watermark** (last-success time). The **worker** reads the scribe output — from the store, or
-  from the project / a declared `dirs` location if the contract wrote there — in whatever
-  layout the scribe workflow wrote (daily/hourly/append), and processes what's **new since the
-  watermark**. The framework **never parses** the user-defined output format and is
-  location-agnostic; windowing is the worker's job (given the watermark + the contract).
-- **`committed_through` advances ONLY on success** (framework-tracked). A
-  crashed/interrupted cycle leaves it unchanged, so the same window is re-processed next
-  cycle — no data is stranded. (This is why the watermark is separate from
-  `last_run`/`status`.)
+- The framework hands the dream-worker its scope as **components**, not a resolved output
+  path: the granted `dirs` (the contract's declared read/write dirs) **unioned with the
+  project-root taken from the units registry `cwd`** for a per-project unit (none for a
+  `global` job) — **and that unit's `committed_through` watermark** (the `since_epoch`, last-success
+  time). The **worker** then **Globs its own scribe output** (by the `<job>.md` leaf — the
+  **filename-guard**, anti-self-ingest, defined in [[cc-session-scribe/docs/specs/job-agent|job-agent]]:
+  a scribe leaf is always `<job>.md`, a dream-out leaf is never `<job>.md`, so the glob can never
+  re-consume the dream's own prior output) — from the store, or from the
+  project / a declared `dirs` location if the contract wrote there — in whatever layout the scribe
+  workflow wrote (daily/hourly/append), and windows it by `since_epoch`, processing what's **new
+  since the watermark**. The framework **never parses** the user-defined output format, **never
+  scans the store**, and is fully location-agnostic; windowing is the worker's job (given the
+  watermark + the contract).
+- **`committed_through` advances ONLY on success**, to the **frontier** — the max
+  `last_wrote_ts` consumed from the units registry this cycle — which **clears the unit's
+  dirtiness** (`last_wrote_ts` no longer exceeds `committed_through`, so the unit is no longer
+  due). It is a **dispatch-epoch clock** (framework-tracked). A crashed/interrupted cycle leaves
+  it unchanged, so the unit stays dirty and the same window is re-processed next cycle — no data
+  is stranded. (This is why the watermark is separate from `last_run`/`status`.)
 - **Idempotency:** because a crash re-processes, an append-style job (e.g.
   daily-journal) must make its writes idempotent over a window — key entries by their
   source ISO-timestamp so a re-run overwrites rather than duplicates. (The `job-author`
@@ -81,10 +88,19 @@ bash dispatcher finds due jobs, windows the new scribe output, and drives an int
 - Per due `(unit, job)`: spawn the dream worker as an **interactive `claude --agent`**
   (tmux), `--disallowed-tools "Bash"`, the marker env — all per the job-agent spawn mechanism —
   then `send-keys` the watermark. The worker is spawned with **`--add-dir` over the full
-  allowlist AT SPAWN** — the defaults (the unit's store subtree to read scribe output + the
-  unit's project dir, so e.g. doc-updater writes into this project's tree; a `global` job gets
-  no single project dir) **unioned with the job's unioned `dirs:`** (`<project>` resolved to
-  *this* project). Safe-write workers run `acceptEdits` so in-scope
+  allowlist AT SPAWN**, and NOTHING broader — the **`<store>/<project>` subtree** (formed from
+  the `<store>` base + the `<project>` component; or **`<store>/_global`** for a `scope: global`
+  job) **unioned with the project-root taken from the units registry `cwd`** (so e.g.
+  doc-updater writes into this project's tree; a `global` job gets no single project dir)
+  **unioned with the contract's declared `dirs:`** (`<project>` resolved to *this* project). The
+  store subtree is essential: the dream worker **reads** its scribe output under
+  `<store>/<project>/...` and writes store-bound dream-out there, so without it the worker
+  cannot reach its own I/O. Granting the `<store>/<project>` prefix is charter-compliant — a
+  scope formed from components the framework already knows (store base + project label), never
+  the `<date>/<session>/<job>.md` leaf, and tighter than granting the whole `<store>` root (no
+  cross-project reach). The granted scope is **components** the framework hands over
+  (store subtree + project-root + declared `dirs`), never a framework-resolved output path.
+  Safe-write workers run `acceptEdits` so in-scope
   writes don't prompt (the store lives **outside `~/.claude`**, which `claude` write-protects
   regardless of mode); **`allow-bash` workers (e.g. doc-updater, insight-observer) run
   `bypassPermissions`** and are unconfined by `--add-dir`. For `acceptEdits` workers the driver's

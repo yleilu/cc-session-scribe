@@ -159,7 +159,7 @@ A user may add **extra** keys for their own agents' use; bash ignores them.
 | `scribe-cadence` | no | throttle the scribe-worker (grammar below; **default `5msg`**) |
 | `scope` | no | the **dream fan-out grain**. Default (omitted) = **per-project**, derived automatically (bash already routes scribe by project). Set **`global`** for **one cross-project dream run** (aggregate all projects — e.g. to update global config). Scribe is always per-session and **scope-free**; this affects dream only. See Write-scope |
 | `allow-bash` | no | opt the job's workers **out** of the `Bash` clamp (default `false`); see Safety |
-| `dirs` | **optional** | **extra** write dirs *beyond the defaults* (the store partition + the project dir, which need no declaration). Declared in **each agent file that needs them** and **unioned** across the job; use a `<project>` placeholder for per-project paths. See Write-scope |
+| `dirs` | **optional** | **extra** write dirs *beyond the defaults* (the granted `<store>/<project>` subtree — or `<store>/_global` for a global job — plus the `<project-root>` for per-project jobs, which need no declaration). Declared in **each agent file that needs them** and **unioned** across the job; use a `<project>` placeholder for per-project paths. See Write-scope |
 
 - **No `workers` key.** The entry worker(s) are found by the `<name>--scribe` /
   `<name>--dream` naming convention; the full agent set + how they coordinate is described
@@ -207,7 +207,11 @@ message-count or short interval (no day scale, no clock time); dream is schedule
 [[cc-session-scribe/docs/specs/scribe|scribe]] / [[cc-session-scribe/docs/specs/dream|dream]]
 specs.)
 
-## Acts & safety
+## Output & write-scope
+
+> Covers the **Output** layout (the component set + filename-guard) and the **Write-scope**
+> grant (default dirs, `dirs`, and *Granting the full allowlist at spawn*) — the names the
+> other specs reference — plus the act/safety guards.
 
 - **The act is the agent's decision.** What the dream-worker does with its findings —
   create a file, edit specific files, edit a git-tracked location — is up to the job. The
@@ -215,25 +219,45 @@ specs.)
   there is no framework "apply" mode. *How* an act is persisted or reviewed (any git
   handling, review-before-live, etc.) is a scribe/dream-spec concern, not part of this
   contract.
-- **The store + default dirs (no per-path rules).** Scribe output lives in the **store** —
-  the framework's scribe-output root (default `~/.cc-session-scribe/store/`), **always**
-  partitioned `<store>/<job>/<project>/<session>/` (bash knows both — **scribe is scope-free**).
-  Dream reads the subtree for its grain: `<store>/<job>/<project>/` **per-project** (the
-  default), or `<store>/<job>/` (all projects) for `scope: global`. The worker owns the file
-  layout *within*. Each worker is granted:
-  - **Defaults (no frontmatter):** the store partition for the unit it processes, **plus the
-    project dir** — so a (per-project) job writing the store *or* its own project tree needs
-    **no `dirs`**.
+- **The store + default dirs (no per-path rules).** Both **scribe-out** and **dream-out** are
+  the **contract's to build**, each composed from the **closed COMPONENT SET** the framework
+  hands the worker — `<store>`, `<project>`, `<project-root>`, `<date>`, `<session>`, `<job>`.
+  The framework imposes **no layout**: it never resolves, stats, or scans an output path; it
+  only grants the **scope** and hands over the components. (`<store>` is the opaque store base, default `~/.cc-session-scribe/store/`.) The **grant** the framework provides is the
+  **`<store>/<project>` subtree** (or **`<store>/_global`** for a `scope: global` job) **plus the
+  `<project-root>`** (per-project jobs only) **plus the contract's declared `dirs`** — and nothing
+  broader. The framework forms **only** the `<store>/<project>` prefix (from the `<store>` base + the
+  `<project>` label); it **never** forms the `<date>/<session>/<job>.md` output leaf (that stays the
+  contract's). Each worker is granted:
+  - **Defaults (no frontmatter):** the **`<store>/<project>` subtree** (or **`<store>/_global`** for a
+    global job) and the **`<project-root>`** (per-project) for the unit it processes — so a
+    (per-project) job writing under its store subtree *or* its own project tree needs **no `dirs`**.
   - **`dirs` (optional):** extra locations *beyond* the defaults (e.g. the vault, `~/.claude`),
     `<project>` resolved per project — and described (path + format) in the contract, so the
     scribe role writes there and the dream role reads there.
 - **Location is the contract's call; the framework stays location-agnostic.** Absent any
-  instruction the worker writes to the store partition; the contract may point it at the
-  project or a declared custom dir. The framework tracks only **dirtiness** (the dream trigger
-  finds dirty units by **listing the store partition** and comparing mtime to the watermark —
-  never parsing the bytes; see scribe/dream) and the **`committed_through` watermark** it hands
-  the dream-worker; the worker reads from the contract-known location and windows. A custom
-  location's *contents* are never parsed by the framework.
+  instruction the worker writes under the granted `<store>/<project>` subtree (or `<store>/_global`);
+  the contract may point it at the project-root or a declared custom dir. The framework **never knows where a job wrote** —
+  it tracks dirtiness through its own **units registry** (`~/.cc-session-scribe/units`), a TSV
+  ledger keyed by `unit` (the resolved session cwd for a per-project job, or `__all__` for a
+  `scope: global` job) that records a `last_wrote_ts` whenever the scribe worker signals it
+  wrote. A `(unit, job)` is **due** when its `last_wrote_ts` exceeds the watermark's
+  `committed_through`; the framework hands the dream-worker that `committed_through` and the
+  worker windows its own output from the contract-known location. **This ledger is the sole
+  dirtiness source** — the framework **never lists, stats, or scans the store**, and a custom
+  location's *contents* are never parsed (see [[cc-session-scribe/docs/specs/overview|overview]]
+  → *Runtime state & paths*, and scribe/dream).
+- **The filename-guard (authoritative; `job-verify` enforces).** Though the framework never
+  reads a job's output, the **leaf filename** is the one shape it constrains — to keep scribe
+  and dream from ingesting each other:
+  - a **scribe** leaf **MUST be** `<job>.md` (so the dream phase can locate its own job's
+    scribe output by name);
+  - a **dream-out** leaf **MUST NOT be** `<job>.md` (**anti-self-ingest** — a dream that wrote
+    `<job>.md` would re-consume its own act on the next run);
+  - a `<date>` component **is required** whenever the job has a **dream phase** (so successive
+    dream runs partition cleanly and the windowing stays unambiguous).
+  This guard is stated **authoritatively here**; other specs reference it. `job-verify` rejects
+  a contract that violates any of the three (it inspects the *declared* layout, never the bytes).
 - **`dirs` is unioned across the job's files (session-wide, not per-agent).** Declare `dirs`
   in **each agent file that needs them** (single mode: the one file); bash scans the job and
   **unions** every `dirs` into one allowlist. Because working dirs are **session-level** and a
@@ -242,8 +266,11 @@ specs.)
   shared by every agent it spawns — so per-agent `dirs` is **organizational (co-locate the
   need), not isolation**.
 - **Granting the full allowlist at spawn (the allowlist).** The full allowlist — the
-  defaults (the store partition + the unit's project dir) **unioned with** the unioned
-  `dirs` — is **fully resolvable at spawn** and is granted via **`--add-dir` AT SPAWN**.
+  defaults (the granted `<store>/<project>` subtree, or `<store>/_global` for a global job, +
+  the unit's `<project-root>` for per-project jobs) **unioned with** the unioned `dirs` — is
+  **fully resolvable at spawn** and is granted via **`--add-dir` AT SPAWN**. The framework forms
+  **only** the `<store>/<project>` prefix (`<store>` base + `<project>` label), never the
+  `<date>/<session>/<job>.md` output leaf.
   In-scope writes **auto-approve with no prompt** under `acceptEdits`; an **out-of-scope** write
   raises a prompt. **Gotcha (verified 2026-06-03):** writes under **`~/.claude`** are protected by
   `claude` **regardless of permission mode** — `acceptEdits` won't auto-approve them and a
@@ -369,11 +396,14 @@ Because `--agent` loads the *registered* agent, this resolves the dependent poin
   honors it under `--agent`); set `model: sonnet` in the file for the default.
 - **single-mode identity (was M1):** a single-mode file **is a registered agent** —
   needs `name` + `description` (+ the `cc-session-scribe` tag); spawned the same way.
-- **phase signaling (was M2):** the framework `send-keys` the phase + its payload — for
-  **scribe**, the transcript diff it computed (framework owns the transcript cursor); for
-  **dream**, the `committed_through` watermark, after which the **worker** windows its own
-  output files by its own layout (see [[cc-session-scribe/docs/specs/dream|dream]]). The
-  framework never parses the user-defined output format.
+- **phase signaling (was M2):** the framework `send-keys` the phase + its payload, which
+  carries the **COMPONENT SET** for the worker to build its own paths — `<project>` /
+  `project_label`, the session `cwd`, `<date>`, `<session>`, and the `<store>` base — **never a
+  framework-resolved output path**. For **scribe** the payload adds the transcript diff it
+  computed (framework owns the transcript cursor); for **dream** it adds the watermark
+  `since_epoch` (`committed_through`), after which the **worker** windows its own output files
+  by its own layout (see [[cc-session-scribe/docs/specs/dream|dream]]). The framework never
+  resolves an output path nor parses the user-defined output format.
 - **helper spawning (was M3):** the (top-level interactive) worker spawns helpers via the
   **Agent tool, which MUST be listed in its `tools:`** (spike T2/T3 — an explicit `tools:`
   list is a strict allowlist; independent of `Bash`).

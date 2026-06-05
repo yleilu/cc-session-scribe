@@ -134,35 +134,41 @@ BSD-safe forms, `mkdir`-based locks (proven M1 forms — preserved, not reinvent
 | `hook-dispatcher.sh` | **gate + dispatch** | compute transcript diff, apply per-job cadence gate, route to each due job's worker |
 | `spawn-worker.sh` | **dispatch** | spawn or resume the interactive `claude --agent` worker in the `cc-session-scribe` tmux session; `send-keys` the payload |
 | `dream-trigger.sh` | **trigger (dream)** | platform-agnostic dream cycle (due-check → window → spawn → watermark); launchd-fired on macOS, run directly on Linux/VM |
-| `recycle.sh` | **persist (hygiene)** | reap idle tmux windows, prune store entries below the `committed_through` watermark + a safety-net age cap (scribe-only output is kept), prune stale cursor lines, sweep locks |
+| `recycle.sh` | **persist (hygiene)** | reap idle tmux windows, prune stale `cursors` and `units` rows (old, fully-consumed); `watermarks` is never GC'd (the crash-safe ledger must survive); sweep locks |
 
 "**Persist**" proper is split: the *worker* writes its output (the framework imposes no
-layout), and the framework tracks only the **cursor** (scribe) and **`committed_through`
-watermark** (dream). Details in [[cc-session-scribe/docs/specs/scribe|scribe]] /
+layout), and the framework tracks only three ledgers — **`cursors`** (scribe), the **`units`**
+dirtiness registry, and **`watermarks`** (dream, keyed by `committed_through`) — and reads **no
+output bytes**.
+Details in [[cc-session-scribe/docs/specs/scribe|scribe]] /
 [[cc-session-scribe/docs/specs/dream|dream]].
 
 ## Runtime state & paths
 
 The framework keeps **minimal, line-oriented state** — no JSON, and **job definitions are never
-persisted** (they're re-scanned from `~/.claude/agents/` each dispatch). Everything lives under
-**one directory**, `~/.cc-session-scribe/`, isolated from the user's still-live M1 system
-(`.claude/CLAUDE.md` → transform 2):
+persisted** (they're re-scanned from `~/.claude/agents/` each dispatch). Progress now lives in
+**three line-oriented TSV files** — `cursors` (scribe), `watermarks` (dream), and `units`
+(dirtiness) — and the framework reads **no output bytes**; the table below enumerates them.
+Everything lives under **one directory**, `~/.cc-session-scribe/`, isolated from the user's
+still-live M1 system (`.claude/CLAUDE.md` → transform 2):
 
 | path | what |
 |---|---|
 | `~/.cc-session-scribe/cursors` | **scribe progress** — TSV, one line per `(session, job)`: `session  job  cursor  last-run-ts`. The non-derivable bit: where each job last read the transcript (for the next diff + the message-count gate). Advances **at dispatch** (not coupled to worker success) — **lossy by design** and **not crash-safe**; contrast the `watermarks` row |
-| `~/.cc-session-scribe/watermarks` | **dream progress** — TSV, one line per `(unit, job)`: `unit  job  committed_through  last_run  status`. Advanced only on success (crash-safe, incremental ledger) |
+| `~/.cc-session-scribe/watermarks` | **dream progress** — TSV, one line per `(unit, job)` — `unit` is the resolved session cwd (per-project) or `__all__` for a `scope: global` job: `unit  job  committed_through  last_run  status`. `committed_through` advances **only on success**, to the **frontier** (the max `last_wrote_ts` consumed), clearing the unit's dirtiness — crash-safe, incremental ledger |
+| `~/.cc-session-scribe/units` | **dirtiness registry** — TSV, one line per `(unit, job)`: `unit  job  cwd  project_label  last_wrote_ts`. `unit` is the dirtiness key (the resolved session cwd for a per-project job, or `__all__` for a `scope: global` job); `cwd` is **always** the writing session's resolved cwd (so even a `global` unit records which project produced the signal); `project_label` is that cwd's human-readable project name (e.g. the repo basename). A scribe **wrote** signal sets `last_wrote_ts`; the `(unit, job)` is **due** for dream when `last_wrote_ts` exceeds its `committed_through`. This ledger is the **sole** dirtiness source — the dream learns what is dirty from it and **never scans the store** (the old store mtime-scan is gone). The `cwd` is carried so the dream can grant the project-root without re-deriving or reading any output |
 | `~/.cc-session-scribe/locks/` | transient `mkdir`-based per-key locks (atomic line rewrites; BSD/bash-3.2 safe) |
-| `~/.cc-session-scribe/store/` | the **store** — scribe output, partitioned `<store>/<job>/<project>/<session>/`. GC'd by `recycle.sh`: entries with mtime **below** the `(unit, job)` `committed_through` watermark are reclaimed (provably consumed by dream); scribe-only jobs (no dream → no watermark) **keep** their output; a safety-net age cap also prunes even-unconsumed output older than a long window (logged warning) |
+| `~/.cc-session-scribe/store/` | the **store root** — a base directory jobs *may* write under (the `<store>` component). The framework grants only the relevant **subtree** as the worker's store scope — `<store>/<project>` for a per-project job, `<store>/_global` for a `scope: global` job — forming just that subtree prefix (from the `<store>` base + the project/`_global` component) and **never** the `<date>/<session>/<job>.md` leaf. Within that subtree it stays **blind to the layout**: it never resolves, stats, scans, or GCs anything — *where* and *what* a job writes is the **contract's** call (see [[cc-session-scribe/docs/specs/job-agent|job-agent]] → *Output & write-scope*). The subtree grant is tighter than the whole store root (no cross-project reach). No framework-owned partition; no store GC |
 | `~/.cc-session-scribe/log` | **debug log** — opt-in (off by default) |
-| tmux session `cc-session-scribe` | one window per warm `(session, job)` worker; the window is **named deterministically** — see [[cc-session-scribe/docs/specs/scribe#Per-(session × job) warm workers|scribe's window-name definition]] — so the live tmux server *is* the worker map, no stored worker ids |
+| tmux session `cc-session-scribe` | one window per warm `(session, job)` worker; the window is **named deterministically** — see [[cc-session-scribe/docs/specs/scribe|scribe]] → *Per-(session × job) warm workers* for the window-name definition — so the live tmux server *is* the worker map, no stored worker ids |
 | `~/.claude/agents/` | the **user's job-agents** — re-scanned each dispatch for `cc-session-scribe`-tagged jobs (never persisted) |
 | `~/.claude/plugins/cache/<plugin-id>/` | the **installed plugin** (glue, `job-author` agent, skill + examples). Plugin agents register from here, *outside* `~/.claude/agents/`, so they're never mistaken for user jobs |
 
-**Deliberately *not* stored:** job definitions (re-scanned), the session's `project` (re-derived
-from cwd each dispatch), and the worker→window map (deterministic tmux naming). Only the two
-irreducible progress markers — `cursors` and `watermarks` — persist; everything else is derived
-or lives in the live tmux server.
+**Deliberately *not* stored:** job definitions (re-scanned each dispatch) and the worker→window
+map (deterministic tmux naming). The session's cwd/`project` *is* recorded — in the `units`
+ledger — so the dream resolves the project-root from the ledger, never by scanning the store.
+The three irreducible progress markers (`cursors`, `watermarks`, `units`) persist; everything
+else is derived or lives in the live tmux server.
 
 ## Open questions
 
