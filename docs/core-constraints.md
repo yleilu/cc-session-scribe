@@ -76,6 +76,16 @@ through prose. This structural envelope is the **default**; a user may lift it o
 job's text says or does. *How* it's enforced is a design decision; *that* it's
 structural-by-default and lifted only by explicit opt-in is the constraint.
 
+## Output-opacity constraint
+
+The framework is **blind to a job's output.** It never knows, reads, parses, or dictates
+**where or what** scribe and dream write — the **contract owns the output**, both its location and
+its format. The framework grants the **scope a job declares** (its read/write dirs, per the
+permission model) and **runs** the pipeline; what a job produces, and where, is **opaque** to it.
+The framework therefore imposes **no store layout** and scans or parses **nothing** a job wrote.
+(*How* it still schedules and permissions the work without seeing the output is a spec concern, not
+the charter.)
+
 ## Interactive-only constraint (billing)
 
 The framework drives Claude Code **only in interactive mode** — a real TUI session (in
