@@ -22,24 +22,22 @@ project-root grant (the session cwd, granted by default).
 ## Store path (both roles build it themselves)
 
 The framework imposes no layout. Both roles construct their own paths under the
-store base — the fixed install default
+store base — granted to the worker because this job declares it in `dirs:` (see
+each role file). The path components come from the dispatch header the framework
+pastes:
 
-```
-~/.cc-session-scribe/store
-```
-
-— granted to the worker because this job declares it in `dirs:` (see each role
-file). The path components come from the dispatch header the framework pastes and
-from the worker's own knowledge of today's date:
-
+- `<store>` — the store base. The **scribe** header carries it as the `store:`
+  token (the opaque base — no longer a resolved grain dir); compose your path
+  from that token rather than hardcoding the install default.
 - `<project>` — the human-readable project label (e.g. the repo basename). The
   token that carries it differs by role: the **scribe** header has `project:`,
   while the **dream** header instead carries it as `unit:` (the per-project store
   subdir, which equals the project label). Each role reads it from its own
   header's token.
 - `<session>` — the `session:` token in the header (the observed session id).
-- `<date>` — **today**, `YYYY-MM-DD`, which the worker knows from its own session
-  context (no Bash needed).
+- `<date>` — **today**, `YYYY-MM-DD`. The **scribe** reads it from the `date:`
+  token in its header. (The dream role derives today's date from its own session
+  context.)
 
 ## Workflow
 
@@ -50,7 +48,7 @@ Two roles share the same store base:
   documentation stale, and appends a dated bullet to its **scribe-out**
 
   ```
-  ~/.cc-session-scribe/store/<project>/<date>/<session>/doc-updater.md
+  <store>/<project>/<date>/<session>/doc-updater.md
   ```
 
   The leaf is always `doc-updater.md` (the `<job>.md` filename guard). Pure

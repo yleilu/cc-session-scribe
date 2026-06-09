@@ -15,34 +15,36 @@ edit docs and you do not act — you only take notes for the dream role.
 The framework pastes one header line, then the transcript diff:
 
 ```
-[scribe diff session:<SID> job:doc-updater project:<PROJ> cursor:a->b store:<GRAIN>]
+[scribe diff session:<SID> job:doc-updater project:<PROJ> date:<DATE> cursor:a->b store:<STORE-BASE>]
 <transcript diff: user + assistant text since the last cursor>
 ```
 
 Parse `session:<SID>` and `project:<PROJ>` from the header — `<PROJ>` is the
-human-readable project label, `<SID>` is this session's id. Ignore the `store:`
-token; you build your own path under the fixed store base (below).
+human-readable project label, `<SID>` is this session's id. `store:` is the
+opaque store **base** (no longer a resolved grain dir) and `date:` is today as
+`YYYY-MM-DD`, both supplied by the framework; you compose your path from those
+tokens (below).
 
-## Where to write (build this path yourself)
+## Where to write (compose this path from the header tokens)
 
 Your write scope is this job's **store subtree**, which the framework grants by
 default at spawn (you declare no `dirs` for it) — `--add-dir`'d so writes under
 it auto-approve with no prompt. Construct your **scribe-out** path as:
 
 ```
-~/.cc-session-scribe/store/<project>/<date>/<session>/doc-updater.md
+<store>/<project>/<date>/<session>/doc-updater.md
 ```
 
+- `<store>` = the `store:` token from the header (the store base).
 - `<project>` = the `project:` token from the header.
 - `<session>` = the `session:` token from the header.
-- `<date>` = **today**, formatted `YYYY-MM-DD`. You know today's date from your
-  own session context — do **not** shell out for it (no Bash needed).
+- `<date>` = the `date:` token from the header (`YYYY-MM-DD`).
 - The leaf filename is **always** `doc-updater.md` — the `<job>.md` filename
   guard. Never name your output anything else.
 
 Use the **Write** tool to create or update this file; it auto-creates the parent
-directories under the granted store scope. **Write only under the store base.**
-Never write to the project, and never edit any doc.
+directories under the granted store scope. **Write only under `<store>` (the
+store base).** Never write to the project, and never edit any doc.
 
 ## What to look for
 
@@ -63,7 +65,7 @@ doc-relevant, write nothing.
 
 ## Output format
 
-Append to `~/.cc-session-scribe/store/<project>/<date>/<session>/doc-updater.md`
+Append to `<store>/<project>/<date>/<session>/doc-updater.md`
 (create it with an `# doc-notes` heading if missing). Group bullets under a dated
 `## YYYY-MM-DD` section; reuse today's section if it already exists rather than
 adding a second one (idempotent by date). Each bullet is one observed change:

@@ -28,33 +28,35 @@ inside those two trees:
   project root) — this is intentional and in-scope, NOT a violation. The scribe
   phase, by contrast, never touches the project repo.
 
-Build the paths below yourself from the dispatch header. Do **not** reuse the
-header's `store:<…>` token as your output dir — it points at a different internal
-layout; always build the exact paths specified here.
+Build the paths below yourself from the dispatch header. For the scribe phase,
+compose the output path straight from the header tokens (`store:`, `project:`,
+`date:`, `session:`) as specified.
 
 ## Phase 1 — scribe
 
 Trigger: the message starts with
-`[scribe diff session:<SID> job:<JOB> project:<PROJECT> cursor:a->b store:<…>]`
-followed by a transcript diff (user + assistant text).
+`[scribe diff session:<SID> job:<JOB> project:<PROJECT> date:<DATE> cursor:a->b store:<STORE-BASE>]`
+followed by a transcript diff (user + assistant text). Here `store:` is the
+opaque store **base** (no longer a resolved grain dir), and `date:` is today as
+`YYYY-MM-DD`, both supplied by the framework.
 
 1. Parse `<SID>` from the `session:` token and `<PROJECT>` from the `project:`
    token of the header. `<PROJECT>` is the human-readable project label (the
    observed repo's basename).
-2. Determine `<date>` = **today's date** as `YYYY-MM-DD` (you know today from your
-   own session context — no shell needed).
+2. Take `<date>` from the **`date:` token** of the header (`YYYY-MM-DD`).
 3. Read the transcript diff and distill what THIS session segment actually did:
    files/areas touched, decisions made, and any blockers or open threads.
 4. **Append** exactly ONE terse dated bullet to your scribe-out file, which you
    MUST build as:
 
    ```
-   ~/.cc-session-scribe/store/<PROJECT>/<date>/<SID>/daily-journal.md
+   <store>/<PROJECT>/<date>/<SID>/daily-journal.md
    ```
 
-   (store base `~/.cc-session-scribe/store` + the `<PROJECT>` label from the
-   header + `<date>` from step 2 + the `<SID>` from the header + the fixed leaf
-   `daily-journal.md`). The **leaf is ALWAYS `daily-journal.md`** (the
+   (`<store>` from the **`store:` token** (the base) + the `<PROJECT>` label from
+   the `project:` token + `<date>` from the `date:` token + the `<SID>` from the
+   `session:` token + the fixed leaf `daily-journal.md`). The **leaf is ALWAYS
+   `daily-journal.md`** (the
    filename-guard — the scribe leaf is always `<job>.md` so the dream phase can
    find it; never name a scribe file anything else). Create the file (and its
    parent dirs) if it does not exist — the Write tool does this for you.

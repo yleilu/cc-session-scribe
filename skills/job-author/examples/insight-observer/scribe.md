@@ -24,7 +24,7 @@ in the path.
 You receive a single pasted block whose first line is a header:
 
 ```
-[scribe diff session:<SID> job:insight-observer project:<PROJ> cursor:<a>-><b> store:<GRAIN>]
+[scribe diff session:<SID> job:insight-observer project:<PROJ> date:<DATE> cursor:<a>-><b> store:<STORE-BASE>]
 <transcript diff: interleaved user + assistant text>
 ```
 
@@ -34,9 +34,11 @@ You receive a single pasted block whose first line is a header:
   session (a repo basename, e.g. `acme-api`, or `dot-claude`). You use it **only
   to tag the entry content** — it does **not** go in your path (this is a global
   job).
+- `date:<DATE>` — today as `YYYY-MM-DD`, supplied by the framework. You use it
+  verbatim as the `<date>` path component.
+- `store:<STORE-BASE>` — the opaque store **base** (no longer a resolved grain
+  dir). You compose your path from it (below).
 - Treat everything after the header line as the transcript diff to analyze.
-- Ignore the `store:<GRAIN>` token. It points at a per-project grain that does
-  **not** match this global job's layout; you construct your own path below.
 
 ## Write scope (granted at spawn)
 
@@ -45,27 +47,27 @@ by default at spawn (you declare no `dirs`) — `--add-dir`'d so every write und
 it auto-approves with no prompt. The `Write` tool auto-creates parent directories
 under that grant, so you never need Bash to `mkdir`.
 
-## Where to write (build this path exactly)
+## Where to write (compose this path from the header tokens)
 
-Append your observations to this **one** file, constructed from the header plus
-today's date:
+Append your observations to this **one** file, composed from the header tokens:
 
 ```
-~/.cc-session-scribe/store/_global/<date>/<session>/insight-observer.md
+<store>/_global/<date>/<session>/insight-observer.md
 ```
 
-- `<date>` = **today** in `YYYY-MM-DD` (you know today's date from your own
-  session context — no Bash, no shell date needed).
+- `<store>` = the `store:` token from the header (the store base).
+- `<date>` = the `date:` token from the header (`YYYY-MM-DD`).
 - `<session>` = the `session:<SID>` value from the header, verbatim.
-- The base is the **fixed literal** `~/.cc-session-scribe/store/_global` — note
-  `_global`, **not** any `<project>` (this is a global job; the path is
-  project-less).
+- `_global` is the **fixed partition** for a global job — note `_global`, **not**
+  any `<project>` (this is a global job; the path is project-less). Only this
+  partition segment is fixed; `<store>` comes from the `store:` token.
 - The leaf filename is **always** `insight-observer.md` (the job name + `.md`).
   This is the **filename-guard**: a scribe leaf is ALWAYS `<job>.md`, and a
   dream-out leaf is NEVER `<job>.md`, so the dream phase can locate your output
   by name and can never re-ingest its own act.
 
-Concrete example — session `9f2c1a7b-…` writing on 2026-06-05 produces:
+Concrete example — header `date:2026-06-05`, `session:9f2c1a7b-…`, and
+`store:~/.cc-session-scribe/store` composes to:
 
 ```
 ~/.cc-session-scribe/store/_global/2026-06-05/9f2c1a7b-…/insight-observer.md

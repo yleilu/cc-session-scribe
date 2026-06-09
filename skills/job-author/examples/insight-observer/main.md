@@ -23,7 +23,7 @@ project is tagged in the entry *content*, not in the path.
 - **`insight-observer--scribe`** (`scribe.md`, sonnet) — on each scribe diff,
   notes cross-cutting friction, recurring patterns, and pain points worth a
   global config improvement. Appends dated, project-tagged entries to its
-  scribe-out `~/.cc-session-scribe/store/_global/<date>/<session>/insight-observer.md`.
+  scribe-out `<store>/_global/<date>/<session>/insight-observer.md`.
 - **`insight-observer--dream`** (`dream.md`, opus) — twice daily, reads the
   accumulated cross-project insights, synthesizes recurring patterns, and drafts
   improvements to `~/.claude`. SAFE-MODE: it never edits the live `~/.claude`;
@@ -39,25 +39,28 @@ project is tagged in the entry *content*, not in the path.
 
 This is a `scope: global` job, so the framework grants the **`<store>/_global`
 subtree by default** at spawn — no `dirs` needed for the store. Each role then
-**constructs its own path** under that subtree from the dispatch header
-(`session`, `project`) plus today's date:
+**constructs its own path** under that subtree from the dispatch header:
 
-- scribe-out: `~/.cc-session-scribe/store/_global/<date>/<session>/insight-observer.md`
-  (leaf is `<job>.md`; `<session>` from the header; `_global` is fixed — project-less).
+- scribe-out: `<store>/_global/<date>/<session>/insight-observer.md`
+  (`<store>` from the scribe header's `store:` token (the base) and `<date>` from
+  its `date:` token; leaf is `<job>.md`; `<session>` from the header; `_global`
+  is the fixed partition — project-less).
 - dream-out: a `~/.claude` worktree (staged) **and** a proposal at
   `~/.cc-session-scribe/store/_global/proposals/<date>.md`
   (leaf is `<date>.md`, never `<job>.md` — anti-self-ingest).
 
-`<date>` = today (`YYYY-MM-DD`, from the worker's own session context — no Bash
-needed). The filename-guard holds: scribe writes `insight-observer.md`; dream
-writes `<date>.md`.
+For the scribe, `<date>` comes from the `date:` token (today, `YYYY-MM-DD`,
+supplied by the framework); the dream role derives today's date from its own
+session context. The filename-guard holds: scribe writes `insight-observer.md`;
+dream writes `<date>.md`.
 
 ## Workflow
 
 1. **Observe (per session, every 5 messages).** The scribe worker receives a
-   `[scribe diff session:<SID> job:insight-observer project:<PROJ> cursor:a->b store:<GRAIN>]`
-   header. It extracts genuine friction signals from the transcript diff and
-   appends them to `~/.cc-session-scribe/store/_global/<date>/<session>/insight-observer.md`,
+   `[scribe diff session:<SID> job:insight-observer project:<PROJ> date:<DATE> cursor:a->b store:<STORE-BASE>]`
+   header (`store:` is the opaque store base; `date:` is today, supplied by the
+   framework). It extracts genuine friction signals from the transcript diff and
+   appends them to `<store>/_global/<date>/<session>/insight-observer.md`,
    one dated, project-tagged entry per observation. Idempotent: keyed by date +
    project + title. It ends each turn with `__SCRIBE_RESULT__: wrote` (or
    `__SCRIBE_RESULT__: noop`).
