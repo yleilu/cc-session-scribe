@@ -454,11 +454,25 @@ ss_job_cadence_threshold() {
 }
 
 # --- Allowlist (decision S12=A): the full set, granted via --add-dir AT SPAWN ---
-# Defaults: the store grain dir + the session's project dir. Plus the job's
-# unioned `dirs` (with <project> resolved). Echoes ready-to-use --add-dir args.
+# Defaults: the store SUBTREE (<store>/<project>, or <store>/_global for a
+# scope: global job) + the session's project dir (cwd). Plus the job's unioned
+# `dirs` (with <project> resolved). Echoes ready-to-use --add-dir args.
+# (spec: job-agent.md -> Output & write-scope; overview.md store row.)
 ss_scribe_grain_dir() {
+  # Still used for the scribe DISPATCH header (hook.sh); the GRANT now uses
+  # ss_scribe_subtree_dir below. (Header/grain is retired in Phase 2.)
   local job="$1" project="$2" sid="$3"
   printf '%s/%s/%s/%s' "$SS_STORE" "$job" "$project" "$sid"
+}
+
+# ss_scribe_subtree_dir <project> <scope> — the store SUBTREE the framework grants
+# by default at spawn: <store>/<project> per-project, or <store>/_global for a
+# scope: global job. The framework forms only this prefix; the contract owns the
+# <date>/<session>/<job>.md leaf within it.
+ss_scribe_subtree_dir() {
+  local project="$1" scope="$2"
+  if [[ "$scope" == "global" ]]; then printf '%s/_global' "$SS_STORE"
+  else printf '%s/%s' "$SS_STORE" "$project"; fi
 }
 
 # ss_dirs_add_args <manifest> <project_cwd> — extra declared `dirs` as --add-dir
@@ -488,10 +502,12 @@ ss_dirs_add_args() {
 }
 
 ss_build_add_dir_args() {
-  # ss_build_add_dir_args <grain_dir> <project_cwd> <manifest>  (scribe)
-  local grain="$1" project_cwd="$2" manifest="$3"
-  mkdir -p "$grain" 2>/dev/null || true
-  printf -- '--add-dir %s ' "$grain"
+  # ss_build_add_dir_args <scope_dir> <project_cwd> <manifest>  (scribe)
+  # <scope_dir> is the granted store subtree (ss_scribe_subtree_dir): <store>/<project>
+  # or <store>/_global. Granted + the project-root (cwd) + the contract's declared `dirs`.
+  local scope_dir="$1" project_cwd="$2" manifest="$3"
+  mkdir -p "$scope_dir" 2>/dev/null || true
+  printf -- '--add-dir %s ' "$scope_dir"
   [[ -n "$project_cwd" && -d "$project_cwd" ]] && printf -- '--add-dir %s ' "$project_cwd"
   ss_dirs_add_args "$manifest" "$project_cwd"
 }

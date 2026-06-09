@@ -13,14 +13,15 @@ source "$SCRIPT_DIR/lib.sh"
 SID="$1"; JOB="$2"; WORKER="$3"; PROJECT="$4"; CWD="$5"; MANIFEST="$6"; DISPATCH_FILE="$7"
 
 WINDOW="$(ss_window_name "$WORKER" "$SID")"
-GRAIN="$(ss_scribe_grain_dir "$JOB" "$PROJECT" "$SID")"
+SCOPE="$(ss_frontmatter_value "$MANIFEST" scope)"
+SUBTREE="$(ss_scribe_subtree_dir "$PROJECT" "$SCOPE")"
 ss_tmux_ensure_session
 
 if ss_tmux_has_window "$WINDOW"; then
   KIND="warm"
 else
   KIND="cold"
-  ADD_DIR="$(ss_build_add_dir_args "$GRAIN" "$CWD" "$MANIFEST")"
+  ADD_DIR="$(ss_build_add_dir_args "$SUBTREE" "$CWD" "$MANIFEST")"
   # no-Bash clamp by default; lifted ONLY by an explicit allow-bash: true opt-in.
   if [[ "$(ss_frontmatter_value "$MANIFEST" allow-bash)" == "true" ]]; then
     export SS_DISALLOW_BASH=0
