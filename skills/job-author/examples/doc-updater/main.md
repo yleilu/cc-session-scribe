@@ -10,32 +10,66 @@ allow-bash: true
 Keeps a project's own documentation honest. As you work, the scribe role watches
 the transcript for changes that make existing docs stale — new or renamed
 commands, changed behavior, new flags, new files — and logs them. Every 6 hours
-the dream role reads those notes, finds the project's docs, and prepares a
-**review patch** proposing the updates. It never edits the project's docs in
-place; it leaves a `git diff` and a human-readable summary for a person to apply.
+the dream role reads those notes, discovers the project's real docs, and produces
+a single **reviewable git patch** proposing the updates. It never edits the
+project's docs in place; it writes one date-keyed `.patch` file the user reviews,
+then applies (or discards) out of band. Nothing is auto-applied.
 
 This is per-project (no `scope`): each project gets its own scribe stream and its
-own dream run, and the dream role acts against that project's docs via the
-`.project` marker in its allowlist.
+own dream run, and the dream role reads that project's docs through the
+project-root grant (the session cwd, granted by default).
+
+## Store path (both roles build it themselves)
+
+The framework imposes no layout. Both roles construct their own paths under the
+store base — the fixed install default
+
+```
+~/.cc-session-scribe/store
+```
+
+— granted to the worker because this job declares it in `dirs:` (see each role
+file). The path components come from the dispatch header the framework pastes and
+from the worker's own knowledge of today's date:
+
+- `<project>` — the human-readable project label (e.g. the repo basename). The
+  token that carries it differs by role: the **scribe** header has `project:`,
+  while the **dream** header instead carries it as `unit:` (the per-project store
+  subdir, which equals the project label). Each role reads it from its own
+  header's token.
+- `<session>` — the `session:` token in the header (the observed session id).
+- `<date>` — **today**, `YYYY-MM-DD`, which the worker knows from its own session
+  context (no Bash needed).
 
 ## Workflow
 
-Two roles share one store directory (the `store:<DIR>` the framework passes at
-runtime):
+Two roles share the same store base:
 
-- **doc-updater--scribe** (`scribe.md`, sonnet) — runs every 5 messages. Reads
-  the transcript diff, decides whether anything in it would make documentation
-  stale, and appends a dated bullet to `<DIR>/doc-notes.md`. Pure observation:
-  it writes only under the store and reports `done`.
+- **doc-updater--scribe** (`scribe.md`, sonnet, safe) — runs every 5 messages.
+  Reads the transcript diff, decides whether anything in it would make
+  documentation stale, and appends a dated bullet to its **scribe-out**
 
-- **doc-updater--dream** (`dream.md`, sonnet) — runs every
-  6 hours. Reads the accumulated `<DIR>/doc-notes.md`, discovers the project's
-  real docs (CLAUDE.md, README, `docs/`) through the `.project` marker in its
-  allowlist, and decides the concrete edits. It does **not** touch the project's
-  working tree. Instead it renders each proposed doc to a temp file, runs
-  `git diff --no-index <current> <proposed>`, and appends the result to
-  `<DIR>/proposed-docs.patch`, alongside a `<DIR>/proposed-docs.md` summary of
-  what would change and why. A human reviews and applies the patch out of band.
+  ```
+  ~/.cc-session-scribe/store/<project>/<date>/<session>/doc-updater.md
+  ```
 
-`allow-bash: true` is set at the job level because the dream role needs
-`git diff --no-index` to build the review patch.
+  The leaf is always `doc-updater.md` (the `<job>.md` filename guard). Pure
+  observation: it writes only under the store and ends with the scribe sentinel.
+
+- **doc-updater--dream** (`dream.md`, sonnet, `allow-bash`) — runs every 6 hours.
+  Globs this project's scribe-out, windows it by the watermark, **reads** the
+  project's real docs (CLAUDE.md, README, `docs/`) from the project-root grant,
+  drafts the concrete edits, and renders them into one **git patch** written as
+  its **dream-out**
+
+  ```
+  ~/.cc-session-scribe/store/<project>/docs/<date>.patch
+  ```
+
+  The leaf is `<date>.patch` — **never** `doc-updater.md` — so the dream can't
+  re-ingest its own output. It does **not** touch the project's working tree; the
+  user reviews the patch and applies it.
+
+`allow-bash: true` is set at the job level because the dream role needs `git diff`
+to build the patch. An `allow-bash` job runs `bypassPermissions` (unconfined by
+`--add-dir`), so the dream worker writes the patch under the store with no prompt.

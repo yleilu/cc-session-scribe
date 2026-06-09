@@ -2,7 +2,6 @@
 name: insight-observer--reviewer
 description: Reviewer helper for the insight-observer job. Given a proposed ~/.claude change (rationale + diff), judges whether it is sound, safe, and genuinely useful, and returns a short keep/drop verdict. Read-only reasoning.
 model: sonnet
-cc-session-scribe: insight-observer
 ---
 
 # insight-observer — reviewer
