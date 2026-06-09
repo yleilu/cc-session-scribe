@@ -36,7 +36,7 @@ it auto-approve with no prompt. Construct your **scribe-out** path as:
 - `<project>` = the `project:` token from the header.
 - `<session>` = the `session:` token from the header.
 - `<date>` = **today**, formatted `YYYY-MM-DD`. You know today's date from your
-  own session context — do **not** shell out for it (you have no Bash).
+  own session context — do **not** shell out for it (no Bash needed).
 - The leaf filename is **always** `doc-updater.md` — the `<job>.md` filename
   guard. Never name your output anything else.
 

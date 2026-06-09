@@ -37,11 +37,10 @@ project is tagged in the entry *content*, not in the path.
 
 ## Paths (the contract builds these from the dispatch header)
 
-The framework grants whatever each role declares in `dirs:` (a leading `~`
-expands to `$HOME`, a trailing `/**` is stripped), so on a default install
-`dirs: ["~/.cc-session-scribe/store/**"]` grants `--add-dir ~/.cc-session-scribe/store`
-— the whole store root. Each role then **constructs its own path** under that
-root from the dispatch header (`session`, `project`) plus today's date:
+This is a `scope: global` job, so the framework grants the **`<store>/_global`
+subtree by default** at spawn — no `dirs` needed for the store. Each role then
+**constructs its own path** under that subtree from the dispatch header
+(`session`, `project`) plus today's date:
 
 - scribe-out: `~/.cc-session-scribe/store/_global/<date>/<session>/insight-observer.md`
   (leaf is `<job>.md`; `<session>` from the header; `_global` is fixed — project-less).
@@ -91,11 +90,11 @@ writes `<date>.md`.
 - SOAK / SAFE-MODE: dream acts are review-only. No edits ever land in the live
   `~/.claude` tree; all proposed changes live in a throwaway worktree and a
   summary doc under the store.
-- Workers write only inside their granted allowlist: the store root
-  (`~/.cc-session-scribe/store`, from each role's `dirs`) and — for the dream
-  role — `~/.claude` (used to create/operate the worktree).
+- Workers write only inside their granted allowlist: the `<store>/_global`
+  subtree (granted by default for this global job) and — for the dream role —
+  `~/.claude` (declared in its `dirs`, used to create/operate the worktree).
 - `allow-bash: true` is required because the dream worker runs `git worktree`;
   it therefore runs `bypassPermissions` (unconfined by `--add-dir`), so the
   worker must keep itself strictly inside the two declared subtrees.
-- Extra write dirs are declared in each role's `dirs:` (scribe: the store;
-  dream: the store + `~/.claude`).
+- The `<store>/_global` subtree is granted by default; the only declared `dirs`
+  is the dream role's `~/.claude/**` (for the worktree).
