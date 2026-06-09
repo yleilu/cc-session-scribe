@@ -24,6 +24,7 @@ PROJECT="$(basename "$CWD" 2>/dev/null || echo unknown)"
 ss_state_init
 CURRENT="$(ss_transcript_lines "$TRANSCRIPT_PATH")"
 NOW_TS="$(date +%s)"
+DATE="$(date +%Y-%m-%d)"
 
 # Read the transcript once; hand each DUE job its slice since ITS OWN cursor.
 while IFS=$'\t' read -r JOB MODE MANIFEST; do
@@ -44,16 +45,13 @@ while IFS=$'\t' read -r JOB MODE MANIFEST; do
     continue
   fi
 
-  GRAIN="$(ss_scribe_grain_dir "$JOB" "$PROJECT" "$SESSION_ID")"
-  mkdir -p "$GRAIN" 2>/dev/null || true
-  # Record the project's absolute path once, so the COLD dream trigger can grant
-  # the project dir later (it has only the project basename from the partition).
-  PROJ_DIR_MARK="$SS_STORE/$JOB/$PROJECT/.project"
-  [[ -n "$CWD" && ! -f "$PROJ_DIR_MARK" ]] && printf '%s\n' "$CWD" > "$PROJ_DIR_MARK" 2>/dev/null || true
   DISPATCH_FILE="$(printf '%s.%s.%s.%s.%s.txt' "$SS_TMP_PREFIX" "$SESSION_ID" "$JOB" "$NOW_TS" "$$")"
   {
-    printf '[scribe diff session:%s job:%s project:%s cursor:%d->%d store:%s]\n' \
-      "$SESSION_ID" "$JOB" "$PROJECT" "$CURSOR" "$CURRENT" "$GRAIN"
+    # Hand the worker the COMPONENT SET; it composes its own scribe-out path.
+    # store: is the opaque store-BASE (not a resolved path); date: is today.
+    # (spec: job-agent.md phase-signaling; scribe.md output.)
+    printf '[scribe diff session:%s job:%s project:%s date:%s cursor:%d->%d store:%s]\n' \
+      "$SESSION_ID" "$JOB" "$PROJECT" "$DATE" "$CURSOR" "$CURRENT" "$SS_STORE"
     ss_extract_diff "$TRANSCRIPT_PATH" "$CURSOR" "$CURRENT" 4000
   } > "$DISPATCH_FILE"
 

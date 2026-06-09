@@ -458,13 +458,6 @@ ss_job_cadence_threshold() {
 # scope: global job) + the session's project dir (cwd). Plus the job's unioned
 # `dirs` (with <project> resolved). Echoes ready-to-use --add-dir args.
 # (spec: job-agent.md -> Output & write-scope; overview.md store row.)
-ss_scribe_grain_dir() {
-  # Still used for the scribe DISPATCH header (hook.sh); the GRANT now uses
-  # ss_scribe_subtree_dir below. (Header/grain is retired in Phase 2.)
-  local job="$1" project="$2" sid="$3"
-  printf '%s/%s/%s/%s' "$SS_STORE" "$job" "$project" "$sid"
-}
-
 # ss_scribe_subtree_dir <project> <scope> — the store SUBTREE the framework grants
 # by default at spawn: <store>/<project> per-project, or <store>/_global for a
 # scope: global job. The framework forms only this prefix; the contract owns the
