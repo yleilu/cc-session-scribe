@@ -1,7 +1,7 @@
 #!/bin/bash
-# recycle.sh — hygiene (M1). Reap idle worker windows, prune stale cursor lines,
-# sweep stale locks and dispatch temp files. Safe to run anytime; the next
-# qualifying Stop re-spawns cold and resumes from the (preserved) cursor.
+# recycle.sh — hygiene (M1/M3). Reap idle worker windows, prune stale cursor lines
+# and fully-consumed units rows, sweep stale locks and dispatch temp files. Safe to
+# run anytime; the next qualifying Stop re-spawns cold and resumes from the cursor.
 
 set -uo pipefail
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
@@ -28,6 +28,19 @@ if [[ -f "$SS_CURSORS" ]]; then
   CUTOFF=$(( NOW - CURSOR_PRUNE_SECS ))
   tmp="$(mktemp "${SS_CURSORS}.XXXXXX")"
   awk -F'\t' -v c="$CUTOFF" '($4+0) >= c' "$SS_CURSORS" > "$tmp" && mv "$tmp" "$SS_CURSORS"
+fi
+
+# 2b. Prune `units` rows that are BOTH fully-consumed (last_wrote_ts <= the
+#     (unit,job) committed_through in watermarks) AND old (> 7d). Never drop a
+#     still-dirty unit, or the dream loses the signal (spec: overview.md units row).
+if [[ -f "$SS_UNITS" ]]; then
+  CUTOFF=$(( NOW - CURSOR_PRUNE_SECS ))
+  WM_FILE="$SS_WATERMARKS"; [[ -f "$WM_FILE" ]] || WM_FILE=/dev/null
+  tmp="$(mktemp "${SS_UNITS}.XXXXXX")"
+  awk -F'\t' -v c="$CUTOFF" '
+    FNR==NR { wm[$1 FS $2] = ($3+0); next }
+    { ct = wm[$1 FS $2] + 0; lw = $5 + 0; if (lw > ct || lw >= c) print }
+  ' "$WM_FILE" "$SS_UNITS" > "$tmp" && mv "$tmp" "$SS_UNITS"
 fi
 
 # 3. Sweep stale locks and dispatch temp files.

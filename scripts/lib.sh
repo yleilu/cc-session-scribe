@@ -9,7 +9,13 @@
 # the generic lock primitives. TSV cursors/watermarks helpers, tmux driving,
 # and diff extraction land in M1/M2.
 
-set -euo pipefail
+# -uo pipefail only (NOT -e). lib.sh is SOURCED: an entry script that wants -e sets
+# it itself BEFORE sourcing (hook.sh, spawn-worker.sh keep their own -e). The
+# long-running dispatchers (hook-dispatcher, dream-trigger, recycle) deliberately
+# run WITHOUT -e so a single command-substitution failure — an absent SCRIBE_RESULT
+# sentinel (the spec's fail-safe path), a lock timeout — doesn't abort the cycle and
+# strand work. Setting -e here silently re-enabled it for them after sourcing.
+set -uo pipefail
 
 # --- Plugin-root discovery (Transform 1) ---
 # The backgrounded dispatcher and the spawned `claude` worker do not reliably
