@@ -88,11 +88,11 @@ End your turn with exactly one sentinel line — `wrote` if you appended anythin
 this turn, `noop` if you recorded nothing:
 
 ```
-__SCRIBE_RESULT__: wrote
+SCRIBE_RESULT: wrote
 ```
 
 or
 
 ```
-__SCRIBE_RESULT__: noop
+SCRIBE_RESULT: noop
 ```

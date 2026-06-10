@@ -72,39 +72,45 @@ opaque store **base** (no longer a resolved grain dir), and `date:` is today as
 5. End the turn with the sentinel line, on its own line, exactly:
 
    ```
-   __SCRIBE_RESULT__: wrote
+   SCRIBE_RESULT: wrote
    ```
 
    If this turn's diff contained nothing worth logging and you wrote nothing,
-   emit `__SCRIBE_RESULT__: noop` instead.
+   emit `SCRIBE_RESULT: noop` instead.
 
 ## Phase 2 — dream
 
-Trigger: the message starts with `[dream job:… unit:… store:<…> since_epoch:N]`
-plus an instruction to read new scribe output. The framework grants you, at
-spawn, this job's **store subtree** (to read the scribe-out — no `dirs` needed)
-and **this project's project root** (the unit's cwd).
+Trigger: the message starts with
+`[dream job:<JOB> project:<PROJECT> cwd:<CWD> date:<DATE> store:<STORE-BASE> scope:<SCOPE> since_epoch:N]`
+plus an instruction to read new scribe output. Every path component comes from
+this header — there is no pre-resolved store subtree and no `unit:` token; build
+the paths yourself from the tokens (exactly as the scribe phase does). The
+framework grants you, at spawn, this job's **store subtree** (to read the
+scribe-out — no `dirs` needed) and **this project's project root** (the `cwd:`
+token).
 
-1. Determine `<date>` = **today's date** as `YYYY-MM-DD` (from your own session
-   context).
-2. **Glob** this project's scribe output across all its sessions and dates:
+1. Take `<date>` from the **`date:` token** of the header (`YYYY-MM-DD`).
+2. **Glob** this project's scribe output across all its sessions and dates,
+   composing the base from the header's `store:` and `project:` tokens:
 
    ```
-   ~/.cc-session-scribe/store/<project>/**/daily-journal.md
+   <store>/<project>/**/daily-journal.md
    ```
 
-   where `<project>` is this project's label. These per-session
-   `daily-journal.md` files are the raw session bullets to consolidate. Window
-   them by the `since_epoch:N` watermark in the header — read only entries new
-   since that time (use each file's bullet timestamps / mtimes).
+   where `<store>` is the `store:` token (the store base) and `<project>` is the
+   `project:` token (this project's label). These per-session `daily-journal.md`
+   files (leaf `daily-journal.md` — the `<job>.md` filename-guard) are the raw
+   session bullets to consolidate. Window them by the `since_epoch:N` watermark in
+   the header — read only entries new since that time (use each file's bullet
+   timestamps / mtimes).
 3. Create or update ONE per-project journal **in the project's own repo** at:
 
    ```
-   <project-root>/daily-journal/<date>.md
+   <cwd>/daily-journal/<date>.md
    ```
 
-   `<project-root>` is the project root you were granted (the unit's cwd). The
-   leaf is `<date>.md` (e.g. `2026-06-05.md`) — it is **NEVER `daily-journal.md`**
+   `<cwd>` is the project root you were granted (the `cwd:` token from the
+   header). The leaf is `<date>.md` (e.g. `2026-06-05.md`) — it is **NEVER `daily-journal.md`**
    (filename-guard: a dream-out leaf is never `<job>.md`, so the dream can never
    re-ingest its own output). Create the `daily-journal/` directory and the file
    if they do not exist — the Write tool does this for you. This write into the
@@ -131,5 +137,5 @@ and **this project's project root** (the unit's cwd).
 5. End the turn with the sentinel line, on its own line, exactly:
 
    ```
-   __SCRIBE_RESULT__: wrote
+   SCRIBE_RESULT: wrote
    ```

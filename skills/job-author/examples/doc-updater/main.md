@@ -26,18 +26,17 @@ store base — granted to the worker because this job declares it in `dirs:` (se
 each role file). The path components come from the dispatch header the framework
 pastes:
 
-- `<store>` — the store base. The **scribe** header carries it as the `store:`
-  token (the opaque base — no longer a resolved grain dir); compose your path
-  from that token rather than hardcoding the install default.
-- `<project>` — the human-readable project label (e.g. the repo basename). The
-  token that carries it differs by role: the **scribe** header has `project:`,
-  while the **dream** header instead carries it as `unit:` (the per-project store
-  subdir, which equals the project label). Each role reads it from its own
-  header's token.
-- `<session>` — the `session:` token in the header (the observed session id).
-- `<date>` — **today**, `YYYY-MM-DD`. The **scribe** reads it from the `date:`
-  token in its header. (The dream role derives today's date from its own session
-  context.)
+- `<store>` — the store base. **Both** the scribe and dream headers carry it as
+  the `store:` token (the opaque base — no longer a resolved grain dir); compose
+  your path from that token rather than hardcoding the install default.
+- `<project>` — the human-readable project label (e.g. the repo basename). **Both**
+  the scribe and dream headers carry it as the `project:` token; each role reads
+  it from its own header.
+- `<cwd>` — the project root (the dream header's `cwd:` token; granted at spawn so
+  the dream role can read the project's real docs).
+- `<session>` — the scribe header's `session:` token (the observed session id).
+- `<date>` — **today**, `YYYY-MM-DD`. **Both** roles read it from the `date:`
+  token in their respective headers.
 
 ## Workflow
 
@@ -58,10 +57,11 @@ Two roles share the same store base:
   Globs this project's scribe-out, windows it by the watermark, **reads** the
   project's real docs (CLAUDE.md, README, `docs/`) from the project-root grant,
   drafts the concrete edits, and renders them into one **git patch** written as
-  its **dream-out**
+  its **dream-out** (composed from the dream header's `store:` + `project:` +
+  `date:` tokens)
 
   ```
-  ~/.cc-session-scribe/store/<project>/docs/<date>.patch
+  <store>/<project>/docs/<date>.patch
   ```
 
   The leaf is `<date>.patch` — **never** `doc-updater.md` — so the dream can't

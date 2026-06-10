@@ -46,13 +46,14 @@ subtree by default** at spawn — no `dirs` needed for the store. Each role then
   its `date:` token; leaf is `<job>.md`; `<session>` from the header; `_global`
   is the fixed partition — project-less).
 - dream-out: a `~/.claude` worktree (staged) **and** a proposal at
-  `~/.cc-session-scribe/store/_global/proposals/<date>.md`
-  (leaf is `<date>.md`, never `<job>.md` — anti-self-ingest).
+  `<store>/_global/proposals/<date>.md`
+  (`<store>` from the dream header's `store:` token and `<date>` from its `date:`
+  token; leaf is `<date>.md`, never `<job>.md` — anti-self-ingest).
 
-For the scribe, `<date>` comes from the `date:` token (today, `YYYY-MM-DD`,
-supplied by the framework); the dream role derives today's date from its own
-session context. The filename-guard holds: scribe writes `insight-observer.md`;
-dream writes `<date>.md`.
+Both headers carry `<date>` as the `date:` token (today, `YYYY-MM-DD`, supplied by
+the framework); each role reads `<store>` and `<date>` from its own header. The
+filename-guard holds: scribe writes `insight-observer.md`; dream writes
+`<date>.md`.
 
 ## Workflow
 
@@ -62,14 +63,16 @@ dream writes `<date>.md`.
    framework). It extracts genuine friction signals from the transcript diff and
    appends them to `<store>/_global/<date>/<session>/insight-observer.md`,
    one dated, project-tagged entry per observation. Idempotent: keyed by date +
-   project + title. It ends each turn with `__SCRIBE_RESULT__: wrote` (or
-   `__SCRIBE_RESULT__: noop`).
+   project + title. It ends each turn with `SCRIBE_RESULT: wrote` (or
+   `SCRIBE_RESULT: noop`).
 
 2. **Synthesize + propose (08:00 and 20:00).** The dream worker receives a
-   `[dream … store:<DIR> since_epoch:N]` block. Because the job is global, it
-   reads the `_global` partition aggregating insights from all projects. The
-   dream worker:
-   - globs its scribe-out `~/.cc-session-scribe/store/_global/**/insight-observer.md`
+   `[dream job:insight-observer project:<PROJ> cwd:<CWD> date:<DATE> store:<STORE-BASE> scope:global since_epoch:N]`
+   block — it composes its `_global` paths from the `store:` and `date:` tokens
+   (the `project:`/`cwd:` tokens are unused for a global job). Because the job is
+   global, it reads the `_global` partition aggregating insights from all
+   projects. The dream worker:
+   - globs its scribe-out `<store>/_global/**/insight-observer.md`
      and windows to entries newer than `since_epoch:N`,
    - clusters them into recurring cross-project patterns,
    - drafts candidate improvements to `~/.claude` (CLAUDE.md, rules, skills),
@@ -77,7 +80,8 @@ dream writes `<date>.md`.
      applies each candidate edit *there* (never to the live tree),
    - spawns `insight-observer--reviewer` (via the Agent tool) to vet each
      proposed change, keeping only those the reviewer approves,
-   - writes its dream-out `~/.cc-session-scribe/store/_global/proposals/<date>.md`
+   - writes its dream-out `<store>/_global/proposals/<date>.md` (composed from the
+     dream header's `store:` + `date:` tokens)
      summarizing the kept changes and the worktree path for the user to inspect
      and merge. For the same-day 08:00 + 20:00 runs, it appends **two
      timestamped sections** within the one `<date>.md` so the evening run never

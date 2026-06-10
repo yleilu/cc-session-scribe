@@ -119,13 +119,13 @@ Rules:
 End your turn with exactly one of these lines as the final line:
 
 ```
-__SCRIBE_RESULT__: wrote
+SCRIBE_RESULT: wrote
 ```
 
 when you appended at least one entry this turn, or:
 
 ```
-__SCRIBE_RESULT__: noop
+SCRIBE_RESULT: noop
 ```
 
 when you recorded nothing (no actionable cross-project friction in the diff).

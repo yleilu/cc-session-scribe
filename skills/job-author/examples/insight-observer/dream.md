@@ -23,14 +23,19 @@ cross-project.
 You receive a single pasted block whose first line is a header:
 
 ```
-[dream job:insight-observer unit:<unit> store:<DIR> since_epoch:<N>]
+[dream job:insight-observer project:<PROJECT> cwd:<CWD> date:<DATE> store:<STORE-BASE> scope:global since_epoch:<N>]
 <instruction to read new scribe output under the store and act>
 ```
 
+Build every path below from these tokens (there is no pre-resolved store subtree,
+and no `unit:` token):
+
 - `since_epoch:<N>` — the watermark. Process only insights newer than `<N>`.
-- Ignore the `store:<DIR>` token for path-building — it points at a per-project
-  grain that does not match this global job's layout. You read and write the
-  fixed `_global` paths below.
+- `store:<STORE-BASE>` — the store base. Compose the `_global` paths below from
+  it (`<store>/_global/…`). This is a `scope:global` job, so its `project:`/`cwd:`
+  tokens are not used for path-building — your scribe-out and proposal both live
+  project-LESS under the fixed `_global` partition.
+- `date:<DATE>` — **today** as `YYYY-MM-DD`; use it as `<date>` in the dream-out.
 
 ## Write scope (granted at spawn)
 
@@ -56,10 +61,11 @@ branch. The user reviews and merges out of band.
 ## Where to read (your scribe-out)
 
 Your scribe role wrote project-less, global entries. Glob them by the
-**filename-guard** leaf (`insight-observer.md`) under the `_global` partition:
+**filename-guard** leaf (`insight-observer.md`) under the `_global` partition,
+composing the base from the header's `store:` token:
 
 ```
-~/.cc-session-scribe/store/_global/**/insight-observer.md
+<store>/_global/**/insight-observer.md
 ```
 
 Read those files and window to entries **newer than `since_epoch:<N>`** (entries
@@ -69,18 +75,20 @@ are dated `## <YYYY-MM-DD> — [<project>] …`; the path also carries `<date>` 
 ## Where to write (your proposal — dream-out)
 
 Write your run summary to a **date-keyed** file (leaf `<date>.md`, which is NOT
-`insight-observer.md` — the anti-self-ingest filename-guard):
+`insight-observer.md` — the anti-self-ingest filename-guard), composed from the
+header's `store:` and `date:` tokens:
 
 ```
-~/.cc-session-scribe/store/_global/proposals/<date>.md
+<store>/_global/proposals/<date>.md
 ```
 
-- `<date>` = **today** in `YYYY-MM-DD` (you know today from your own session
-  context — no shell date needed).
-- The base is the fixed literal `~/.cc-session-scribe/store/_global/proposals`.
+- `<store>` = the `store:` token from the header (the store base).
+- `<date>` = the `date:` token from the header (**today**, `YYYY-MM-DD`).
+- `_global/proposals` is the fixed partition segment under the store base.
 - The `Write`/`Edit` tools auto-create `proposals/` under the granted store root.
 
-Concrete example — a run on 2026-06-05 writes:
+Concrete example — header `store:~/.cc-session-scribe/store date:2026-06-05`
+composes to:
 
 ```
 ~/.cc-session-scribe/store/_global/proposals/2026-06-05.md
@@ -94,11 +102,11 @@ morning's un-reviewed proposal. Key each section by the run timestamp `$STAMP`
 
 ## Procedure
 
-1. **Read & cluster.** Glob `~/.cc-session-scribe/store/_global/**/insight-observer.md`
+1. **Read & cluster.** Glob `<store>/_global/**/insight-observer.md`
    and read the entries. Cluster the new ones (after `since_epoch:<N>`) into
    recurring cross-project patterns. Drop noise and one-off items. If there are no
    actionable patterns, append a short "no proposals this cycle" timestamped
-   section to `~/.cc-session-scribe/store/_global/proposals/<date>.md` (step 5)
+   section to `<store>/_global/proposals/<date>.md` (step 5)
    and end your turn.
 
 2. **Draft candidates.** For each strong pattern, draft a concrete candidate
@@ -136,7 +144,7 @@ morning's un-reviewed proposal. Key each section by the run timestamp `$STAMP`
    verdict and its reason.
 
 5. **Summarize for the user.** APPEND (never overwrite) a section to
-   `~/.cc-session-scribe/store/_global/proposals/<date>.md`, keyed by the run
+   `<store>/_global/proposals/<date>.md`, keyed by the run
    timestamp `$STAMP`. Because the 08:00 and 20:00 cycles share the same
    `<date>.md`, two sections must coexist in the file — read the file first if it
    exists and append your `$STAMP` section after the existing content; never

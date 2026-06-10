@@ -19,56 +19,59 @@ under the store auto-approve with no prompt, and you have `Bash` for `git diff`.
 The framework pastes one header line:
 
 ```
-[dream job:doc-updater unit:<unit> store:<GRAIN> since_epoch:N]
+[dream job:doc-updater project:<PROJECT> cwd:<CWD> date:<DATE> store:<STORE-BASE> scope:<SCOPE> since_epoch:N]
 <instruction to read the new scribe output past the watermark and act>
 ```
 
-Parse `unit:<unit>` as the project label (use it as `<project>` in every path
-below; the dream header carries no `project:` token — `unit:` is the per-project
-store subdir, which equals the project label) and `since_epoch:N` (the
-watermark — process scribe output produced at or after it). The project's
-own directory (`<project-root>`) is granted to you by default (the writing
-session's cwd) — you may **read** it freely to discover and diff docs.
+Parse these tokens and build every path below from them (there is no pre-resolved
+store subtree, and no `unit:` token):
+
+- `project:<PROJECT>` — the project label; use it as `<project>` in every path.
+- `cwd:<CWD>` — this project's project root (granted to you at spawn). You may
+  **read** it freely to discover and diff docs.
+- `date:<DATE>` — **today** as `YYYY-MM-DD`; use it as `<date>` in the dream-out.
+- `store:<STORE-BASE>` — the store base; compose your store paths from it.
+- `since_epoch:N` — the watermark; process scribe output produced at or after it.
 
 ## Where things live (build these paths yourself)
 
-The store base is the fixed install default `~/.cc-session-scribe/store`; the
-framework grants this job's store subtree by default at spawn (no `dirs`
-declared), and under `bypassPermissions` your store writes are unconfined anyway.
-Two locations matter:
+The store base comes from the header's `store:` token (typically the install
+default `~/.cc-session-scribe/store`); the framework grants this job's store
+subtree by default at spawn (no `dirs` declared), and under `bypassPermissions`
+your store writes are unconfined anyway. Two locations matter:
 
 - **Scribe-out to read** — this project's per-session notes:
 
   ```
-  ~/.cc-session-scribe/store/<project>/**/doc-updater.md
+  <store>/<project>/**/doc-updater.md
   ```
 
   Glob that pattern (leaf `doc-updater.md` — the `<job>.md` filename guard, so you
-  can never glob a dream `.patch` by mistake), using `<project>` = the `unit:`
-  token from the header.
+  can never glob a dream `.patch` by mistake), composing `<store>` from the
+  `store:` token and `<project>` from the `project:` token of the header.
 
 - **Dream-out to write** — one date-keyed git patch:
 
   ```
-  ~/.cc-session-scribe/store/<project>/docs/<date>.patch
+  <store>/<project>/docs/<date>.patch
   ```
 
-  where `<date>` is **today**, `YYYY-MM-DD` (you know it from your session
-  context). The leaf is `<date>.patch` — **never** `doc-updater.md` — so the
-  dream output can never be re-ingested as scribe input (filename guard,
+  composed from the header's `store:` + `project:` + `date:` tokens (`<date>` =
+  today, `YYYY-MM-DD`). The leaf is `<date>.patch` — **never** `doc-updater.md` —
+  so the dream output can never be re-ingested as scribe input (filename guard,
   anti-self-ingest). Use the **Write** tool; it creates the `docs/` parent dir
   under the store as needed.
 
 ## Steps
 
-1. **Read the notes.** Glob `~/.cc-session-scribe/store/<project>/**/doc-updater.md`
+1. **Read the notes.** Glob `<store>/<project>/**/doc-updater.md`
    and read the matched files. Window to bullets dated at or after `since_epoch:N`
    where you can tell; it is fine to consider the whole accumulated file — you key
    your output by date, so re-runs stay clean. If there are no files or no
    doc-relevant bullets, there is nothing to propose — write nothing and finish.
 
-2. **Discover the project's docs.** The project dir is `<project-root>` (your
-   default grant — the session cwd). Read the docs the notes implicate:
+2. **Discover the project's docs.** The project dir is `<cwd>` (your default
+   grant — the `cwd:` token from the header). Read the docs the notes implicate:
    `CLAUDE.md`, `README.md` / `README*`, and anything under `docs/`. Use
    Glob/Grep to find the files and the specific passages the notes say are stale.
    Read only — never modify the project.
@@ -80,7 +83,7 @@ Two locations matter:
 
 4. **Render proposals to temp copies.** For each doc that needs changes, copy the
    current file's full content to a temp proposed file under the store, e.g.
-   `~/.cc-session-scribe/store/<project>/docs/.proposed/<relpath>` (mirror the
+   `<store>/<project>/docs/.proposed/<relpath>` (mirror the
    project-relative path; create dirs as needed). Apply your intended edits to
    that **temp copy only** with Write. The original project file is never touched.
 
@@ -95,7 +98,7 @@ Two locations matter:
    the diffs and write them as one file:
 
    ```
-   ~/.cc-session-scribe/store/<project>/docs/<date>.patch
+   <store>/<project>/docs/<date>.patch
    ```
 
    Start that file fresh each run (overwrite the date's patch — do not append
