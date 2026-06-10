@@ -128,14 +128,12 @@ token).
    ```
 
    **Idempotency:** the entry is keyed by date — both by the `<date>.md` filename
-   and the `## YYYY-MM-DD` heading. A re-run for the same day OVERWRITES today's
+   and the `# YYYY-MM-DD` heading. A re-run for the same day OVERWRITES today's
    file/section in place (so a crash-replay never duplicates), and leaves other
    dates' files untouched.
 4. Do not write anywhere except the project's `daily-journal/<date>.md` (and
    reading the scribe-out under the store). Do not make any other change to the
    target repo.
-5. End the turn with the sentinel line, on its own line, exactly:
-
-   ```
-   SCRIBE_RESULT: wrote
-   ```
+5. End the turn — just stop after writing the journal entry. The dream phase emits
+   **no** `SCRIBE_RESULT` sentinel: that signal belongs to the scribe phase, and the
+   framework detects dream completion by pane-quiescence, not a sentinel.

@@ -22,9 +22,9 @@ project-root grant (the session cwd, granted by default).
 ## Store path (both roles build it themselves)
 
 The framework imposes no layout. Both roles construct their own paths under the
-store base — granted to the worker because this job declares it in `dirs:` (see
-each role file). The path components come from the dispatch header the framework
-pastes:
+store base — the framework grants this job's `<store>/<project>` subtree by
+default at spawn (no `dirs` declared). The path components come from the dispatch
+header the framework pastes:
 
 - `<store>` — the store base. **Both** the scribe and dream headers carry it as
   the `store:` token (the opaque base — no longer a resolved grain dir); compose
