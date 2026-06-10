@@ -33,6 +33,7 @@ if [ -e "$SS_STORE" ]; then
 fi
 SS_CURSORS="${SS_CURSORS:-$SS_STATE_DIR/cursors}"        # TSV: session  job  cursor  last-run-ts (M1)
 SS_WATERMARKS="${SS_WATERMARKS:-$SS_STATE_DIR/watermarks}" # TSV: unit  job  committed_through  last_run  status (M2)
+SS_UNITS="${SS_UNITS:-$SS_STATE_DIR/units}"             # TSV: unit  job  cwd  project_label  last_wrote_ts (M3 dirtiness; spec: overview.md "units" row)
 SS_TMUX_SESSION="${SS_TMUX_SESSION:-cc-session-scribe}"
 SS_DISPATCHER="${SS_DISPATCHER:-$SS_PLUGIN_ROOT/scripts/hook-dispatcher.sh}"
 # claude binary: prefer PATH (hook runs inside a claude session), fall back to
@@ -432,18 +433,44 @@ ss_wm_set() {
   mv "$tmp" "$SS_WATERMARKS"
 }
 
-# ss_newest_mtime <dir> — epoch mtime of the newest file under dir (0 if none).
-# Portable: BSD `stat -f %m` then GNU `stat -c %Y`. Excludes dotfiles markers.
-ss_newest_mtime() {
-  local dir="$1" newest=0 m f
-  while IFS= read -r f; do
-    # GNU `stat -c %Y` first (validate numeric — GNU's `-f` means filesystem,
-    # not a format, so we must not rely on it); fall back to BSD `stat -f %m`.
-    m="$(stat -c %Y "$f" 2>/dev/null)"
-    [[ "$m" =~ ^[0-9]+$ ]] || m="$(stat -f %m "$f" 2>/dev/null)"
-    [[ "$m" =~ ^[0-9]+$ ]] && (( m > newest )) && newest=$m
-  done < <(find "$dir" -type f ! -name '.project' 2>/dev/null)
-  echo "$newest"
+# --- units TSV: unit \t job \t cwd \t project_label \t last_wrote_ts (M3 dirtiness) ---
+# The framework's SOLE dirtiness source: a scribe `wrote` signal touches the
+# (unit, job) row; the dream reads due rows from here and NEVER scans the store
+# (the old ss_newest_mtime store scan is gone). One row per (unit, job): cwd,
+# project_label and last_wrote_ts are overwritten to the latest on each touch, so
+# a global job's repeated __all__ touches collapse to one row whose ts is the
+# latest = the frontier. (spec: overview.md "units" row, job-agent.md units para.)
+
+# ss_units_touch <unit> <job> <cwd> <project_label> <ts> — atomic upsert of the
+# (unit, job) row (replace the matching line or append). Mirrors ss_wm_set's
+# temp-file + mv rewrite idiom; wrap in ss_flock "units" by the caller.
+ss_units_touch() {
+  local unit="$1" job="$2" cwd="$3" label="$4" ts="$5"
+  ss_state_init
+  local tmp; tmp="$(mktemp "${SS_UNITS}.XXXXXX")"
+  [[ -f "$SS_UNITS" ]] && awk -F'\t' -v u="$unit" -v j="$job" '!($1==u && $2==j)' "$SS_UNITS" > "$tmp"
+  printf '%s\t%s\t%s\t%s\t%s\n' "$unit" "$job" "$cwd" "$label" "$ts" >> "$tmp"
+  mv "$tmp" "$SS_UNITS"
+}
+
+# ss_units_dirty — echo the DUE rows. For each units line, look up the (unit, job)
+# watermark's committed_through (absent ⇒ 0); emit
+#   unit \t job \t cwd \t project_label \t frontier
+# where last_wrote_ts > committed_through and frontier = last_wrote_ts. Global
+# touches are pre-collapsed to one __all__ row by the dispatcher, so no scope-aware
+# folding is needed here. (spec: dream.md due-check, job-agent.md units para.)
+ss_units_dirty() {
+  [[ -f "$SS_UNITS" ]] || return 0
+  local unit job cwd label ts ct
+  while IFS=$'\t' read -r unit job cwd label ts; do
+    [[ -z "$unit" || -z "$job" ]] && continue
+    [[ "$ts" =~ ^[0-9]+$ ]] || continue
+    ct="$(ss_flock watermarks ss_wm_get "$unit" "$job")"
+    [[ "$ct" =~ ^[0-9]+$ ]] || ct=0
+    if (( ts > ct )); then
+      printf '%s\t%s\t%s\t%s\t%s\n' "$unit" "$job" "$cwd" "$label" "$ts"
+    fi
+  done < "$SS_UNITS"
 }
 
 # ss_job_cadence_threshold <manifest> — the <n> from scribe-cadence (default 5).
