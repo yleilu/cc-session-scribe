@@ -217,6 +217,12 @@ SS_SPAWN_READY_PATTERN="${SS_SPAWN_READY_PATTERN:-(accept edits on|bypass permis
 # Cold-spawn ready-wait (seconds), tunable: the worker TUI's first paint is slow
 # over SSH / under load, so raise this for VM/remote runs (e.g. SS_SPAWN_TIMEOUT=180).
 SS_SPAWN_TIMEOUT="${SS_SPAWN_TIMEOUT:-90}"
+# Scribe turn budget (seconds): how long the dispatcher drives ONE scribe turn
+# before giving up. A COLD first turn (model spin-up + reading the diff) can run
+# ~2.5min; the old hardcoded 150 spuriously TIMEOUT'd a worker that HAD already
+# written + emitted its sentinel, losing the dirtiness signal (and the cursor had
+# advanced, so that diff was never re-sent). Default 240 (matches the dream turn).
+SS_SCRIBE_TURN_TIMEOUT="${SS_SCRIBE_TURN_TIMEOUT:-240}"
 
 # ss_tmux_wait_for <window> <pattern> [<timeout>] — generic pane-pattern wait.
 ss_tmux_wait_for() {

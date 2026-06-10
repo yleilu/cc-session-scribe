@@ -36,7 +36,7 @@ fi
 # Hand the worker its diff slice (cold first turn or warm resume) and drive the
 # turn to completion (busy-state handshake), denying any out-of-allowlist prompt.
 ss_log "dispatch: sending job=$JOB session=$SID kind=$KIND window=$WINDOW"
-if ss_tmux_run_turn "$WINDOW" "$DISPATCH_FILE" 150; then
+if ss_tmux_run_turn "$WINDOW" "$DISPATCH_FILE" "$SS_SCRIBE_TURN_TIMEOUT"; then
   ss_log "dispatch: done job=$JOB session=$SID window=$WINDOW"
   # Dirtiness signal (M3): the turn drove to completion, so read the worker's
   # self-reported SCRIBE_RESULT sentinel from the pane and touch the units
