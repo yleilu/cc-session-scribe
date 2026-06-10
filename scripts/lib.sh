@@ -208,6 +208,9 @@ ss_tmux_wait_ready() {
 # lost. Match either footer: "accept edits on" (default jobs) or "bypass
 # permissions on" (allow-bash jobs run in bypassPermissions — see spawn-worker).
 SS_SPAWN_READY_PATTERN="${SS_SPAWN_READY_PATTERN:-(accept edits on|bypass permissions on)}"
+# Cold-spawn ready-wait (seconds), tunable: the worker TUI's first paint is slow
+# over SSH / under load, so raise this for VM/remote runs (e.g. SS_SPAWN_TIMEOUT=180).
+SS_SPAWN_TIMEOUT="${SS_SPAWN_TIMEOUT:-90}"
 
 # ss_tmux_wait_for <window> <pattern> [<timeout>] — generic pane-pattern wait.
 ss_tmux_wait_for() {
@@ -370,6 +373,7 @@ ss_frontmatter_value() {
       line=$0
       if (line ~ "^[[:space:]]*" k "[[:space:]]*:") {
         sub("^[[:space:]]*" k "[[:space:]]*:[[:space:]]*", "", line)
+        sub(/[[:space:]]+#.*$/, "", line)
         gsub(/^["'\''[:space:]]+|["'\''[:space:]]+$/, "", line)
         print line; exit
       }
@@ -502,7 +506,10 @@ ss_dirs_add_args() {
   local manifest="$1" project_cwd="$2"
   local dirs; dirs="$(ss_frontmatter_value "$manifest" "dirs")"
   [[ -z "$dirs" ]] && return 0
-  dirs="${dirs//[\[\]\"\x27]/}"
+  # Strip the YAML list brackets and quotes. (NB: a glob bracket class can't carry
+  # a hex escape — the old `[\[\]\"\x27]` matched the literal chars x,2,7 and
+  # silently corrupted any dir containing them — so strip each delimiter on its own.)
+  dirs="${dirs//[/}"; dirs="${dirs//]/}"; dirs="${dirs//\"/}"; dirs="${dirs//\'/}"
   local d
   for d in ${dirs//,/ }; do
     d="${d/<project>/$project_cwd}"
@@ -521,6 +528,23 @@ ss_dirs_add_args() {
   done
 }
 
+# ss_job_dirs_add_args <manifest> <project_cwd> — the job's `dirs` UNIONED across
+# all its agent files (spec: job-agent.md — `dirs` is session-wide, not per-agent),
+# deduped. A multi-mode job's manifest is `<job>/main.md`; union every `*.md` in
+# that folder. A single-mode manifest is the one file. Without this, a `dirs`
+# declared on a role file (e.g. insight-observer/dream.md) would never be granted.
+ss_job_dirs_add_args() {
+  local manifest="$1" project_cwd="$2"
+  local files=() f
+  if [[ "$(basename "$manifest")" == "main.md" ]]; then
+    for f in "$(dirname "$manifest")"/*.md; do [[ -f "$f" ]] && files+=("$f"); done
+  fi
+  [[ ${#files[@]} -eq 0 ]] && files=("$manifest")
+  for f in "${files[@]}"; do
+    ss_dirs_add_args "$f" "$project_cwd"
+  done | awk '{ for (i=1; i<=NF; i+=2) if ($i=="--add-dir" && !seen[$(i+1)]++) printf "--add-dir %s ", $(i+1) }'
+}
+
 ss_build_add_dir_args() {
   # ss_build_add_dir_args <scope_dir> <project_cwd> <manifest>  (scribe)
   # <scope_dir> is the granted store subtree (ss_scribe_subtree_dir): <store>/<project>
@@ -529,5 +553,5 @@ ss_build_add_dir_args() {
   mkdir -p "$scope_dir" 2>/dev/null || true
   printf -- '--add-dir %s ' "$scope_dir"
   [[ -n "$project_cwd" && -d "$project_cwd" ]] && printf -- '--add-dir %s ' "$project_cwd"
-  ss_dirs_add_args "$manifest" "$project_cwd"
+  ss_job_dirs_add_args "$manifest" "$project_cwd"
 }

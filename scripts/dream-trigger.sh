@@ -68,7 +68,7 @@ while IFS=$'\t' read -r UNIT JOB CWD PROJECT_LABEL FRONTIER; do
   if [[ "$SCOPE" != "global" && -n "$CWD" && -d "$CWD" ]]; then
     ADD_DIR+="--add-dir $CWD "; PROJ_CWD="$CWD"
   fi
-  ADD_DIR+="$(ss_dirs_add_args "$MANIFEST" "$PROJ_CWD")"
+  ADD_DIR+="$(ss_job_dirs_add_args "$MANIFEST" "$PROJ_CWD")"
 
   # Sanitize the unit for the window name AND the SIG filename: a per-project unit
   # is the cwd (slashes) — raw in the SIG path it forms a nonexistent nested dir

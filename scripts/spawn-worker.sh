@@ -60,7 +60,7 @@ ss_log "spawn: window=$WINDOW worker=$WORKER cwd=$CWD"
 # Wait for the worker to be FULLY initialized (the permission-mode footer painted
 # — "accept edits on" or "bypass permissions on"), not just a transient startup
 # `❯`, then settle briefly — so the caller's first paste lands on a ready input.
-if ss_tmux_wait_for "$WINDOW" "$SS_SPAWN_READY_PATTERN" 90; then
+if ss_tmux_wait_for "$WINDOW" "$SS_SPAWN_READY_PATTERN" "$SS_SPAWN_TIMEOUT"; then
   sleep 2
   ss_log "spawn: ready window=$WINDOW"
 else
