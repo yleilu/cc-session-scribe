@@ -110,11 +110,14 @@ output (the framework imposes no file layout — see Output).
   ledger). Contrast the dream `committed_through` watermark, which is the crash-safe ledger
   (advance-only-on-success); the scribe cursor is not.
 - **Wrote/noop signal:** the scribe worker ends its turn with a sentinel line
-  `__SCRIBE_RESULT__: wrote|noop` — its self-report of whether it actually produced output this
-  turn. The dispatcher touches the `units` ledger **only on `wrote`** (a turn that wrote nothing
-  leaves the `(unit, job)` clean — no dream wake-up). A **missing/unparsed** sentinel is treated
-  as `wrote` (fail-safe: never silently drop a real signal). This is the framework's sole
-  dirtiness input; it reads the sentinel, never the output the worker wrote.
+  `SCRIBE_RESULT: wrote|noop` — its self-report of whether it actually produced output this turn.
+  (The token is deliberately wrapper-free: a markdown `__…__` wrap renders as **bold** and is
+  stripped from the captured worker pane, so the dispatcher would never see it; `SCRIBE_RESULT` is
+  markdown-inert, and the dispatcher matches it leniently — `SCRIBE_RESULT[: =]+(wrote|noop)`.)
+  The dispatcher touches the `units` ledger **only on `wrote`** (a turn that wrote nothing leaves
+  the `(unit, job)` clean — no dream wake-up). A **missing/unparsed** sentinel is treated as
+  `wrote` (fail-safe: never silently drop a real signal). This is the framework's sole dirtiness
+  input; it reads the sentinel, never the output the worker wrote.
 - **Lifecycle:** `recycle.sh` distinguishes two reclaim actions. A **window-kill** (idle ≥ 12 h)
   **preserves the cursor** — always safe: the next qualifying signal re-spawns cold and resumes
   from that cursor. A **cursor-line-prune** is only for **dead sessions** (transcript gone /
