@@ -118,9 +118,14 @@ output (the framework imposes no file layout — see Output).
   stripped from the captured worker pane, so the dispatcher would never see it; `SCRIBE_RESULT` is
   markdown-inert, and the dispatcher matches it leniently — `SCRIBE_RESULT[: =]+(wrote|noop)`.)
   The dispatcher touches the `units` ledger **only on `wrote`** (a turn that wrote nothing leaves
-  the `(unit, job)` clean — no dream wake-up). A **missing/unparsed** sentinel is treated as
-  `wrote` (fail-safe: never silently drop a real signal). This is the framework's sole dirtiness
-  input; it reads the sentinel, never the output the worker wrote.
+  the `(unit, job)` clean — no dream wake-up). The sentinel is the worker's **proof it ran**: the
+  pane-driver can false-report `done` on a *lost paste* (the diff never landed), and such a worker
+  emits **no** sentinel — so an **absent** sentinel is treated as **suspect**, not `wrote`. The
+  dispatcher **retries the turn once** (re-pasting the still-present dispatch file recovers an
+  intermittent lost paste), and if the sentinel is *still* absent it does **NOT** touch `units`
+  (touching would manufacture phantom dirtiness for output that never existed) — it logs the
+  dropped observation instead. This is the framework's sole dirtiness input; it reads the sentinel,
+  never the output the worker wrote.
 - **Lifecycle:** `recycle.sh` distinguishes two reclaim actions. A **window-kill** (idle ≥ 12 h)
   **preserves the cursor** — always safe: the next qualifying signal re-spawns cold and resumes
   from that cursor. A **cursor-line-prune** is only for **dead sessions** (transcript gone /
