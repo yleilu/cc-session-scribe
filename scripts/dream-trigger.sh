@@ -98,7 +98,7 @@ while IFS=$'\t' read -r UNIT JOB CWD PROJECT_LABEL FRONTIER; do
   } > "$SIG"
   ss_log "dream: dispatched job=$JOB unit=$UNIT worker=$WORKER wm=$WM frontier=$FRONTIER"
   OK=0
-  ss_tmux_run_turn "$WINDOW" "$SIG" 240 && OK=1
+  ss_tmux_run_turn "$WINDOW" "$SIG" "$SS_DREAM_TURN_TIMEOUT" && OK=1
   rm -f "$SIG"
 
   if (( OK == 1 )); then

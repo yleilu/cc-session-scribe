@@ -43,7 +43,9 @@ output (the framework imposes no file layout — see Output).
 
 - **Cursor:** the `cursors` file holds a per-`(session, job)` transcript cursor. The cursor unit
   is a **JSONL line offset** (`awk NR`); each dispatch reads the new content since the cursor
-  (≤ ~2 KB cap), then advances it. The `<n>msg` cadence counts **user turns only** (matches the
+  (capped at `SS_DIFF_CAP` bytes, default 4000; an over-cap slice is truncated to the cap and a
+  visible `[diff truncated …]` marker is appended so the contract knows it saw a prefix, not the
+  whole window), then advances it. The `<n>msg` cadence counts **user turns only** (matches the
   proven counter `ss_count_new_user_msgs`).
 - **Gate:** per-job `scribe-cadence` (default `5msg`; grammar + cost stance in job-agent).
   Below threshold → skip (cheap, no worker touched). The transcript is read and parsed
@@ -61,7 +63,8 @@ output (the framework imposes no file layout — see Output).
   **no** output layout. At spawn it **grants** the scope — the `<store>/<project>` subtree (or
   `<store>/_global` for a `scope: global` job), the project cwd (read-context), and the
   contract's declared `dirs` — and **hands the worker the components** — `<store>`, `<project>`,
-  `<project-root>`, `<date>`, `<session>`, `<job>` — but where, within that grant, the worker
+  `<project-root>`, `<date>`, `<now>` (the dispatch time `HH:MM`, since a worker has no wall clock
+  of its own), `<session>`, `<job>` — but where, within that grant, the worker
   writes is the **contract's** call, opaque to the framework (job-agent → *Output & write-scope*).
   Scribe stays **scope-free** only in the sense that the framework makes no scope decision at
   scribe time (`scope` affects the dream phase); it does **not** mean the framework dictates a

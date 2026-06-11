@@ -25,6 +25,7 @@ ss_state_init
 CURRENT="$(ss_transcript_lines "$TRANSCRIPT_PATH")"
 NOW_TS="$(date +%s)"
 DATE="$(date +%Y-%m-%d)"
+NOW_HM="$(date +%H:%M)"   # local dispatch time (HH:MM); the worker has no wall clock of its own
 
 # Read the transcript once; hand each DUE job its slice since ITS OWN cursor.
 while IFS=$'\t' read -r JOB MODE MANIFEST; do
@@ -50,9 +51,9 @@ while IFS=$'\t' read -r JOB MODE MANIFEST; do
     # Hand the worker the COMPONENT SET; it composes its own scribe-out path.
     # store: is the opaque store-BASE (not a resolved path); date: is today.
     # (spec: job-agent.md phase-signaling; scribe.md output.)
-    printf '[scribe diff session:%s job:%s project:%s date:%s cursor:%d->%d store:%s]\n' \
-      "$SESSION_ID" "$JOB" "$PROJECT" "$DATE" "$CURSOR" "$CURRENT" "$SS_STORE"
-    ss_extract_diff "$TRANSCRIPT_PATH" "$CURSOR" "$CURRENT" 4000
+    printf '[scribe diff session:%s job:%s project:%s date:%s now:%s cursor:%d->%d store:%s]\n' \
+      "$SESSION_ID" "$JOB" "$PROJECT" "$DATE" "$NOW_HM" "$CURSOR" "$CURRENT" "$SS_STORE"
+    ss_extract_diff "$TRANSCRIPT_PATH" "$CURSOR" "$CURRENT"
   } > "$DISPATCH_FILE"
 
   # Advance the cursor AT DISPATCH (decision S5: lossy-by-design sampling, not

@@ -152,8 +152,9 @@ ss_transcript_lines() { awk 'END{print NR}' "$1"; }
 
 # --- Extract diff text (user + assistant text only), capped ---
 ss_extract_diff() {
-  local jsonl="$1" from="$2" to="$3" cap="${4:-2000}"
-  { sed -n "$((from + 1)),${to}p" "$jsonl" \
+  local jsonl="$1" from="$2" to="$3" cap="${4:-$SS_DIFF_CAP}"
+  local full
+  full="$( sed -n "$((from + 1)),${to}p" "$jsonl" \
     | jq -r 'select(.type == "user" or .type == "assistant") |
         if .message.content then
           "[" + .type + "] " + (
@@ -162,8 +163,16 @@ ss_extract_diff() {
               [.message.content[] | select(.type == "text") | .text] | join("\n")
             else "" end
           )
-        else empty end' 2>/dev/null \
-    | head -c "$cap"; } || true
+        else empty end' 2>/dev/null )"
+  # Cap WITH a visible marker: plain `head -c` silently dropped the over-cap tail and the
+  # cursor advances regardless, so a contract author could not tell it saw only a prefix.
+  # (head -c keeps the OLDEST bytes; the newest tail of this turn's content is what's dropped.)
+  if (( $(printf '%s' "$full" | wc -c | tr -d ' ') > cap )); then
+    printf '%s\n[diff truncated to %d bytes — newer content this turn omitted; raise SS_DIFF_CAP]\n' \
+      "$( printf '%s' "$full" | head -c "$cap" )" "$cap"
+  else
+    printf '%s' "$full"
+  fi
 }
 
 # --- Deterministic tmux window name (decision S14): <worker>-<first8(sid)> ---
@@ -223,6 +232,19 @@ SS_SPAWN_TIMEOUT="${SS_SPAWN_TIMEOUT:-90}"
 # written + emitted its sentinel, losing the dirtiness signal (and the cursor had
 # advanced, so that diff was never re-sent). Default 240 (matches the dream turn).
 SS_SCRIBE_TURN_TIMEOUT="${SS_SCRIBE_TURN_TIMEOUT:-240}"
+# Dream turn budget (seconds), env-tunable mirror of the scribe budget. A heavy dream (an
+# allow-bash doc-updater reading several docs, rendering proposed copies, and diffing them)
+# can legitimately run long; if it's killed mid-turn the framework records TIMEOUT, does NOT
+# advance the watermark, and re-dispatches the (idempotent) unit every cycle forever.
+# Measured (decision: raise default): doc-updater's dream front-loads ~150s of research then
+# needs ~90-150s to write, so the old 240 killed it before it wrote ANYTHING. Default 480 (8m)
+# gives heavy dreams headroom; a light dream still finishes early (it goes quiescent the moment
+# it's idle, well under the cap), so the larger budget never slows the light path.
+SS_DREAM_TURN_TIMEOUT="${SS_DREAM_TURN_TIMEOUT:-480}"
+# Scribe diff byte cap: the per-dispatch transcript slice handed to a worker is capped at
+# this many bytes; an over-cap slice is truncated WITH a visible marker (ss_extract_diff),
+# so a contract can tell it received a prefix rather than the full window.
+SS_DIFF_CAP="${SS_DIFF_CAP:-4000}"
 
 # ss_tmux_wait_for <window> <pattern> [<timeout>] — generic pane-pattern wait.
 ss_tmux_wait_for() {
