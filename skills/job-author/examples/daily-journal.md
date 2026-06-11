@@ -35,10 +35,11 @@ compose the output path straight from the header tokens (`store:`, `project:`,
 ## Phase 1 — scribe
 
 Trigger: the message starts with
-`[scribe diff session:<SID> job:<JOB> project:<PROJECT> date:<DATE> cursor:a->b store:<STORE-BASE>]`
+`[scribe diff session:<SID> job:<JOB> project:<PROJECT> date:<DATE> now:<HH:MM> cursor:a->b store:<STORE-BASE>]`
 followed by a transcript diff (user + assistant text). Here `store:` is the
-opaque store **base** (no longer a resolved grain dir), and `date:` is today as
-`YYYY-MM-DD`, both supplied by the framework.
+opaque store **base** (no longer a resolved grain dir), `date:` is today as
+`YYYY-MM-DD`, and `now:` is the dispatch time as `HH:MM` — all supplied by the
+framework.
 
 1. Parse `<SID>` from the `session:` token and `<PROJECT>` from the `project:`
    token of the header. `<PROJECT>` is the human-readable project label (the
@@ -67,8 +68,12 @@ opaque store **base** (no longer a resolved grain dir), and `date:` is today as
    - YYYY-MM-DD HH:MM — <one line: areas touched; key decisions; blockers>
    ```
 
-   Use the timestamp from the diff if present, otherwise the current time. Keep
-   it to a single line. Append only — never rewrite or reorder existing bullets.
+   Stamp the bullet with the dispatch time: take `YYYY-MM-DD` from the `date:`
+   token and `HH:MM` from the **`now:` token** in the header — the framework hands
+   you both. You have no wall clock of your own, so ALWAYS take `HH:MM` from `now:`;
+   never guess it (a guessed time renders as `00:00`). The `HH:MM` is REQUIRED;
+   never emit a date-only bullet. Keep it to a single line. Append only — never
+   rewrite or reorder existing bullets.
 5. End the turn with the sentinel line, on its own line, exactly:
 
    ```
@@ -117,8 +122,11 @@ token).
    project repo is the intended, in-scope user-facing output.
 
    Write today's dated entry summarizing the day's work across all sessions:
-   themes, what shipped or progressed, decisions, and unresolved blockers. Key
-   the file by date (the `<date>.md` filename already does this), and inside it
+   themes, what shipped or progressed, decisions, and unresolved blockers.
+   **Distill only what the scribe notes actually state** — do NOT infer, name, or
+   add specifics (causes, mechanisms, conclusions) the notes don't assert (e.g. if a
+   note says a problem was "diagnosed," don't upgrade it to "root cause identified").
+   Key the file by date (the `<date>.md` filename already does this), and inside it
    use a stable heading:
 
    ```

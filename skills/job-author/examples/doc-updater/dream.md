@@ -71,15 +71,20 @@ your store writes are unconfined anyway. Two locations matter:
    doc-relevant bullets, there is nothing to propose — write nothing and finish.
 
 2. **Discover the project's docs.** The project dir is `<cwd>` (your default
-   grant — the `cwd:` token from the header). Read the docs the notes implicate:
-   `CLAUDE.md`, `README.md` / `README*`, and anything under `docs/`. Use
-   Glob/Grep to find the files and the specific passages the notes say are stale.
-   Read only — never modify the project.
+   grant — the `cwd:` token from the header). Read ONLY the doc files the notes
+   implicate: `CLAUDE.md`, `README.md` / `README*`, and the specific files under
+   `docs/` the notes name. Use Glob/Grep to locate the stale passages. **Be
+   efficient: do NOT read source code or spelunk the wider codebase to "verify" a
+   note — the scribe note already states what is stale and the correct value, so
+   trust it and move on to rendering.** Read only — never modify the project.
 
 3. **Decide the updates.** For each doc-relevant note, work out the concrete edit
    to the real doc text: what line/section is wrong, and what it should say. Group
-   by target file. Drop notes that turn out not to affect any doc (the doc was
-   already correct, or the change is internal).
+   by target file. You may drop a note that turns out not to affect any doc (the
+   doc was already correct, or the change is internal) — but a note that named a
+   real doc as stale and you choose NOT to act on MUST be recorded as a one-line
+   skip entry (the note + why) in the patch header (step 5). Never silently drop a
+   doc-relevant note.
 
 4. **Render proposals to temp copies.** For each doc that needs changes, copy the
    current file's full content to a temp proposed file under the store, e.g.
@@ -106,7 +111,10 @@ your store writes are unconfined anyway. Two locations matter:
    tree rather than stacking duplicates. Lead it with a one-line
    `# doc-updater patch <date> (since_epoch:N)` header and, per target file, a
    short comment naming the scribe note / session that triggered the change, so a
-   reviewer can read the patch standalone.
+   reviewer can read the patch standalone. After the per-file comments add a
+   `# Skipped notes:` section listing every doc-relevant note you dropped and why
+   (or `# Skipped notes: none` if you acted on all of them) — so a dropped note is
+   visible, never silently gone.
 
 6. **Leave the tree clean.** Do not stage, commit, or modify any project file.
    The only durable artifact is the single `<date>.patch` under the store; the
