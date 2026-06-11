@@ -63,6 +63,19 @@ ss_log "spawn: window=$WINDOW worker=$WORKER cwd=$CWD"
 if ss_tmux_wait_for "$WINDOW" "$SS_SPAWN_READY_PATTERN" "$SS_SPAWN_TIMEOUT"; then
   sleep 2
   ss_log "spawn: ready window=$WINDOW"
+  # Version guard: the driving heuristics are claude-version-sensitive (lib.sh). Read
+  # the running version off the ready pane (no extra subprocess) and log it; warn if it
+  # has drifted from the tested set, so a silent auto-update is visible, not mysterious.
+  # `|| true`: a no-match grep exits 1, and under `set -euo pipefail` that would
+  # ABORT this script at the assignment — skipping the WARN below — so guard it.
+  VER="$(ss_tmux_capture "$WINDOW" | grep -oE 'Claude Code v[0-9]+\.[0-9]+\.[0-9]+' | head -1 | grep -oE '[0-9]+\.[0-9]+\.[0-9]+')" || true
+  if [[ -z "$VER" ]]; then
+    ss_log "spawn: WARN could not read claude version from pane window=$WINDOW"
+  elif [[ " $SS_CLAUDE_VERSIONS_OK " == *" $VER "* ]]; then
+    ss_log "spawn: claude v$VER window=$WINDOW"
+  else
+    ss_log "spawn: WARN claude v$VER NOT in tested set [$SS_CLAUDE_VERSIONS_OK] — driving heuristics may need recalibration; window=$WINDOW"
+  fi
 else
   ss_log "spawn: WARN not-ready window=$WINDOW (continuing)"
 fi

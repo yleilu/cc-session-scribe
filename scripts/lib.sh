@@ -245,6 +245,11 @@ SS_DREAM_TURN_TIMEOUT="${SS_DREAM_TURN_TIMEOUT:-480}"
 # this many bytes; an over-cap slice is truncated WITH a visible marker (ss_extract_diff),
 # so a contract can tell it received a prefix rather than the full window.
 SS_DIFF_CAP="${SS_DIFF_CAP:-4000}"
+# Claude versions the worker-driving heuristics (ready-pattern, pane-activity
+# quiescence, start-gate) have been validated against. spawn-worker logs the running
+# version per cold spawn and WARNS on drift, so a silent claude auto-update that could
+# regress driving is visible in the log instead of failing mysteriously.
+SS_CLAUDE_VERSIONS_OK="${SS_CLAUDE_VERSIONS_OK:-2.1.145 2.1.161 2.1.170 2.1.173}"
 
 # ss_tmux_wait_for <window> <pattern> [<timeout>] — generic pane-pattern wait.
 ss_tmux_wait_for() {
