@@ -8,7 +8,7 @@ tags:
 type: spec
 related:
   - "[[cc-session-scribe/docs/core]]"
-  - "[[cc-session-scribe/docs/core-constraints]]"
+  - "[[cc-session-scribe/docs/principles]]"
 ---
 
 # Spec — Job-agent
@@ -17,7 +17,7 @@ related:
 > [[cc-session-scribe/docs/specs/scribe|scribe]] and
 > [[cc-session-scribe/docs/specs/dream|dream]] specs describe how the framework *works
 > with* a job-agent; this doc defines what one *is*. Governed by
-> [[cc-session-scribe/docs/core-constraints|the charter]].
+> [[cc-session-scribe/docs/principles|the principles]].
 
 ## What a job-agent is
 
@@ -307,8 +307,8 @@ specs.)
     `--add-dir`** (doubly so — `allow-bash` runs the worker in `bypassPermissions`, which by
     itself ignores `--add-dir`; see V5), and spawn unrestricted processes. So `allow-bash` is the user's
     deliberate, whole-envelope risk acceptance; `job-verify` flags it **loudly**. (It also
-    lets a shell launch a headless `claude -p`, which breaches the charter's interactive-only
-    **billing** constraint — not just write-scope.)
+    lets a shell launch a headless `claude -p`, which breaches the interactive-only
+    **billing** principle — not just write-scope.)
   - *Residual (honest limit) — accepted as out-of-threat-model:* a helper-orchestrating
     worker keeps the spawn tool and can dispatch *any* registered agent — so if some
     unrelated registered agent has `Bash`, that's an indirect path to a shell. The guard's
@@ -389,7 +389,7 @@ Not exercised: single-phase jobs.
 
 **Spawn mechanism — DECIDED (interactive `claude --agent`, spike-confirmed):**
 Entry workers launch as **interactive `claude --agent <worker>` in tmux, driven by
-`send-keys`** — **never `-p`** (charter's interactive-only constraint, incl. its
+`send-keys`** — **never `-p`** (the interactive-only principle, incl. its
 accepted-risk "send-keys bills as interactive" assumption to verify post-2026-06-15).
 Because `--agent` loads the *registered* agent, this resolves the dependent points:
 - **model (was B3):** the worker's **native `model:` applies directly** (Claude Code

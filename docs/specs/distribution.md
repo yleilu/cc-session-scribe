@@ -8,7 +8,7 @@ tags:
 type: spec
 related:
   - "[[cc-session-scribe/docs/core]]"
-  - "[[cc-session-scribe/docs/core-constraints]]"
+  - "[[cc-session-scribe/docs/principles]]"
 ---
 
 # Spec — Authoring & Distribution

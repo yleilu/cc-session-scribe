@@ -8,7 +8,7 @@ tags:
 type: spec
 related:
   - "[[cc-session-scribe/docs/core]]"
-  - "[[cc-session-scribe/docs/core-constraints]]"
+  - "[[cc-session-scribe/docs/principles]]"
   - "[[cc-session-scribe/docs/specs/job-agent]]"
 ---
 
@@ -17,8 +17,8 @@ related:
 > Status: `draft`. The **scribe-phase mechanism**. The job-agent contract (identification,
 > layouts, frontmatter, spawn clamps, write-scope, safety) lives in
 > [[cc-session-scribe/docs/specs/job-agent|job-agent]]; the flow in
-> [[cc-session-scribe/docs/core|core]]; constraints in
-> [[cc-session-scribe/docs/core-constraints|the charter]]. This doc does **not** restate
+> [[cc-session-scribe/docs/core|core]]; the governing principles in
+> [[cc-session-scribe/docs/principles|the principles]]. This doc does **not** restate
 > them — only what's unique to the scribe phase.
 
 ## Summary

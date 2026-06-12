@@ -8,7 +8,7 @@ tags:
 type: spec
 related:
   - "[[cc-session-scribe/docs/core]]"
-  - "[[cc-session-scribe/docs/core-constraints]]"
+  - "[[cc-session-scribe/docs/principles]]"
   - "[[cc-session-scribe/docs/specs/job-agent]]"
   - "[[cc-session-scribe/docs/specs/scribe]]"
   - "[[cc-session-scribe/docs/specs/dream]]"
@@ -17,7 +17,7 @@ related:
 # Spec — Overview
 
 > Status: `draft`. Implements [[cc-session-scribe/docs/core|the core design]]; governed by
-> [[cc-session-scribe/docs/core-constraints|the charter]]. This is the **implementation-level
+> [[cc-session-scribe/docs/principles|the principles]]. This is the **implementation-level
 > map** — what the plugin *is as an artifact* (files, install, hook wiring, the bash glue,
 > runtime state). Phase mechanics live in
 > [[cc-session-scribe/docs/specs/job-agent|job-agent]] /
@@ -40,7 +40,7 @@ job-agents** in `~/.claude/agents/`, never framework-owned. Concretely it ships:
 
 Everything job-specific — what to observe, where to write, how to analyze, what to act on — is
 in the user's job-agent. The framework owns only the arrows. See
-[[cc-session-scribe/docs/core-constraints|the charter]].
+[[cc-session-scribe/docs/principles|the principles]].
 
 ## Plugin file structure
 
@@ -124,7 +124,7 @@ Why this shape (vs. a framework that owns workers):
 
 ## Bash glue
 
-The shared `lib.sh` + five scripts implement the charter's four arrows. macOS bash 3.2,
+The shared `lib.sh` + five scripts implement the principles' four arrows. macOS bash 3.2,
 BSD-safe forms, `mkdir`-based locks (proven M1 forms — preserved, not reinvented).
 
 | script | arrow(s) | role |

@@ -1,20 +1,20 @@
 ---
-title: cc-session-scribe Core Constraints (Charter)
+title: cc-session-scribe Principles
 created: 2026-05-30T20:36:14+08:00
 tags:
   - spec
   - cc-session-scribe
-  - charter
+  - principles
 type: spec
 related:
   - "[[cc-session-scribe/docs/core]]"
 ---
 
-# cc-session-scribe — Core Constraints (Charter)
+# cc-session-scribe — Principles
 
 This is the **governing document**. Every other design (`core.md`, the `specs/` docs)
 and every implementation decision is subordinate to it. When a
-proposal and this charter disagree, the charter wins — or the charter is changed
+proposal and these principles disagree, the principles win — or a principle is changed
 deliberately, first.
 
 ## Prime directive
@@ -67,16 +67,16 @@ Question — and justify or reject — anything that:
 - **grants the framework broader permission or read scope than the work requires;**
 - **makes the user process anything other than a job-agent the user fully owns.**
 
-## Safety constraint
+## Safety principle
 
 Safety guarantees are enforced by the framework's **glue and the permission/tools model —
 never by instructions in a job's text** — so user-authored behavior can't weaken them
 through prose. This structural envelope is the **default**; a user may lift it only by an
 **explicit, declarative, `job-verify`-flagged opt-in** (e.g. `allow-bash`), never by what a
 job's text says or does. *How* it's enforced is a design decision; *that* it's
-structural-by-default and lifted only by explicit opt-in is the constraint.
+structural-by-default and lifted only by explicit opt-in is the principle.
 
-## Output-opacity constraint
+## Output-opacity principle
 
 The framework is **blind to a job's output.** It never knows, reads, parses, or dictates
 **where or what** scribe and dream write — the **contract owns the output**, both its location and
@@ -84,9 +84,9 @@ its format. The framework grants the **scope a job declares** (its read/write di
 permission model) and **runs** the pipeline; what a job produces, and where, is **opaque** to it.
 The framework therefore imposes **no store layout** and scans or parses **nothing** a job wrote.
 (*How* it still schedules and permissions the work without seeing the output is a spec concern, not
-the charter.)
+a principle.)
 
-## Interactive-only constraint (billing)
+## Interactive-only principle (billing)
 
 The framework drives Claude Code **only in interactive mode** — a real TUI session (in
 tmux, fed via `send-keys`) — and **never** headless `claude -p` or the Agent SDK.
@@ -105,7 +105,7 @@ interactive session (via the Agent tool) stay on the interactive side.
 
 ## Where design decisions live
 
-*How* these constraints are met — the job-agent contract, the scribe/dream mechanism,
+*How* these principles are met — the job-agent contract, the scribe/dream mechanism,
 session lifecycle, write-scope — belongs in the **spec docs** (`specs/job-agent.md`,
 `specs/scribe.md`, `specs/dream.md`), **not here**.
-Keeping mechanism out of the charter is what lets it stay a stable north star.
+Keeping mechanism out of the principles is what lets them stay a stable north star.

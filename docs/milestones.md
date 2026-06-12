@@ -7,14 +7,14 @@ tags:
   - milestones
 type: plan
 related:
-  - "[[cc-session-scribe/docs/core-constraints]]"
+  - "[[cc-session-scribe/docs/principles]]"
   - "[[cc-session-scribe/docs/core]]"
 ---
 
 # cc-session-scribe — Milestones
 
 The build path, derived from [[cc-session-scribe/docs/core|the core design]] and
-governed by [[cc-session-scribe/docs/core-constraints|the charter]]. Each milestone is
+governed by [[cc-session-scribe/docs/principles|the principles]]. Each milestone is
 **incremental and independently verifiable** (on the OCI VM, never the dev Mac).
 
 This doc is the **index**. Each milestone gets its own detailed **spec** added later — a
@@ -128,6 +128,6 @@ and verify are documented and validated on the VM; migration is rehearsed.
 
 - **Order is dependency-driven, not rigid.** M0→M1→M2 build on each other; M3 polish can
   begin once M1/M2 stabilize.
-- **Every milestone is charter-checked.** Before adding a milestone's spec, run it through
-  the charter's test (does it keep detail user-owned, avoid a third pipeline, stay within
+- **Every milestone is principle-checked.** Before adding a milestone's spec, run it through
+  the principles' test (does it keep detail user-owned, avoid a third pipeline, stay within
   the four provisions, keep jobs independent, keep permissions minimal?).

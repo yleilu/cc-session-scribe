@@ -8,7 +8,7 @@ tags:
   - architecture
 type: spec
 related:
-  - "[[cc-session-scribe/docs/core-constraints]]"
+  - "[[cc-session-scribe/docs/principles]]"
 ---
 
 # cc-session-scribe — Core Design
@@ -17,7 +17,7 @@ related:
 > more. Mechanism, structure, file layout, and dispatch detail live in the spec docs
 > (`specs/job-agent.md`, `specs/scribe.md`, `specs/dream.md`) and are deliberately out of
 > scope here. Governed by
-> [[cc-session-scribe/docs/core-constraints|the charter]].
+> [[cc-session-scribe/docs/principles|the principles]].
 
 ## The flow
 

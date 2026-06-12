@@ -8,7 +8,7 @@ tags:
 type: spec
 related:
   - "[[cc-session-scribe/docs/core]]"
-  - "[[cc-session-scribe/docs/core-constraints]]"
+  - "[[cc-session-scribe/docs/principles]]"
   - "[[cc-session-scribe/docs/specs/job-agent]]"
   - "[[cc-session-scribe/docs/specs/scribe]]"
 ---
@@ -17,8 +17,8 @@ related:
 
 > Status: `draft`. The **dream-phase mechanism**. Contract in
 > [[cc-session-scribe/docs/specs/job-agent|job-agent]]; flow in
-> [[cc-session-scribe/docs/core|core]]; constraints in
-> [[cc-session-scribe/docs/core-constraints|the charter]]. Worker spawning/driving is shared
+> [[cc-session-scribe/docs/core|core]]; the governing principles in
+> [[cc-session-scribe/docs/principles|the principles]]. Worker spawning/driving is shared
 > with — and defined in — [[cc-session-scribe/docs/specs/scribe|scribe]]; this doc adds only
 > the scheduler, windowing, and act handling.
 
@@ -95,7 +95,7 @@ bash dispatcher finds due jobs, windows the new scribe output, and drives an int
   **unioned with the contract's declared `dirs:`** (`<project>` resolved to *this* project). The
   store subtree is essential: the dream worker **reads** its scribe output under
   `<store>/<project>/...` and writes store-bound dream-out there, so without it the worker
-  cannot reach its own I/O. Granting the `<store>/<project>` prefix is charter-compliant — a
+  cannot reach its own I/O. Granting the `<store>/<project>` prefix is principle-compliant — a
   scope formed from components the framework already knows (store base + project label), never
   the `<date>/<session>/<job>.md` leaf, and tighter than granting the whole `<store>` root (no
   cross-project reach). The granted scope is **components** the framework hands over
