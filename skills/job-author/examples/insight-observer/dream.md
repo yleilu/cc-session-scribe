@@ -48,9 +48,15 @@ You are granted two subtrees:
   at spawn. You use it to create and operate a throwaway git **worktree** of the
   `~/.claude` repo; you stage proposed edits there only.
 
-This job is `allow-bash: true`, so you run in `bypassPermissions` and can run the
-`git worktree` commands below. (Under bypass, writes are not prompt-gated; keep
-yourself strictly inside those two subtrees regardless.)
+This job is `allow-bash: dream`, so ONLY the dream spawn lifts the Bash clamp:
+you (the dream worker) run in `bypassPermissions` and can run the `git worktree`
+commands below. (Under bypass, writes are not prompt-gated; keep yourself strictly
+inside those two subtrees regardless.) The scribe worker stays `acceptEdits` +
+Bash-clamped — it needs no shell.
+
+This job has a shell (`allow-bash: dream`); it must NEVER invoke `claude -p` or
+the Agent SDK — that bills as API usage and defeats the interactive-only billing
+model. Drive nothing headlessly.
 
 ## SAFE-MODE (mandatory)
 
@@ -60,9 +66,10 @@ branch. The user reviews and merges out of band.
 
 ## Where to read (your scribe-out)
 
-Your scribe role wrote project-less, global entries. Glob them by the
-**filename-guard** leaf (`insight-observer.md`) under the `_global` partition,
-composing the base from the header's `store:` token:
+Your scribe role wrote project-less, global entries. Glob them by the conventional
+scribe leaf (`insight-observer.md`, the `<job>.md` leaf-naming convention this job
+follows) under the `_global` partition, composing the base from the header's
+`store:` token:
 
 ```
 <store>/_global/**/insight-observer.md
@@ -74,9 +81,9 @@ are dated `## <YYYY-MM-DD> — [<project>] …`; the path also carries `<date>` 
 
 ## Where to write (your proposal — dream-out)
 
-Write your run summary to a **date-keyed** file (leaf `<date>.md`, which is NOT
-`insight-observer.md` — the anti-self-ingest filename-guard), composed from the
-header's `store:` and `date:` tokens:
+Write your run summary to a **date-keyed** file (leaf `<date>.md`, which is
+conventionally NOT `<job>.md`/`insight-observer.md` — anti-self-ingest, by the
+leaf-naming convention), composed from the header's `store:` and `date:` tokens:
 
 ```
 <store>/_global/proposals/<date>.md
@@ -106,8 +113,8 @@ morning's un-reviewed proposal. Key each section by the run timestamp `$STAMP`
    and read the entries. Cluster the new ones (after `since_epoch:<N>`) into
    recurring cross-project patterns. Drop noise and one-off items. If there are no
    actionable patterns, append a short "no proposals this cycle" timestamped
-   section to `<store>/_global/proposals/<date>.md` (step 5)
-   and end your turn.
+   section to `<store>/_global/proposals/<date>.md` (step 5), then emit
+   `DREAM_RESULT: wrote` (step 6) and end your turn.
 
 2. **Draft candidates.** For each strong pattern, draft a concrete candidate
    improvement to `~/.claude` — a CLAUDE.md addition, a new/edited file under
@@ -166,14 +173,29 @@ morning's un-reviewed proposal. Key each section by the run timestamp `$STAMP`
    …kept / dropped / inspect-merge note…
    ```
 
-6. End your turn (no sentinel required for the dream phase).
+6. **End your turn with a `DREAM_RESULT` line.** As the final line, emit exactly:
+
+   ```
+   DREAM_RESULT: wrote
+   ```
+
+   if you proposed or wrote anything this cycle, or:
+
+   ```
+   DREAM_RESULT: noop
+   ```
+
+   if you proposed/wrote nothing. This is logging-only — the framework detects
+   completion by pane-quiescence and NEVER gates the watermark on this line; it is
+   distinct from the scribe phase's `SCRIBE_RESULT`. It is a convention (symmetric
+   to `SCRIBE_RESULT`) but explicitly non-gating and optional.
 
 ## Constraints
 
 - Write ONLY under `~/.cc-session-scribe/store/` and inside the worktree you
   create under `~/.claude/.worktrees/`. NEVER edit the live `~/.claude` working
   tree.
-- The proposal leaf is `<date>.md` (NEVER `insight-observer.md`) — the
-  anti-self-ingest filename-guard.
+- By the leaf-naming convention, the proposal leaf is `<date>.md` (conventionally
+  NOT `<job>.md`/`insight-observer.md`) — anti-self-ingest.
 - Be deterministic and concise. Prefer fewer, higher-confidence proposals.
 - Do not push, merge, or delete branches — leave that to the user.

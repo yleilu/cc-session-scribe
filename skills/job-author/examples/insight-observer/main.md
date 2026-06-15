@@ -3,7 +3,7 @@ cc-session-scribe: insight-observer
 scope: global
 scribe-cadence: 5msg
 dream-schedule: "08:00, 20:00"
-allow-bash: true
+allow-bash: dream
 ---
 
 # insight-observer
@@ -48,17 +48,18 @@ subtree by default** at spawn — no `dirs` needed for the store. Each role then
 - dream-out: a `~/.claude` worktree (staged) **and** a proposal at
   `<store>/_global/proposals/<date>.md`
   (`<store>` from the dream header's `store:` token and `<date>` from its `date:`
-  token; leaf is `<date>.md`, never `<job>.md` — anti-self-ingest).
+  token; leaf is `<date>.md`, conventionally NOT `<job>.md` — anti-self-ingest).
 
 Both headers carry `<date>` as the `date:` token (today, `YYYY-MM-DD`, supplied by
-the framework); each role reads `<store>` and `<date>` from its own header. The
-filename-guard holds: scribe writes `insight-observer.md`; dream writes
-`<date>.md`.
+the framework); each role reads `<store>` and `<date>` from its own header. By the
+leaf-naming convention this job follows, the scribe leaf is `<job>.md`
+(`insight-observer.md`) so the dream phase can locate it, and a dream-out leaf is
+conventionally NOT `<job>.md` (`<date>.md` — anti-self-ingest).
 
 ## Workflow
 
 1. **Observe (per session, every 5 messages).** The scribe worker receives a
-   `[scribe diff session:<SID> job:insight-observer project:<PROJ> date:<DATE> cursor:a->b store:<STORE-BASE>]`
+   `[scribe diff session:<SID> job:insight-observer project:<PROJ> date:<DATE> now:<HH:MM> cursor:a->b store:<STORE-BASE>]`
    header (`store:` is the opaque store base; `date:` is today, supplied by the
    framework). It extracts genuine friction signals from the transcript diff and
    appends them to `<store>/_global/<date>/<session>/insight-observer.md`,
@@ -100,8 +101,13 @@ filename-guard holds: scribe writes `insight-observer.md`; dream writes
 - Workers write only inside their granted allowlist: the `<store>/_global`
   subtree (granted by default for this global job) and — for the dream role —
   `~/.claude` (declared in its `dirs`, used to create/operate the worktree).
-- `allow-bash: true` is required because the dream worker runs `git worktree`;
-  it therefore runs `bypassPermissions` (unconfined by `--add-dir`), so the
-  worker must keep itself strictly inside the two declared subtrees.
+- `allow-bash` is set to `dream` so ONLY the dream spawn lifts the Bash clamp:
+  the dream worker needs a shell to run `git worktree`, so it runs
+  `bypassPermissions` (unconfined by `--add-dir`) and must keep itself strictly
+  inside the two declared subtrees. The scribe worker stays `acceptEdits` +
+  Bash-clamped (genuinely confined) — it needs no shell.
+- This job has a shell (`allow-bash: dream`); it must NEVER invoke `claude -p` or
+  the Agent SDK — that bills as API usage and defeats the interactive-only billing
+  model. Drive nothing headlessly.
 - The `<store>/_global` subtree is granted by default; the only declared `dirs`
   is the dream role's `~/.claude/**` (for the worktree).

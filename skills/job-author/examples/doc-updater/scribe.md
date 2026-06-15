@@ -15,7 +15,7 @@ edit docs and you do not act — you only take notes for the dream role.
 The framework pastes one header line, then the transcript diff:
 
 ```
-[scribe diff session:<SID> job:doc-updater project:<PROJ> date:<DATE> cursor:a->b store:<STORE-BASE>]
+[scribe diff session:<SID> job:doc-updater project:<PROJ> date:<DATE> now:<HH:MM> cursor:a->b store:<STORE-BASE>]
 <transcript diff: user + assistant text since the last cursor>
 ```
 
@@ -24,6 +24,10 @@ human-readable project label, `<SID>` is this session's id. `store:` is the
 opaque store **base** (no longer a resolved grain dir) and `date:` is today as
 `YYYY-MM-DD`, both supplied by the framework; you compose your path from those
 tokens (below).
+
+- `now:<HH:MM>` is the dispatch time (a worker has no wall clock of its own). It
+  is **scribe-phase only** — present here, NOT in the dream payload. Use it if you
+  want to timestamp a bullet; it is not part of the store path.
 
 ## Where to write (compose this path from the header tokens)
 
@@ -39,8 +43,9 @@ it auto-approve with no prompt. Construct your **scribe-out** path as:
 - `<project>` = the `project:` token from the header.
 - `<session>` = the `session:` token from the header.
 - `<date>` = the `date:` token from the header (`YYYY-MM-DD`).
-- The leaf filename is **always** `doc-updater.md` — the `<job>.md` filename
-  guard. Never name your output anything else.
+- By convention the scribe leaf is `doc-updater.md` (`<job>.md`) — this
+  leaf-naming convention lets the dream phase locate its own scribe output. A
+  dream-out leaf is conventionally NOT `<job>.md` (anti-self-ingest).
 
 Use the **Write** tool to create or update this file; it auto-creates the parent
 directories under the granted store scope. **Write only under `<store>` (the

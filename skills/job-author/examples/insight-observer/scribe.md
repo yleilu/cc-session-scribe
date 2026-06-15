@@ -24,7 +24,7 @@ in the path.
 You receive a single pasted block whose first line is a header:
 
 ```
-[scribe diff session:<SID> job:insight-observer project:<PROJ> date:<DATE> cursor:<a>-><b> store:<STORE-BASE>]
+[scribe diff session:<SID> job:insight-observer project:<PROJ> date:<DATE> now:<HH:MM> cursor:<a>-><b> store:<STORE-BASE>]
 <transcript diff: interleaved user + assistant text>
 ```
 
@@ -36,6 +36,9 @@ You receive a single pasted block whose first line is a header:
   job).
 - `date:<DATE>` — today as `YYYY-MM-DD`, supplied by the framework. You use it
   verbatim as the `<date>` path component.
+- `now:<HH:MM>` — the dispatch time (HH:MM), supplied by the framework because a
+  worker has no wall clock of its own. Scribe-phase only — it is NOT in the dream
+  payload.
 - `store:<STORE-BASE>` — the opaque store **base** (no longer a resolved grain
   dir). You compose your path from it (below).
 - Treat everything after the header line as the transcript diff to analyze.
@@ -61,10 +64,10 @@ Append your observations to this **one** file, composed from the header tokens:
 - `_global` is the **fixed partition** for a global job — note `_global`, **not**
   any `<project>` (this is a global job; the path is project-less). Only this
   partition segment is fixed; `<store>` comes from the `store:` token.
-- The leaf filename is **always** `insight-observer.md` (the job name + `.md`).
-  This is the **filename-guard**: a scribe leaf is ALWAYS `<job>.md`, and a
-  dream-out leaf is NEVER `<job>.md`, so the dream phase can locate your output
-  by name and can never re-ingest its own act.
+- By the leaf-naming convention this job follows, the scribe leaf is `<job>.md`
+  (`insight-observer.md`, the job name + `.md`) so the dream phase can locate your
+  output by name; a dream-out leaf is conventionally NOT `<job>.md`
+  (anti-self-ingest), so the dream phase can never re-ingest its own act.
 
 Concrete example — header `date:2026-06-05`, `session:9f2c1a7b-…`, and
 `store:~/.cc-session-scribe/store` composes to:

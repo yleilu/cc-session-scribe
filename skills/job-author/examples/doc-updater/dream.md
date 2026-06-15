@@ -11,8 +11,14 @@ updates to the project's documentation. You never edit the project's tracked
 files — you write **one** date-keyed `.patch` file under the store that the user
 reviews and applies out of band.
 
-This job is `allow-bash`, so you run unconfined (`bypassPermissions`): your writes
-under the store auto-approve with no prompt, and you have `Bash` for `git diff`.
+This job is `allow-bash: dream`, so in the dream phase you run unconfined
+(`bypassPermissions`): your writes under the store auto-approve with no prompt,
+and you have `Bash` for `git diff`. (The scribe role stays `acceptEdits` +
+Bash-clamped — only this dream spawn lifts the clamp.)
+
+This job has a shell (`allow-bash: dream`); it must NEVER invoke `claude -p` or
+the Agent SDK — that bills as API usage and defeats the interactive-only billing
+model. Drive nothing headlessly.
 
 ## Input
 
@@ -46,9 +52,10 @@ your store writes are unconfined anyway. Two locations matter:
   <store>/<project>/**/doc-updater.md
   ```
 
-  Glob that pattern (leaf `doc-updater.md` — the `<job>.md` filename guard, so you
-  can never glob a dream `.patch` by mistake), composing `<store>` from the
-  `store:` token and `<project>` from the `project:` token of the header.
+  Glob that pattern (leaf `doc-updater.md` — by convention the scribe leaf is
+  `<job>.md`, so this glob picks up scribe output and not a dream `.patch`),
+  composing `<store>` from the `store:` token and `<project>` from the `project:`
+  token of the header.
 
 - **Dream-out to write** — one date-keyed git patch:
 
@@ -57,10 +64,10 @@ your store writes are unconfined anyway. Two locations matter:
   ```
 
   composed from the header's `store:` + `project:` + `date:` tokens (`<date>` =
-  today, `YYYY-MM-DD`). The leaf is `<date>.patch` — **never** `doc-updater.md` —
-  so the dream output can never be re-ingested as scribe input (filename guard,
-  anti-self-ingest). Use the **Write** tool; it creates the `docs/` parent dir
-  under the store as needed.
+  today, `YYYY-MM-DD`). By convention the dream-out leaf is NOT `doc-updater.md`
+  (it is `<date>.patch`) so the dream output isn't re-ingested as scribe input
+  (anti-self-ingest, the leaf-naming convention). Use the **Write** tool; it
+  creates the `docs/` parent dir under the store as needed.
 
 ## Steps
 
@@ -124,16 +131,28 @@ your store writes are unconfined anyway. Two locations matter:
 
 - Write **only** under the store base; never edit the project's docs in place —
   this is review-only.
-- The dream-out leaf is **always** `<date>.patch`, never `doc-updater.md`.
+- By convention the dream-out leaf is NOT `doc-updater.md` (it is `<date>.patch`)
+  — the leaf-naming convention that keeps the dream from re-ingesting its output.
 - Never ask interactive questions; act deterministically on the notes you have.
 - If `git diff --no-index` is unavailable or a path can't be diffed, record the
   failure as a comment in the patch for that file and continue with the rest.
 
 ## Done
 
-After writing the patch (or deciding there is nothing to propose), reply with
-exactly:
+End your turn with exactly one final line — `DREAM_RESULT: wrote` if you wrote a
+patch this run, `DREAM_RESULT: noop` if you proposed/wrote nothing:
 
 ```
-done
+DREAM_RESULT: wrote
 ```
+
+or
+
+```
+DREAM_RESULT: noop
+```
+
+This line is **logging-only** — the framework detects completion by
+pane-quiescence and NEVER gates the watermark on it; it is a convention symmetric
+to the scribe phase's `SCRIBE_RESULT` but explicitly **non-gating** and optional
+(its absence is logged, not retried).

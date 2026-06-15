@@ -56,11 +56,10 @@ framework.
 
    (`<store>` from the **`store:` token** (the base) + the `<PROJECT>` label from
    the `project:` token + `<date>` from the `date:` token + the `<SID>` from the
-   `session:` token + the fixed leaf `daily-journal.md`). The **leaf is ALWAYS
-   `daily-journal.md`** (the
-   filename-guard — the scribe leaf is always `<job>.md` so the dream phase can
-   find it; never name a scribe file anything else). Create the file (and its
-   parent dirs) if it does not exist — the Write tool does this for you.
+   `session:` token + the fixed leaf `daily-journal.md`). By the **leaf-naming
+   convention** the scribe leaf is `<job>.md` (here `daily-journal.md`) so the
+   dream phase can locate it. Create the file (and its parent dirs) if it does
+   not exist — the Write tool does this for you.
 
    Use the bullet form:
 
@@ -104,10 +103,10 @@ token).
 
    where `<store>` is the `store:` token (the store base) and `<project>` is the
    `project:` token (this project's label). These per-session `daily-journal.md`
-   files (leaf `daily-journal.md` — the `<job>.md` filename-guard) are the raw
-   session bullets to consolidate. Window them by the `since_epoch:N` watermark in
-   the header — read only entries new since that time (use each file's bullet
-   timestamps / mtimes).
+   files (leaf `daily-journal.md` — by the leaf-naming convention the scribe leaf
+   is `<job>.md`) are the raw session bullets to consolidate. Window them by the
+   `since_epoch:N` watermark in the header — read only entries new since that time
+   (use each file's bullet timestamps / mtimes).
 3. Create or update ONE per-project journal **in the project's own repo** at:
 
    ```
@@ -115,9 +114,10 @@ token).
    ```
 
    `<cwd>` is the project root you were granted (the `cwd:` token from the
-   header). The leaf is `<date>.md` (e.g. `2026-06-05.md`) — it is **NEVER `daily-journal.md`**
-   (filename-guard: a dream-out leaf is never `<job>.md`, so the dream can never
-   re-ingest its own output). Create the `daily-journal/` directory and the file
+   header). The leaf is `<date>.md` (e.g. `2026-06-05.md`) — by the leaf-naming
+   convention a dream-out leaf is conventionally NOT `<job>.md`, so the dream can
+   never re-ingest its own output (anti-self-ingest). Create the `daily-journal/`
+   directory and the file
    if they do not exist — the Write tool does this for you. This write into the
    project repo is the intended, in-scope user-facing output.
 
@@ -142,6 +142,14 @@ token).
 4. Do not write anywhere except the project's `daily-journal/<date>.md` (and
    reading the scribe-out under the store). Do not make any other change to the
    target repo.
-5. End the turn — just stop after writing the journal entry. The dream phase emits
-   **no** `SCRIBE_RESULT` sentinel: that signal belongs to the scribe phase, and the
-   framework detects dream completion by pane-quiescence, not a sentinel.
+5. End the turn with the dream sentinel line, on its own line, exactly:
+
+   ```
+   DREAM_RESULT: wrote
+   ```
+
+   If you proposed or wrote nothing this turn, emit `DREAM_RESULT: noop` instead.
+   This line is **logging-only** — the framework detects completion by
+   pane-quiescence and NEVER gates the watermark on this line; it is distinct from
+   the scribe phase's `SCRIBE_RESULT` (this one is non-gating and optional — its
+   absence is logged, not retried).
