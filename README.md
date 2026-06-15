@@ -13,25 +13,27 @@ findings into action, and (if the job needs it) how to review the result. The
 scribe and dream workers *are* your job-agents; the framework only supplies the
 bash glue that triggers, gates, dispatches, and persists. You define the jobs.
 
-> **Status: early development.** The observation half (the "scribe" phase) is
-> proven and running today as the maintainer's pre-plugin system; this repo
-> re-packages it as a distributable plugin — M0 is the next step, no plugin code
-> yet. The plugin packaging and the daily "dream" phase are under construction.
-> See [`docs/core.md`](docs/core.md) and the [`docs/specs/`](docs/specs/)
-> set for the full design, and [`docs/milestones.md`](docs/milestones.md) for milestone state.
+> **Status: built and running.** Both halves — the "scribe" phase (per-turn
+> observation) and the daily "dream" phase — are implemented and went live on the
+> maintainer's machine; the pre-plugin system this replaces has been retired.
+> Authoring and distribution polish (M3) is in progress. See
+> [`docs/core.md`](docs/core.md) and the [`docs/specs/`](docs/specs/) set for the
+> full design, and [`docs/milestones.md`](docs/milestones.md) for milestone state.
 
 ## How it works
 
 ```
 Every Claude Code turn
   └─ Stop hook → your scribe job-agent (per session, long-lived)
-       observes the transcript diff and writes whatever its job defines
-       to the store at ~/.cc-session-scribe/store/<job>/<project>/<session>/
+       observes the transcript diff and writes whatever its job defines.
+       The framework grants the <store>/<project> subtree and your contract
+       composes its own path — the example jobs use
+       ~/.cc-session-scribe/store/<project>/<date>/<session>/<job>.md
 
 Once a day (or on demand)
   └─ your dream job-agent (per job)
-       reads the store and acts per its own workflow — a report, a doc
-       update, a config fix, whatever the job describes
+       reads its own scribe output and acts per its workflow — a report, a
+       doc update, a config fix, whatever the job describes
 ```
 
 The framework never proposes or applies changes of its own and never touches
@@ -62,19 +64,29 @@ Workers run as interactive Claude Code sessions inside a dedicated tmux session
 — this keeps everything on your subscription rather than metered API billing.
 They run under a scoped permission model (`acceptEdits` plus
 `--disallowed-tools Bash`), with their write allowlist granted at spawn via
-`--add-dir`.
+`--add-dir`. A job may opt one phase into a shell (`allow-bash: dream`) when it
+genuinely needs one — e.g. a dream that runs `git` — running that phase
+unconfined while the other stays clamped.
 
 ## Requirements
 
-- macOS (bash 3.2 baseline, BSD coreutils)
-- `tmux`, `jq` (homebrew)
+- macOS or Linux (bash 3.2 baseline; BSD- and GNU-coreutils safe)
+- `tmux`, `jq`
 - Claude Code
 
 ## Installation
 
-> Install instructions land once plugin packaging (M0) is complete. See
-> [`docs/specs/distribution.md`](docs/specs/distribution.md) (install & migration) and
-> [`docs/specs/job-agent.md`](docs/specs/job-agent.md) (write-scope).
+The plugin installs through Claude Code's plugin system from a marketplace:
+
+```
+claude plugin marketplace add <path-or-git-url>
+claude plugin install cc-session-scribe@<marketplace>
+```
+
+Today it installs from a local **directory** marketplace (pointed at a checkout
+of this repo); a public git-URL marketplace lands with the distribution polish
+(M3). See [`docs/specs/distribution.md`](docs/specs/distribution.md) (install &
+migration) and [`docs/specs/job-agent.md`](docs/specs/job-agent.md) (write-scope).
 
 ## License
 
