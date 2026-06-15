@@ -15,7 +15,7 @@ related:
 
 # Spec — Dream
 
-> Status: `draft`. The **dream-phase mechanism**. Contract in
+> Status: `live`. The **dream-phase mechanism**. Contract in
 > [[cc-session-scribe/docs/specs/job-agent|job-agent]]; flow in
 > [[cc-session-scribe/docs/core|core]]; the governing principles in
 > [[cc-session-scribe/docs/principles|the principles]]. Worker spawning/driving is shared
@@ -35,15 +35,19 @@ bash dispatcher finds due jobs, windows the new scribe output, and drives an int
   wake, so a missed slot catches up) invokes it. On **Linux / the test VM**, invoke
   `dream-trigger.sh` **directly** — that is the "forced cycle". A cross-platform installer
   (launchd on Mac / systemd-timer or cron on Linux) is **deferred to M3 / distribution**.
-- **Global lock:** an `mkdir` lock guards the whole cycle — if a prior (possibly long)
-  cycle is still running, the tick **skips** (no overlapping cycles, no colliding workers).
-  Stale-lock reclaim by age / dead-PID; `recycle.sh` also sweeps it.
+- **Global lock:** an `mkdir` lock at `$SS_STATE_DIR/dream.lockdir` guards the whole cycle — if a
+  prior (possibly long) cycle is still running, the tick **skips** (no overlapping cycles, no
+  colliding workers). The lock holder records its PID inside the lockdir; a contender **reclaims
+  only if that PID is dead** (`kill -0` fails), with `SS_LOCK_REAP_SECS` (generous, e.g. `3600`) as
+  a reboot / PID-reuse age ceiling. `recycle.sh` does **not** sweep this global lock — it lives one
+  level above the swept `$SS_STATE_DIR/locks` dir.
 - **Due-check + unit:** by default a dream worker runs **per project** — derived
   automatically, since bash already routed every scribe write by project (no `scope` needed).
   A **`scope: global`** job instead runs **once across all projects**. The unit is therefore
-  the **project** (default) or **all projects** (`global`). For each due `(unit, job)`:
-  evaluate `dream-schedule` against the dream-state, and run if the schedule fires **and** the
-  unit has new scribe output past its watermark. (The scheduled trigger runs **cold** — no
+  the **project** (default) or **all projects** (`global`). A `(unit, job)` is **due** when the
+  unit has new scribe output past its watermark. **Schedule honesty:** the `dream-schedule` key is
+  parsed **nowhere yet** — **every** dirty unit runs on **every** dream tick; the schedule gate is
+  deferred M3 work (`m3.md` owns it). (The scheduled trigger runs **cold** — no
   session/cwd/routing context — so it reads the **units registry** (`ss_units_dirty`): the due
   candidates are the `(unit, job)` rows whose `last_wrote_ts` exceeds that `(unit, job)`'s
   `committed_through`. A `scope: global` job folds all its dirtiness to one `__all__` unit. This
@@ -51,8 +55,8 @@ bash dispatcher finds due jobs, windows the new scribe output, and drives an int
   store.) Sequential for now (no concurrency knob; deferred). (A manual force-run
   command is deferred — dream runs only on its schedule for now.)
 - **State** (`~/.cc-session-scribe/watermarks`, TSV): one line per **`(unit, job)`** — one per
-  project (default), or a single line for a `global` job — `committed_through` (ISO watermark) +
-  `last_run` + `status` (`idle`/`running`). Per-project lines advance **independently** (a crash
+  project (default), or a single line for a `global` job — `committed_through` (epoch-seconds
+  watermark) + `last_run` (ISO) + `status` (`idle`/`running`). Per-project lines advance **independently** (a crash
   on one project doesn't reprocess others). Atomic line rewrites under `mkdir` locks. The
   `status` field is **advisory / observational only** — the global lock serializes cycles, so
   `status` self-heals on the next run (a crash leaving a stale `running` does not block).
@@ -63,10 +67,11 @@ bash dispatcher finds due jobs, windows the new scribe output, and drives an int
   path: the granted `dirs` (the contract's declared read/write dirs) **unioned with the
   project-root taken from the units registry `cwd`** for a per-project unit (none for a
   `global` job) — **and that unit's `committed_through` watermark** (the `since_epoch`, last-success
-  time). The **worker** then **Globs its own scribe output** (by the `<job>.md` leaf — the
-  **filename-guard**, anti-self-ingest, defined in [[cc-session-scribe/docs/specs/job-agent|job-agent]]:
-  a scribe leaf is always `<job>.md`, a dream-out leaf is never `<job>.md`, so the glob can never
-  re-consume the dream's own prior output) — from the store, or from the
+  time). The **worker** then **Globs its own scribe output** by the conventional `<job>.md` leaf its
+  contract uses — the recommended scribe-leaf convention (anti-self-ingest: a dream-out leaf is
+  conventionally *not* named `<job>.md`, so the glob does not re-consume the dream's own prior output),
+  described in [[cc-session-scribe/docs/specs/job-agent|job-agent]] (the framework requires none of
+  this — a contract that deviates owns the coherence consequence) — from the store, or from the
   project / a declared `dirs` location if the contract wrote there — in whatever layout the scribe
   workflow wrote (daily/hourly/append), and windows it by `since_epoch`, processing what's **new
   since the watermark**. The framework **never parses** the user-defined output format, **never
@@ -91,8 +96,9 @@ bash dispatcher finds due jobs, windows the new scribe output, and drives an int
   allowlist AT SPAWN**, and NOTHING broader — the **`<store>/<project>` subtree** (formed from
   the `<store>` base + the `<project>` component; or **`<store>/_global`** for a `scope: global`
   job) **unioned with the project-root taken from the units registry `cwd`** (so e.g.
-  doc-updater writes into this project's tree; a `global` job gets no single project dir)
-  **unioned with the contract's declared `dirs:`** (`<project>` resolved to *this* project). The
+  daily-journal's dream writes `<project-root>/daily-journal/<date>.md` into the project's own repo;
+  a `global` job gets no single project dir) **unioned with the contract's declared `dirs:`**
+  (`<project>` resolved to *this* project). The
   store subtree is essential: the dream worker **reads** its scribe output under
   `<store>/<project>/...` and writes store-bound dream-out there, so without it the worker
   cannot reach its own I/O. Granting the `<store>/<project>` prefix is principle-compliant — a
@@ -102,8 +108,9 @@ bash dispatcher finds due jobs, windows the new scribe output, and drives an int
   (store subtree + project-root + declared `dirs`), never a framework-resolved output path.
   Safe-write workers run `acceptEdits` so in-scope
   writes don't prompt (the store lives **outside `~/.claude`**, which `claude` write-protects
-  regardless of mode); **`allow-bash` workers (e.g. doc-updater, insight-observer) run
-  `bypassPermissions`** and are unconfined by `--add-dir`. For `acceptEdits` workers the driver's
+  regardless of mode); an **`allow-bash` dream spawn (e.g. doc-updater, insight-observer) runs
+  `bypassPermissions`** and is unconfined by `--add-dir` (under `allow-bash: dream` their scribe
+  worker stays `acceptEdits` + Bash-clamped). For `acceptEdits` workers the driver's
   only runtime job is to **deny** any permission prompt that appears (a truly out-of-allowlist,
   off-script write) so the worker doesn't stall — see Write-scope in
   [[cc-session-scribe/docs/specs/job-agent|job-agent]].
@@ -122,7 +129,22 @@ bash dispatcher finds due jobs, windows the new scribe output, and drives an int
 - **No framework git/merge.** If the act edits a git-tracked tree (e.g. `~/.claude`), the
   worker just writes the files; the user reviews them with their own git (`git diff` →
   commit/revert), post-hoc. The framework does not stage, branch, or merge.
-- On **success** → advance `committed_through` and record `status`/`last_run`.
+- **Success** = the driven turn reaches **pane-quiescence** within `SS_DREAM_TURN_TIMEOUT` (default
+  `480`s, env-tunable). On success → advance `committed_through` and record `status`/`last_run`.
+- **On timeout:** the window is **killed**, the watermark is left **unchanged**, the unit stays
+  dirty and is **re-dispatched next cycle** (advance-only-on-success). This is a framework-imposed
+  deadline, not only an external crash.
+- **Accepted residual:** a worker dying mid-turn yields empty pane captures that read as quiescence
+  ⇒ a false "success" ⇒ the watermark advances for an unprocessed window. Stated honestly; the
+  advance-on-quiescence rule is kept for crash-safety.
+- **`DREAM_RESULT: wrote|noop` sentinel (logging-only, non-gating):** a dream worker emits a final
+  line `DREAM_RESULT: wrote|noop` (a dream-phase contract convention, symmetric to scribe's
+  `SCRIBE_RESULT`). The framework reads it off the pane for **logging only** and **never** gates the
+  watermark on it (watermark advance stays on pane-quiescence for crash-safety). Absence is
+  **logged, never retried** (unlike scribe, where an absent sentinel is SUSPECT and retried). It is
+  only useful if the **dream worker emits it** — the convention lives in
+  [[cc-session-scribe/docs/specs/job-agent|job-agent]] and the example jobs emit it; until a job
+  does, the framework simply logs "absent".
 
 ## Deferred & porting notes
 

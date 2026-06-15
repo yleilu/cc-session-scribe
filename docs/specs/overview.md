@@ -16,7 +16,9 @@ related:
 
 # Spec — Overview
 
-> Status: `draft`. Implements [[cc-session-scribe/docs/core|the core design]]; governed by
+> Status: `live`. The plugin is **built and went live on the dev Mac** (the contract-owns-layout
+> migration was executed 2026-06-10); M0–M2 are done, M3 is in progress. Implements
+> [[cc-session-scribe/docs/core|the core design]]; governed by
 > [[cc-session-scribe/docs/principles|the principles]]. This is the **implementation-level
 > map** — what the plugin *is as an artifact* (files, install, hook wiring, the bash glue,
 > runtime state). Phase mechanics live in
@@ -50,6 +52,7 @@ reached via `${CLAUDE_PLUGIN_ROOT}`):
 ```
 cc-session-scribe/
   .claude-plugin/plugin.json              # manifest
+  .claude-plugin/marketplace.json         # directory-marketplace entry (for `marketplace add <path>`)
   hooks/hooks.json                     ⚙  # Stop hook → ${CLAUDE_PLUGIN_ROOT}/scripts/hook.sh
   scripts/                                 # the GLUE (plain files; the hook invokes them)
     lib.sh                                 # shared: plugin-root discovery, paths, state, locks
@@ -86,8 +89,15 @@ Why this shape (vs. a framework that owns workers):
 
 ## Install & enable
 
-- **Install** is via the Claude Code plugin system (a git-URL / marketplace plugin; exact CLI
-  is an open question — see below). A marketplace plugin is copied into the plugin cache at
+- **Install** is via the Claude Code plugin system, as a marketplace plugin. Register the
+  marketplace, then install the plugin from it:
+  ```bash
+  claude plugin marketplace add <path|git-url>
+  claude plugin install cc-session-scribe@<marketplace>
+  ```
+  A directory-marketplace (`add <path>`) reads the working tree directly — the proven dev-Mac
+  path. The git-URL specifics (pinning a ref, private-repo auth) are **deferred to
+  distribution** (no remote yet). A marketplace plugin is copied into the plugin cache at
   **`~/.claude/plugins/cache/<plugin-id>/`**; a `--plugin-dir` install runs in place.
 - **`${CLAUDE_PLUGIN_ROOT}`** resolves to the plugin's install dir and is available to the hook
   command, so `hooks.json` can invoke `${CLAUDE_PLUGIN_ROOT}/scripts/hook.sh`.
@@ -130,8 +140,8 @@ BSD-safe forms, `mkdir`-based locks (proven M1 forms — preserved, not reinvent
 | script | arrow(s) | role |
 |---|---|---|
 | `lib.sh` | (shared) | plugin-root discovery; path/state constants; TSV-state + `mkdir`-lock helpers |
-| `hook.sh` | **trigger** | fast Stop front-end; self-exclusion; background hand-off |
-| `hook-dispatcher.sh` | **gate + dispatch** | compute transcript diff, apply per-job cadence gate, route to each due job's worker |
+| `hook.sh` | **trigger + gate** | fast Stop front-end; self-exclusion; discover the registered jobs; per due `(session, job)`: apply the cadence gate, cut the diff slice, advance the cursor **at dispatch**, and fork one backgrounded dispatcher with that slice |
+| `hook-dispatcher.sh` | **dispatch + persist** | per forked `(session, job)`: spawn (cold) or resume (warm) the worker, drive the turn (`send-keys` the diff), read the `SCRIBE_RESULT` sentinel off the pane, and touch the `units` ledger on a `wrote` |
 | `spawn-worker.sh` | **dispatch** | spawn or resume the interactive `claude --agent` worker in the `cc-session-scribe` tmux session; `send-keys` the payload |
 | `dream-trigger.sh` | **trigger (dream)** | platform-agnostic dream cycle (due-check → window → spawn → watermark); launchd-fired on macOS, run directly on Linux/VM |
 | `recycle.sh` | **persist (hygiene)** | reap idle tmux windows, prune stale `cursors` and `units` rows (old, fully-consumed); `watermarks` is never GC'd (the crash-safe ledger must survive); sweep locks |
@@ -159,7 +169,7 @@ still-live M1 system (`.claude/CLAUDE.md` → transform 2):
 | `~/.cc-session-scribe/units` | **dirtiness registry** — TSV, one line per `(unit, job)`: `unit  job  cwd  project_label  last_wrote_ts`. `unit` is the dirtiness key (the resolved session cwd for a per-project job, or `__all__` for a `scope: global` job); `cwd` is **always** the writing session's resolved cwd (so even a `global` unit records which project produced the signal); `project_label` is that cwd's human-readable project name (e.g. the repo basename). A scribe **wrote** signal sets `last_wrote_ts`; the `(unit, job)` is **due** for dream when `last_wrote_ts` exceeds its `committed_through`. This ledger is the **sole** dirtiness source — the dream learns what is dirty from it and **never scans the store** (the old store mtime-scan is gone). The `cwd` is carried so the dream can grant the project-root without re-deriving or reading any output |
 | `~/.cc-session-scribe/locks/` | transient `mkdir`-based per-key locks (atomic line rewrites; BSD/bash-3.2 safe) |
 | `~/.cc-session-scribe/store/` | the **store root** — a base directory jobs *may* write under (the `<store>` component). The framework grants only the relevant **subtree** as the worker's store scope — `<store>/<project>` for a per-project job, `<store>/_global` for a `scope: global` job — forming just that subtree prefix (from the `<store>` base + the project/`_global` component) and **never** the `<date>/<session>/<job>.md` leaf. Within that subtree it stays **blind to the layout**: it never resolves, stats, scans, or GCs anything — *where* and *what* a job writes is the **contract's** call (see [[cc-session-scribe/docs/specs/job-agent|job-agent]] → *Output & write-scope*). The subtree grant is tighter than the whole store root (no cross-project reach). No framework-owned partition; no store GC |
-| `~/.cc-session-scribe/log` | **debug log** — opt-in (off by default) |
+| `~/.cc-session-scribe/log` | **debug log** — always-on (no rotation/GC) |
 | tmux session `cc-session-scribe` | one window per warm `(session, job)` worker; the window is **named deterministically** — see [[cc-session-scribe/docs/specs/scribe|scribe]] → *Per-(session × job) warm workers* for the window-name definition — so the live tmux server *is* the worker map, no stored worker ids |
 | `~/.claude/agents/` | the **user's job-agents** — re-scanned each dispatch for `cc-session-scribe`-tagged jobs (never persisted) |
 | `~/.claude/plugins/cache/<plugin-id>/` | the **installed plugin** (glue, `job-author` agent, skill + examples). Plugin agents register from here, *outside* `~/.claude/agents/`, so they're never mistaken for user jobs |
@@ -172,9 +182,6 @@ else is derived or lives in the live tmux server.
 
 ## Open questions
 
-- **Exact install CLI** — the precise plugin-install command for the target Claude Code
-  version (mechanism is a git-URL plugin install; pin the exact syntax when drafting
-  distribution and locking a target version).
 - **Dream-scheduler registration** — how the platform scheduler that fires the agnostic
   `dream-trigger.sh` gets installed on enable (a plugin can't auto-install one). On macOS this
   is a launchd `LaunchAgent`; on Linux a systemd-timer or cron entry; on the test VM there is no

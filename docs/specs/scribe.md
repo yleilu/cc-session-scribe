@@ -14,7 +14,7 @@ related:
 
 # Spec — Scribe
 
-> Status: `draft`. The **scribe-phase mechanism**. The job-agent contract (identification,
+> Status: `live`. The **scribe-phase mechanism**. The job-agent contract (identification,
 > layouts, frontmatter, spawn clamps, write-scope, safety) lives in
 > [[cc-session-scribe/docs/specs/job-agent|job-agent]]; the flow in
 > [[cc-session-scribe/docs/core|core]]; the governing principles in
@@ -55,8 +55,10 @@ output (the framework imposes no file layout — see Output).
 ## Per-(session × job) warm workers
 
 - **Keying:** one warm worker per **(observed-session, job)** pair — scribe is **always
-  per-session** (no cross-session bleed in observation); it is **scope-free** (`scope` only
-  affects the dream phase). *Cost note:* the load is bounded by the user's working rate, not
+  per-session** (no cross-session bleed in observation). `scope` **never changes scribe keying**
+  (always exactly one worker per session×job); at scribe time it **does** select the
+  store-subtree grant (`<store>/_global` for `scope: global` vs `<store>/<project>` otherwise).
+  *Cost note:* the load is bounded by the user's working rate, not
   N·M — a human drives one session at a time; idle sessions fire no Stop (and the gate skips
   near-empty turns), so most pairs cost nothing per turn.
 - **The worker writes its CONTRACT's scribe-out from the component set:** the framework imposes
@@ -64,11 +66,13 @@ output (the framework imposes no file layout — see Output).
   `<store>/_global` for a `scope: global` job), the project cwd (read-context), and the
   contract's declared `dirs` — and **hands the worker the components** — `<store>`, `<project>`,
   `<project-root>`, `<date>`, `<now>` (the dispatch time `HH:MM`, since a worker has no wall clock
-  of its own), `<session>`, `<job>` — but where, within that grant, the worker
+  of its own — **scribe-phase only**; the dream payload carries `since_epoch`, not `<now>`),
+  `<session>`, `<job>` — but where, within that grant, the worker
   writes is the **contract's** call, opaque to the framework (job-agent → *Output & write-scope*).
-  Scribe stays **scope-free** only in the sense that the framework makes no scope decision at
-  scribe time (`scope` affects the dream phase); it does **not** mean the framework dictates a
-  partition. The agreed contract layout lives with the job — see
+  `scope` **does** make one decision at scribe time — it selects which store-subtree the spawn
+  grants (`<store>/_global` for `scope: global`, else `<store>/<project>`) — but it never changes
+  scribe keying and the framework still dictates no partition **within** that grant. The agreed
+  contract layout lives with the job — see
   [[cc-session-scribe/docs/specs/job-agent|job-agent]] → *Output & write-scope* and the fixtures
   — not here.
 - **Spawn / resume:** first qualifying signal spawns the job's scribe worker as an
@@ -84,10 +88,11 @@ output (the framework imposes no file layout — see Output).
   window **by its deterministic name** and `send-keys` the diff (cache-hot) — so each turn sends
   only the small diff, and **no worker→window map is stored** (the live tmux server is the map).
 - **Window name (this doc owns it):** the tmux window is named
-  `<job>-<first 8 hex chars of the session UUID>`. The job is **in** the key (multi-job
-  collision-safety); the project is **excluded** (the UUID is globally unique). The name is
-  matched **whole** (`grep -qFx`), never parsed back. Spawn and resume compute it
-  **identically**; a mismatch simply degrades to a correct cold re-spawn.
+  `<worker>-<first 8 hex chars of the session UUID>`, where `worker` = `<job>` for a single-mode
+  job and `<job>--scribe` for the scribe worker of a multi-mode job. The job is **in** the key
+  (multi-job collision-safety); the project is **excluded** (the
+  UUID is globally unique). The name is matched **whole** (`grep -qFx`), never parsed back. Spawn
+  and resume compute it **identically**; a mismatch simply degrades to a correct cold re-spawn.
 - **State:** the framework persists the `cursors` line (`~/.cc-session-scribe/cursors`, TSV: one
   line per `(session, job)` → `cursor` + `last-run-ts`) and, on a **`wrote`** signal, **touches the
   `units` ledger** (`~/.cc-session-scribe/units`) — recording the writing session's resolved cwd,
@@ -110,8 +115,17 @@ output (the framework imposes no file layout — see Output).
   permission dialog from the ready prompt (cf. the trust-dialog gotcha in `.claude/CLAUDE.md`).
   A **busy worker** (mid-turn) causes the dispatch to be **dropped** — the worker is never
   interrupted; scribe is therefore **lossy by design** (a sampling per-turn observer, not a
-  ledger). Contrast the dream `committed_through` watermark, which is the crash-safe ledger
-  (advance-only-on-success); the scribe cursor is not.
+  ledger). The drop is enforced by a **per-window turn lock**: the dispatcher acquires the
+  `(session, job)` window's turn lock before the first paste and **holds it across the whole
+  drive** — from before the first `send-keys` through the sentinel read **and** the SUSPECT
+  retry — releasing it in a trap on exit. A second dispatcher for the same window (a Stop firing
+  while a turn is still running) attempts the lock with a **try-once** acquire; finding a **live**
+  holder (its recorded PID answers `kill -0`) it logs `DROPPED` and **exits 0** without pasting —
+  the running worker is never interrupted mid-turn. This is safe because the cursor is advanced
+  **at dispatch**, not on worker success (the lossy contract above), so a dropped dispatch leaves
+  no gap to close. (A **dead** holder PID means a crashed prior dispatcher, and the lock is
+  reclaimed; see lib.sh's PID-aware lock primitive.) Contrast the dream `committed_through`
+  watermark, which is the crash-safe ledger (advance-only-on-success); the scribe cursor is not.
 - **Wrote/noop signal:** the scribe worker ends its turn with a sentinel line
   `SCRIBE_RESULT: wrote|noop` — its self-report of whether it actually produced output this turn.
   (The token is deliberately wrapper-free: a markdown `__…__` wrap renders as **bold** and is
@@ -126,6 +140,18 @@ output (the framework imposes no file layout — see Output).
   (touching would manufacture phantom dirtiness for output that never existed) — it logs the
   dropped observation instead. This is the framework's sole dirtiness input; it reads the sentinel,
   never the output the worker wrote.
+- **Turn timeout & failure paths:** the drive runs under a deadline, `SS_SCRIBE_TURN_TIMEOUT`
+  (default **240s**, env-tunable). On **timeout** the dispatcher gives up on the turn **without
+  reading the sentinel and without touching `units`** (and kills/abandons the window per
+  recycle). The honest cost: any output the worker writes **after** the budget elapses loses its
+  dirtiness signal until a **later** `wrote` on the same `(unit, job)` re-touches `units` — a
+  permanent loss only if that timed-out turn held the unit's **final** write (no later turn ever
+  re-dirties it). Other failure paths: if the dispatcher cannot take the `units` lock within its
+  own short timeout it **drops** the `units` touch (the same final-write residual applies); and a
+  **spawn failure** (the worker never reaches the ready prompt) is logged and the dispatch is
+  abandoned — the cursor, advanced at dispatch, still moves forward, so that window is observed
+  cold on the next qualifying signal. None of these touch `units`, so none manufacture phantom
+  dirtiness.
 - **Lifecycle:** `recycle.sh` distinguishes two reclaim actions. A **window-kill** (idle ≥ 12 h)
   **preserves the cursor** — always safe: the next qualifying signal re-spawns cold and resumes
   from that cursor. A **cursor-line-prune** is only for **dead sessions** (transcript gone /
@@ -137,10 +163,12 @@ output (the framework imposes no file layout — see Output).
 The worker writes/append its file(s) per its scribe workflow, into its granted scope (the
 `<store>/<project>` subtree — or `<store>/_global` — ∪ the project cwd ∪ the contract's declared
 `dirs`) — **the framework imposes no layout**; daily, hourly, or one append file is the job's
-choice. The one **filename-guard** the framework holds
-the contract to: a scribe leaf is **always `<job>.md`** (the anti-self-ingest convention; stated
-authoritatively in [[cc-session-scribe/docs/specs/job-agent|job-agent]]). The framework never
-parses the output format, and **never scans the store** to find dirtiness. Instead, dirtiness
+choice. By **recommended convention** (the contract's to follow, not the framework's to enforce),
+a scribe leaf is named `<job>.md` so the job's own dream phase can glob and locate its output;
+`job-verify` *advises* on this, it does not reject, and a contract that deviates owns the
+coherence consequence. The convention is described in
+[[cc-session-scribe/docs/specs/job-agent|job-agent]] (its SSOT) — this doc only references it.
+The framework never parses the output format, and **never scans the store** to find dirtiness. Instead, dirtiness
 flows through the **`units` registry**: on a scribe **`wrote`** signal the dispatcher touches
 `~/.cc-session-scribe/units` for the `(unit, job)` — advancing its `last_wrote_ts`. That ledger
 is the **sole** dirtiness source; the (cold) dream trigger reads it, never the store bytes and

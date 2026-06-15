@@ -14,7 +14,7 @@ related:
 
 # Spec — Reference Fixtures
 
-> Status: `draft`. Three reference jobs that double as the design's **test harness**.
+> Status: `live`. Three reference jobs that double as the design's **test harness**.
 > Each is traced end-to-end through the pipeline defined in
 > [[cc-session-scribe/docs/specs/job-agent|job-agent]] /
 > [[cc-session-scribe/docs/specs/scribe|scribe]] /
@@ -39,17 +39,25 @@ production agent prose.
 Shared facts (so the traces don't repeat them):
 - The framework is **blind to a job's output** — it never resolves, stats, or scans WHERE a job
   writes. The **contract** owns the output (location + format); the framework hands the worker a
-  closed **COMPONENT SET** and grants the **scope**, then runs the pipeline. The component set is:
+  **COMPONENT SET** and grants the **scope**, then runs the pipeline. The component set is:
   `<store>` (the granted-scope root, `~/.cc-session-scribe/store/`), `<project>` (the writing
   session's human-readable project label, e.g. repo basename), `<project-root>` (that project's
-  resolved cwd), `<date>`, `<session>`, `<job>`. Each fixture references these; the framework
-  imposes no layout of its own.
+  resolved cwd), `<date>`, `<session>`, `<now>` (the dispatch time `HH:MM` — **scribe-phase only**;
+  a worker has no wall clock of its own, so the scribe dispatch header carries it and the dream
+  payload does not), `<job>`. Each fixture references these; the framework imposes no layout of its
+  own.
 - **Named default layout** (the *contract's* convention the fixtures follow, NOT a framework
   partition): per-project scribe writes `<store>/<project>/<date>/<session>/<job>.md`;
   a `scope: global` scribe is project-LESS and writes `<store>/_global/<date>/<session>/<job>.md`.
-  A **filename guard** holds in both phases: a scribe leaf is **always** `<job>.md`; a dream-out
-  leaf is **never** `<job>.md` (anti-self-ingest). Scribe is **always per-session**; only its
-  `_global` vs per-`<project>` partition reflects the job's `scope`.
+  The three fixtures share one **recommended leaf convention** (owned by the contract, not the
+  framework — described in [[cc-session-scribe/docs/specs/job-agent|job-agent]]): a scribe leaf is
+  conventionally named `<job>.md` so the dream phase can glob/locate its own job's output; a
+  dream-out leaf conventionally is not `<job>.md` (anti-self-ingest, so a dream's own output is
+  never re-globbed as fresh scribe input); a job with a dream phase conventionally includes a
+  `<date>` component so the dream can window. `job-verify` *advises* (warns) on the convention; the
+  framework requires none of it, and a contract that deviates owns the coherence consequence. Scribe
+  is **always per-session**; only its `_global` vs per-`<project>` partition reflects the job's
+  `scope`.
 - **Grant model.** The framework grants the **`<store>/<project>` subtree** (per-project jobs) — or
   **`<store>/_global`** for a `scope: global` job — plus the **project-root** (default, per-project
   jobs only; omitted for global) plus the contract's declared **`dirs`** — the full allowlist,
@@ -57,8 +65,11 @@ Shared facts (so the traces don't repeat them):
   scribe writes its scribe-out under `<store>/<project>/…` and dream reads it there; the
   project-root is not the store.)
   Workers spawn as **interactive `claude --agent`** (tmux + `send-keys`), marker env. Safe-write
-  jobs use `--disallowed-tools "Bash"` + `acceptEdits`; **`allow-bash` jobs (doc-updater,
-  insight-observer) use `bypassPermissions`** (no clamp, unconfined by `--add-dir`). Under
+  spawns use `--disallowed-tools "Bash"` + `acceptEdits`; an `allow-bash` spawn uses
+  `bypassPermissions` (no clamp, unconfined by `--add-dir`). `allow-bash` is **per-phase**
+  (see [[cc-session-scribe/docs/specs/job-agent|job-agent]]): doc-updater and insight-observer both
+  declare `allow-bash: dream`, so only their **dream** spawn runs `bypassPermissions` while their
+  **scribe** worker stays `acceptEdits` + Bash-clamped. Under
   `acceptEdits` in-scope writes auto-approve and the driver's only runtime job is to **deny** any
   permission prompt that appears (a truly out-of-allowlist, off-script write) so the worker
   doesn't stall — no path parsing, no runtime `/add-dir`, no membership logic.
@@ -130,8 +141,8 @@ component set and granted the **`<store>/<project>` subtree** (to read the scrib
 **project-root** (default; no extra `dirs`), `send-keys` the
 watermark → the contract reads the project's session scribe-out new since the watermark and
 appends today's entry to its dream-out `<project-root>/daily-journal/<date>.md` — into the
-**project's own repo**, and with a `<date>.md` leaf that is **not** `<job>.md` (filename guard,
-anti-self-ingest) → on success, that unit's `committed_through` advances to the consumed
+**project's own repo**, and with a `<date>.md` leaf that conventionally is not `<job>.md`
+(anti-self-ingest) → on success, that unit's `committed_through` advances to the consumed
 frontier, clearing its dirtiness. (Scribe-out and dream-out live in **different** trees —
 `<store>/…` vs `<project-root>/…` — so the dream can't re-ingest its own output; the framework
 imposes none of this, it's the contract's layout, a `job-author` skill concern.)
@@ -176,6 +187,8 @@ doc-updater/
 cc-session-scribe: doc-updater
 scribe-cadence: 5msg
 dream-schedule: "6h"
+allow-bash: dream    # lift the Bash clamp for the DREAM spawn only (git diff → patch);
+                     # the scribe worker stays acceptEdits + Bash-clamped
 # no scope → auto per-project ;  default project-root grant covers reading conventions
 ---
 # doc-updater
@@ -197,7 +210,7 @@ name: doc-updater--dream
 description: Draft a reviewable doc-update patch for this project from its session scribe-out.
 tools: [Read, Write, Glob, Grep, Bash]
 model: sonnet
-# allow-bash (Bash → git diff to build the patch) ⇒ bypassPermissions
+# allow-bash is the job-level key in main.md (= dream) — the dream spawn runs bypassPermissions
 ---
 ```
 
@@ -210,7 +223,7 @@ spawn `doc-updater--dream` for *(unit, doc-updater)*, handed the component set a
 **`<store>/<project>` subtree** (read the scribe notes + write the patch under it) + the
 **project-root** (default — read conventions + diff the tree) → worker globs the project to learn
 where docs live and their format, drafts the changes, then writes a **git patch** as its dream-out
-`<store>/<project>/docs/<date>.patch` (leaf `<date>.patch`, **not** `<job>.md` — filename guard).
+`<store>/<project>/docs/<date>.patch` (leaf `<date>.patch`, conventionally not `<job>.md`).
 Nothing is auto-applied: the **user reviews then applies** the patch. → success advances that
 unit's `committed_through` to the consumed frontier.
 
@@ -266,6 +279,8 @@ insight-observer/
 cc-session-scribe: insight-observer
 dream-schedule: "08:00, 20:00"
 scope: global          # one cross-project dream run
+allow-bash: dream      # lift the Bash clamp for the DREAM spawn only (stage a ~/.claude worktree);
+                       # the scribe worker stays acceptEdits + Bash-clamped
 # no scribe-cadence → default 5msg
 ---
 # insight-observer
@@ -303,10 +318,11 @@ fresh `insight-observer--dream` worker, granted **at spawn** (via `--add-dir`) t
 the **`<store>/_global` subtree** (read all projects' global scribe-out under `<store>/_global/…`)
 ∪ the declared `dirs` (`~/.claude`) — **no project-root** (global has none) — `send-keys` the single watermark → worker
 synthesizes across projects, stages edits in a **`~/.claude` worktree**, spawns
-**`insight-observer--reviewer`** (Agent tool) to vet each; insight-observer is `allow-bash` so the
-worker runs `bypassPermissions` — staging into the `~/.claude` worktree (its declared `dirs` grant)
+**`insight-observer--reviewer`** (Agent tool) to vet each; insight-observer declares
+`allow-bash: dream`, so this dream spawn runs `bypassPermissions` — staging into the `~/.claude`
+worktree (its declared `dirs` grant)
 proceeds with **no prompt** (bypass does not gate writes). It also writes a proposal as dream-out
-`<store>/_global/proposals/<date>.md` (leaf `<date>.md`, **not** `<job>.md` — filename guard) → the
+`<store>/_global/proposals/<date>.md` (leaf `<date>.md`, conventionally not `<job>.md`) → the
 single `committed_through` advances on success. The user later reviews the staged worktree changes
 with their **own git**.
 
@@ -321,8 +337,10 @@ with their **own git**.
   multi-agent **with** orchestration.
 - ✅ **`dirs` in the role file, granted at spawn** — `~/.claude` is declared in `dream.md`
   (not `main.md`), unioned into the allowlist, and `--add-dir`-granted **at spawn**. Because
-  insight-observer is `allow-bash` (→ `bypassPermissions`), `--add-dir`/`dirs` is **advisory,
-  not runtime-enforced** (bypass ignores it; `job-verify` still flags `~/.claude` loudly), and
+  insight-observer declares `allow-bash: dream` (→ the dream spawn runs `bypassPermissions`),
+  `--add-dir`/`dirs` is **advisory,
+  not runtime-enforced** at dream time (bypass ignores it; `job-verify` still flags `~/.claude`
+  loudly), and
   the driver's deny-out-of-scope guard — an `acceptEdits` property — does **not** apply here.
 - ✅ **Session-wide inheritance is a feature here** — the reviewer sub-agent inherits the
   `~/.claude` grant (it may need to read the proposed target). Confirms "union is session-wide,
@@ -367,7 +385,10 @@ with their **own git**.
 - **`~/.claude` act + review affordance assume a git repo** — the staged-worktree act presupposes
   a versioned `~/.claude`; the README should state this and the review workflow expects the same.
   *(M3 — user docs.)*
-- **`allow-bash` IS exercised** — by doc-updater and insight-observer (both run `bypassPermissions`).
+- **`allow-bash` IS exercised** — by doc-updater and insight-observer (both declare
+  `allow-bash: dream`, so only their dream spawn runs `bypassPermissions`; their scribe workers stay
+  `acceptEdits` + Bash-clamped). The whole-job `allow-bash: true` value is not exercised by any
+  fixture.
 - **Not exercised by any fixture:** single-phase (scribe-only / dream-only)
   jobs, the `scribe-cadence` interval form (`<n>m`/`<n>h`) and its `<n>msg | <interval>`
   OR-combinator, and the `dream-schedule` `<n>d` (days) form plus the anchored

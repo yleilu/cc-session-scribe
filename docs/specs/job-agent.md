@@ -13,7 +13,7 @@ related:
 
 # Spec — Job-agent
 
-> Status: `draft`. Defines the **job-agent contract** — the user's program. The
+> Status: `live`. Defines the **job-agent contract** — the user's program. The
 > [[cc-session-scribe/docs/specs/scribe|scribe]] and
 > [[cc-session-scribe/docs/specs/dream|dream]] specs describe how the framework *works
 > with* a job-agent; this doc defines what one *is*. Governed by
@@ -42,6 +42,17 @@ dream-only, or both). These are the **only** things the framework spawns:
 That is the entire required contract: whichever phase(s) the job participates in, it
 provides that worker. Everything else a job might do is optional — see *Beyond the
 minimum*.
+
+**Proof-of-run sentinel (hard obligation).** A **scribe-worker MUST end its turn with a final
+line `SCRIBE_RESULT: wrote|noop`** — its proof-of-run. The dispatcher reads this off the tmux
+**pane**, so it is dispatch **protocol**, not the job's output files — it does not touch
+output-opacity (the framework still never reads what a job wrote). An **absent** sentinel on a
+done turn is **SUSPECT** → the dispatcher **retries once** → if still absent, the turn is
+**ABORTED** and the units registry is **NOT touched** (so that observation's dream never fires).
+By contrast, the dream-phase line `DREAM_RESULT: wrote|noop` is **optional and non-gating** — a
+logging convention only (the watermark advances on pane-quiescence, never on this line)
+— see [[cc-session-scribe/docs/specs/dream|dream]] for the mechanism and
+[[cc-session-scribe/docs/specs/scribe|scribe]] for the SUSPECT/retry/ABORT detail.
 
 ## Layouts — how workers are packaged
 
@@ -157,8 +168,8 @@ A user may add **extra** keys for their own agents' use; bash ignores them.
 | `cc-session-scribe` | yes | identification — value is the **job name** (and, in multi mode, the namespace) |
 | `dream-schedule` | for the dream phase | when the dream-worker runs (grammar below) |
 | `scribe-cadence` | no | throttle the scribe-worker (grammar below; **default `5msg`**) |
-| `scope` | no | the **dream fan-out grain**. Default (omitted) = **per-project**, derived automatically (bash already routes scribe by project). Set **`global`** for **one cross-project dream run** (aggregate all projects — e.g. to update global config). Scribe is always per-session and **scope-free**; this affects dream only. See Write-scope |
-| `allow-bash` | no | opt the job's workers **out** of the `Bash` clamp (default `false`); see Safety |
+| `scope` | no | the **dream fan-out grain**. Default (omitted) = **per-project**, derived automatically (bash already routes scribe by project). Set **`global`** for **one cross-project dream run** (aggregate all projects — e.g. to update global config). `scope` **never changes scribe keying** — there is always exactly one worker per session × job. At **scribe** time it *does* select the store-subtree grant (`<store>/_global` for `scope: global` vs `<store>/<project>`); at **dream** time it selects the fan-out grain. See Write-scope |
+| `allow-bash` | no | opt the job **out** of the `Bash` clamp (default `false`). `true` lifts the clamp for the **whole job** (both phases; runs `bypassPermissions`); `dream` lifts it for the **dream spawn only** (the scribe worker stays `acceptEdits` + Bash-clamped). No `scribe` value. See Safety |
 | `dirs` | **optional** | **extra** write dirs *beyond the defaults* (the granted `<store>/<project>` subtree — or `<store>/_global` for a global job — plus the `<project-root>` for per-project jobs, which need no declaration). Declared in **each agent file that needs them** and **unioned** across the job; use a `<project>` placeholder for per-project paths. See Write-scope |
 
 - **No `workers` key.** The entry worker(s) are found by the `<name>--scribe` /
@@ -176,15 +187,22 @@ spend less; the framework ships a sane default and the knob, and does **not** po
 spend. One of these forms:
 
 - `<n>msg` — after `n` new transcript messages (USER turns counted since this job's last
-  scribe run). e.g. `5msg`.
+  scribe run). e.g. `5msg`. **This is the only form honored today.**
 - `<n>m` / `<n>h` — at most once per that interval (minutes / hours), measured **since this
-  job's last scribe run** (not a wall-clock bucket). e.g. `30m`, `2h`.
+  job's last scribe run** (not a wall-clock bucket). e.g. `30m`, `2h`. **Specified but not yet
+  honored (M3):** it parses as legal and falls back to the count default until M3 implements
+  time-gating.
 - `<n>msg | <interval>` — fire when **either** is reached, whichever comes first. e.g.
-  `5msg | 30m` → fires at 5 new messages *or* 30 min since the last run.
+  `5msg | 30m` → fires at 5 new messages *or* 30 min since the last run. The OR-interval branch
+  is likewise **specified but not yet honored (M3)** — the count side runs, the interval side
+  falls back to the count default until M3.
 
 `|` (OR) is the only combinator; no other units or forms in v1. **Validation:** `<n>` is a
 positive integer; whitespace around `|` is optional; `job-verify` rejects malformed input
-(bash never silently coerces).
+(bash never silently coerces). The "no silent coercion" promise is kept at **verify time** —
+`job-verify` flags an interval-form cadence as "declared but not yet honored". The runtime
+threshold function stays **silent** (it runs on every Stop, so a WARN there would fire on every
+event for a spec-legal form — wrong place, wrong noise).
 
 ### `dream-schedule` grammar
 
@@ -209,9 +227,9 @@ specs.)
 
 ## Output & write-scope
 
-> Covers the **Output** layout (the component set + filename-guard) and the **Write-scope**
-> grant (default dirs, `dirs`, and *Granting the full allowlist at spawn*) — the names the
-> other specs reference — plus the act/safety guards.
+> Covers the **Output** layout (the component set + the recommended leaf-naming convention) and
+> the **Write-scope** grant (default dirs, `dirs`, and *Granting the full allowlist at spawn*) —
+> the names the other specs reference — plus the act/safety guards.
 
 - **The act is the agent's decision.** What the dream-worker does with its findings —
   create a file, edit specific files, edit a git-tracked location — is up to the job. The
@@ -220,8 +238,10 @@ specs.)
   handling, review-before-live, etc.) is a scribe/dream-spec concern, not part of this
   contract.
 - **The store + default dirs (no per-path rules).** Both **scribe-out** and **dream-out** are
-  the **contract's to build**, each composed from the **closed COMPONENT SET** the framework
-  hands the worker — `<store>`, `<project>`, `<project-root>`, `<date>`, `<session>`, `<job>`.
+  the **contract's to build**, each composed from the **COMPONENT SET** the framework
+  hands the worker — `<store>`, `<project>`, `<project-root>`, `<date>`, `<session>`, `<job>`,
+  and `<now>` (the dispatch time `HH:MM`, **scribe-phase only** — a worker has no wall clock of
+  its own; defined in [[cc-session-scribe/docs/specs/scribe|scribe]]).
   The framework imposes **no layout**: it never resolves, stats, or scans an output path; it
   only grants the **scope** and hands over the components. (`<store>` is the opaque store base, default `~/.cc-session-scribe/store/`.) The **grant** the framework provides is the
   **`<store>/<project>` subtree** (or **`<store>/_global`** for a `scope: global` job) **plus the
@@ -247,17 +267,19 @@ specs.)
   dirtiness source** — the framework **never lists, stats, or scans the store**, and a custom
   location's *contents* are never parsed (see [[cc-session-scribe/docs/specs/overview|overview]]
   → *Runtime state & paths*, and scribe/dream).
-- **The filename-guard (authoritative; `job-verify` enforces).** Though the framework never
-  reads a job's output, the **leaf filename** is the one shape it constrains — to keep scribe
-  and dream from ingesting each other:
-  - a **scribe** leaf **MUST be** `<job>.md` (so the dream phase can locate its own job's
-    scribe output by name);
-  - a **dream-out** leaf **MUST NOT be** `<job>.md` (**anti-self-ingest** — a dream that wrote
-    `<job>.md` would re-consume its own act on the next run);
-  - a `<date>` component **is required** whenever the job has a **dream phase** (so successive
-    dream runs partition cleanly and the windowing stays unambiguous).
-  This guard is stated **authoritatively here**; other specs reference it. `job-verify` rejects
-  a contract that violates any of the three (it inspects the *declared* layout, never the bytes).
+- **The leaf-naming convention (contract-owned; `job-verify` advises).** The framework
+  dictates **nothing** about output location or format — it never forms or checks an output leaf
+  name. But the contract owns a **recommended layout convention** that keeps scribe and dream
+  from ingesting each other; this doc is its SSOT, and other specs reference it:
+  - a **scribe** leaf is conventionally named `<job>.md` (so the dream phase can glob/locate its
+    own job's scribe output by name);
+  - a **dream-out** leaf conventionally is **not** named `<job>.md` (**anti-self-ingest** — so a
+    dream's own output is never re-globbed as fresh scribe input on the next run);
+  - a job with a **dream phase** conventionally includes a `<date>` component (so the dream can
+    window cleanly and successive runs partition without ambiguity).
+  `job-verify` **advises** (warns) on the convention — it does **not** reject. The framework
+  requires none of it: a contract that deviates owns the coherence consequence (it can build a
+  self-ingesting job — the author's own program, the author's own risk, per the Prime directive).
 - **`dirs` is unioned across the job's files (session-wide, not per-agent).** Declare `dirs`
   in **each agent file that needs them** (single mode: the one file); bash scans the job and
   **unions** every `dirs` into one allowlist. Because working dirs are **session-level** and a
@@ -290,25 +312,49 @@ specs.)
     **Safe-write workers run `acceptEdits`** (+ the `--disallowed-tools Bash` clamp);
     **`allow-bash` workers run `bypassPermissions`** (the declared whole-envelope grant —
     see *No `Bash`* below). A worker's mode is inherited by any sub-agent it spawns and
-    cannot be overridden, so the framework selects the mode **per job at the top-level spawn**.
+    cannot be overridden, so the framework selects the mode **per job at the top-level spawn** —
+    and, because `allow-bash` is **per-phase** (`true` = both phases; `dream` = the dream spawn
+    only), the framework makes that selection **per phase**: under `allow-bash: dream` the scribe
+    spawn stays `acceptEdits` + Bash-clamped while only the dream spawn runs `bypassPermissions`.
 - **No `Bash` — clamped at spawn (the core guard).** The framework spawns every worker
   with `--disallowed-tools "Bash"`, which **removes `Bash` from the session regardless of
   the agent file's own `tools:`** (VM-confirmed — a user can't re-enable it by editing the
   file). No `Bash` → no shell, no `tmux`, no way to launch an unrestricted `claude` — the
-  one escape that matters. The framework keeps the spawn tool (`Task`/`Agent`) in the
-  session **iff it is listed in the worker's `tools:`** — and clamps it otherwise, the same
-  way as `Bash`; so **only helper-orchestrating workers (those that list it) keep it.**
-  `job-verify` is a convenience pre-check, not the guard.
-  - *Opt-in:* a job that genuinely needs a shell sets **`allow-bash: true`** in its
-    frontmatter; the spawner then skips the `Bash` clamp for that job. Editing `tools:`
-    alone never works — only this explicit flag does (default off). **This makes the job
-    effectively unconfined** — a shell bypasses *every* structural guard, not just the
-    `Bash` one: it can run `git`/`tmux`/`claude`, **write anywhere regardless of
-    `--add-dir`** (doubly so — `allow-bash` runs the worker in `bypassPermissions`, which by
-    itself ignores `--add-dir`; see V5), and spawn unrestricted processes. So `allow-bash` is the user's
-    deliberate, whole-envelope risk acceptance; `job-verify` flags it **loudly**. (It also
-    lets a shell launch a headless `claude -p`, which breaches the interactive-only
-    **billing** principle — not just write-scope.)
+  one escape that matters. The **spawn tool** (written `Task`/`Agent` — the live name varies by
+  claude version) is governed by two mechanisms that don't overlap: a worker **with an explicit
+  `tools:` list** is already bounded by the **native strict allowlist** (the spawn tool is kept
+  **iff it is listed**, dropped otherwise — no framework action needed); a worker with **no
+  `tools:` list** has the spawn tool **clamped by the framework** (both names, the same way as
+  `Bash`), so a no-list worker can't dispatch a sub-agent. Either way, **only helper-orchestrating
+  workers (those that list the spawn tool) keep it.** `job-verify` is a convenience pre-check,
+  not the guard.
+  - *Opt-in (per-phase):* a job that genuinely needs a shell sets `allow-bash` in its
+    frontmatter; the spawner then skips the `Bash` clamp for the granted phase(s). Editing
+    `tools:` alone never works — only this explicit flag does (default `false`). The values:
+    - `true` — lift the clamp for the **whole job** (both phases; runs `bypassPermissions`).
+      Kept for compatibility and the user's whole-envelope risk acceptance.
+    - `dream` — lift the clamp **only on the dream spawn**; the scribe worker stays
+      `acceptEdits` + Bash-clamped. This is the **narrowest grant** for the common case (a job
+      whose dream phase needs `git`/a shell but whose scribe phase only writes notes), and per
+      the principles' test — *grant the narrowest envelope the work needs* — it is the value a
+      job should prefer over bare `true`.
+    - There is **no `scribe` value** (YAGNI — no plausible job needs a shell in scribe but not
+      dream, and a dangling half-wired value is worse than its absence; add it the day a job
+      needs it).
+
+    **A granted phase is effectively unconfined** — a shell bypasses *every* structural guard,
+    not just the `Bash` one: it can run `git`/`tmux`/`claude`, **write anywhere regardless of
+    `--add-dir`** (doubly so — that spawn runs in `bypassPermissions`, which by itself ignores
+    `--add-dir`; see V5), and spawn unrestricted processes. So `allow-bash` is the user's
+    deliberate risk acceptance for the phase(s) it covers; `job-verify` flags it **loudly**.
+  - *No headless `claude` from a job's shell (normative).* The interactive-only **billing**
+    principle binds the job's shell, not only the framework: **a job must never invoke
+    `claude -p` or the Agent SDK** — that is a **contract obligation**, and `job-verify` flags
+    contract text that calls for it. The reason: `claude -p` / the SDK bills as **API usage**
+    under the new Anthropic pricing (it consumes the capped API/Agent-SDK credit, separate from
+    the subscription) — which is exactly why **tmux is the relay layer driving Claude
+    interactively**. A shell granted by `allow-bash` technically *could* launch one; it must not.
+    (See [[cc-session-scribe/docs/principles|the principles]] → Interactive-only, *Scope*.)
   - *Residual (honest limit) — accepted as out-of-threat-model:* a helper-orchestrating
     worker keeps the spawn tool and can dispatch *any* registered agent — so if some
     unrelated registered agent has `Bash`, that's an indirect path to a shell. The guard's
@@ -346,15 +392,16 @@ doc, an edit, a proposal; a report is one kind of act, not a required separate o
 
 | job | mode | scope | what it does | exercises |
 |---|---|---|---|---|
-| **daily-journal** | single | — (auto per-project) | scribe per-session output; dream **creates** one journal **per project** (in the store) | per-project consolidation; create-new in the store — **no `dirs`**, **no `scope`** (both default) |
-| **doc-updater** | multi | — (auto per-project) | scribe per-session output; dream **modifies** each project's **own docs** (per the project's location/format) | per-project; modify-existing; write **into the project tree** — **no `dirs`**, **no `scope`** (the project dir *is* the default) |
-| **insight-observer** | multi | `global` | scribe per-session output; dream **edits global `~/.claude`** (one cross-project run; user reviews via their git), using a reviewer | global grain (the one `scope: global` fixture); modify-global; multi-agent; **the only fixture that declares `dirs`** (in `dream.md`; sensitive → `job-verify`) |
+| **daily-journal** | single | — (auto per-project) | scribe writes per-session output under the store; dream **creates/appends** one journal **per project** into the project's **own repo** at `<project-root>/daily-journal/<date>.md` (idempotent) | per-project consolidation; create-new in the project tree — **no `dirs`**, **no `scope`** (both default) |
+| **doc-updater** | multi | — (auto per-project) | scribe logs per-session notes under the store; dream writes a **reviewable git patch** at `<store>/<project>/docs/<date>.patch` and **never** edits the project's working tree | per-project; reviewable-patch (not in-place); write **under the store** — **no `dirs`**, **no `scope`** |
+| **insight-observer** | multi | `global` | scribe per-session output; dream stages `~/.claude` changes in a **throwaway git worktree** (reviewed; user reviews via their git), using a reviewer | global grain (the one `scope: global` fixture); modify-global via a reviewed worktree; multi-agent; **the only fixture that declares `dirs`** (in `dream.md`; sensitive → `job-verify`) |
 
 Together they span the grain (auto per-project ×2, `scope: global` ×1), both layouts (single,
-multi+helper), the three acts (create / modify-in-project / modify-global), and three write
-locations (the store, the project's own tree, a global sensitive dir). `allow-bash` **is**
-exercised — doc-updater and insight-observer both set it (and so run `bypassPermissions`).
-Not exercised: single-phase jobs.
+multi+helper), three acts (create-in-project / reviewable-patch / reviewed-worktree-global), and
+three write locations (the project's own tree, the store, a global sensitive dir). `allow-bash`
+**is** exercised — doc-updater and insight-observer both set it (`allow-bash: dream`). Not
+exercised: single-phase jobs. (See [[cc-session-scribe/docs/specs/fixtures|fixtures]] — the SSOT
+for the fixtures' acts and locations.)
 
 ## Resolved decisions & VM-verified facts
 
@@ -400,9 +447,10 @@ Because `--agent` loads the *registered* agent, this resolves the dependent poin
   carries the **COMPONENT SET** for the worker to build its own paths — `<project>` /
   `project_label`, the session `cwd`, `<date>`, `<session>`, and the `<store>` base — **never a
   framework-resolved output path**. For **scribe** the payload adds the transcript diff it
-  computed (framework owns the transcript cursor); for **dream** it adds the watermark
-  `since_epoch` (`committed_through`), after which the **worker** windows its own output files
-  by its own layout (see [[cc-session-scribe/docs/specs/dream|dream]]). The framework never
+  computed (framework owns the transcript cursor) and **`now:` (`<now>`, the dispatch time
+  `HH:MM` — scribe-phase only)**; for **dream** it adds the watermark `since_epoch`
+  (`committed_through`) — **not `<now>`** — after which the **worker** windows its own output
+  files by its own layout (see [[cc-session-scribe/docs/specs/dream|dream]]). The framework never
   resolves an output path nor parses the user-defined output format.
 - **helper spawning (was M3):** the (top-level interactive) worker spawns helpers via the
   **Agent tool, which MUST be listed in its `tools:`** (spike T2/T3 — an explicit `tools:`
