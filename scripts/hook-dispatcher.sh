@@ -15,6 +15,23 @@ SID="$1"; JOB="$2"; WORKER="$3"; PROJECT="$4"; CWD="$5"; MANIFEST="$6"; DISPATCH
 WINDOW="$(ss_window_name "$WORKER" "$SID")"
 SCOPE="$(ss_frontmatter_value "$MANIFEST" scope)"
 SUBTREE="$(ss_scribe_subtree_dir "$PROJECT" "$SCOPE")"
+
+# Per-window TURN LOCK — held across the WHOLE drive (spawn + every paste + the
+# SUSPECT retry + the units touch), released in a trap on any exit. Acquired
+# TRY-ONCE (timeout 0): a second dispatcher for the same window (a Stop firing
+# while a turn is still running on a live worker) finds the LIVE holder, logs
+# DROPPED and exits 0 WITHOUT spawning, driving, or pasting — the running worker is
+# never interrupted mid-turn. Safe because the cursor advanced at dispatch (S5), so
+# a dropped dispatch leaves no gap. A DEAD holder PID (crashed prior dispatcher) is
+# reclaimed by the PID-aware primitive, so a healthy 240s turn is never stolen.
+mkdir -p "$SS_LOCKS_DIR" 2>/dev/null || true
+TURN_LOCK="$SS_LOCKS_DIR/turn-${WINDOW}.lockdir"
+if ! ss_acquire_lock "$TURN_LOCK" 0; then
+  ss_log "dispatch: DROPPED (busy worker) job=$JOB session=$SID window=$WINDOW"
+  exit 0
+fi
+trap 'ss_release_lock "$TURN_LOCK"' EXIT
+
 ss_tmux_ensure_session
 
 if ss_tmux_has_window "$WINDOW"; then
@@ -22,12 +39,24 @@ if ss_tmux_has_window "$WINDOW"; then
 else
   KIND="cold"
   ADD_DIR="$(ss_build_add_dir_args "$SUBTREE" "$CWD" "$MANIFEST")"
-  # no-Bash clamp by default; lifted ONLY by an explicit allow-bash: true opt-in.
+  # Bash clamp for the SCRIBE phase: lifted ONLY when allow-bash is exactly `true`
+  # (the whole-job grant). `allow-bash: dream` lifts the dream spawn only — the
+  # scribe worker stays acceptEdits + Bash-clamped (job-agent.md → allow-bash
+  # per-phase). Any other value (absent/false) clamps.
   if [[ "$(ss_frontmatter_value "$MANIFEST" allow-bash)" == "true" ]]; then
     export SS_DISALLOW_BASH=0
     ss_log "dispatch: allow-bash=true job=$JOB (Bash clamp LIFTED by opt-in)"
   else
     export SS_DISALLOW_BASH=1
+  fi
+  # Spawn-tool clamp: clamp (=1) when the worker's agent file has NO explicit
+  # `tools:` key; leave it (=0) when it does (claude's native strict allowlist
+  # governs the listed case — a helper-orchestrating worker that lists Agent keeps
+  # it). job-agent.md → spawn-tool clamp.
+  if ss_worker_has_tools_key "$WORKER"; then
+    export SS_DISALLOW_SPAWN_TOOL=0
+  else
+    export SS_DISALLOW_SPAWN_TOOL=1
   fi
   # shellcheck disable=SC2086
   "$SCRIPT_DIR/spawn-worker.sh" "$WINDOW" "$WORKER" "$CWD" $ADD_DIR

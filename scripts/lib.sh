@@ -47,7 +47,12 @@ SS_DISPATCHER="${SS_DISPATCHER:-$SS_PLUGIN_ROOT/scripts/hook-dispatcher.sh}"
 SS_CLAUDE_BIN="${SS_CLAUDE_BIN:-$(command -v claude 2>/dev/null || echo "$HOME/.local/bin/claude")}"
 SS_TMP_PREFIX="${SS_TMP_PREFIX:-/tmp/cc-session-scribe-dispatch}"
 
-# Scribe cadence default (5 user messages); the interval form lands in M1.
+# Scribe cadence default (5 user messages). The interval forms (<n>m/<n>h and the
+# OR-interval branch of scribe-cadence) parse as legal but are NOT yet honored at
+# runtime — time-gating is deferred M3 work; until then a cadence falls back to
+# this count default. job-verify (M3) is where the "declared but not yet honored"
+# honesty surfaces; the runtime threshold below stays silent (it runs on every Stop,
+# so a WARN here would fire on every event for a spec-legal form).
 SS_THRESHOLD="${SS_THRESHOLD:-5}"
 
 # Worker-ready detection (M1 driving).
@@ -69,33 +74,91 @@ ss_state_init() {
 }
 
 # --- mkdir-based locking (portable; flock not on macOS by default) ---
-# mkdir <dir> is atomic. Success = lock held. Release = rmdir. Stale lock
-# (older than SS_LOCK_STALE_SECS) is treated as an orphan and reclaimed.
-SS_LOCK_STALE_SECS="${SS_LOCK_STALE_SECS:-60}"
+# mkdir <lockdir> is atomic — success = lock held. The holder writes its PID into
+# `<lockdir>/pid`, so a contender can tell a LIVE holder (long-running turn: a
+# healthy dream cycle runs up to 480s, a scribe turn up to 240s) from a DEAD one
+# (crashed dispatcher) and never STEAL a live lock.
+#
+# Reclaiming a STALE holder is a compare-and-swap, NOT a destroy-then-recreate.
+# Destroy-then-recreate has a fatal TOCTOU: a racer decides "stale" from the pid it
+# read, but the lock can be reclaimed+revived by someone else before the racer acts,
+# so the racer then clobbers a now-LIVE lock → two holders. Instead, takeover is
+# gated by an EXCLUSIVE `mkdir <lockdir>/claim`: only one racer wins the claim, and
+# it RE-VERIFIES staleness under the claim before taking ownership in place. Teardown
+# is `rm -rf` (the dir holds a pid file, so `rmdir` would fail and leak the lock).
+# (SS_LOCK_STALE_SECS is retired — SS_LOCK_REAP_SECS replaces it.)
+SS_LOCK_REAP_SECS="${SS_LOCK_REAP_SECS:-3600}"   # reboot / PID-reuse age ceiling. NOTE: `find
+# -mmin` is minute-granular (the code uses SS_LOCK_REAP_SECS/60), so keep any override >=120s —
+# a sub-120s value truncates toward 0 minutes and would reclaim near-fresh (live) locks.
 SS_LOCK_TIMEOUT_SECS="${SS_LOCK_TIMEOUT_SECS:-30}"
 
-# ss_acquire_lock <lockdir> [<timeout-secs>] -> 0 held, 1 timeout
+# ss_acquire_lock <lockdir> [<timeout-secs>] -> 0 held, 1 timeout/contended.
+#   timeout 0 = TRY-ONCE (no blocking): return 0 if acquired/took-over, else 1
+#   immediately on a LIVE holder. Used by the busy-drop turn lock and the GLOCK.
 ss_acquire_lock() {
   local lockdir="$1"
   local timeout="${2:-$SS_LOCK_TIMEOUT_SECS}"
   local deadline=$(( $(date +%s) + timeout ))
-  while (( $(date +%s) < deadline )); do
-    if mkdir "$lockdir" 2>/dev/null; then
+  while :; do
+    if mkdir "$lockdir" 2>/dev/null; then           # fresh — mkdir is exclusive
+      printf '%s\n' "$$" > "$lockdir/pid" 2>/dev/null || true
       return 0
     fi
-    if [[ -d "$lockdir" ]] && \
-       [[ -n "$(find "$lockdir" -maxdepth 0 -mmin "+$((SS_LOCK_STALE_SECS / 60))" 2>/dev/null)" ]]; then
-      rmdir "$lockdir" 2>/dev/null || true
-      continue
+    if ss_lock_try_takeover "$lockdir"; then         # exists — take over iff stale
+      return 0
     fi
+    (( timeout == 0 )) && return 1  # try-once: live holder → give up immediately
+    (( $(date +%s) >= deadline )) && return 1
     sleep 0.05
   done
+}
+
+# ss_lock_is_stale <lockdir> -> 0 stale (reclaimable), 1 live. Stale iff: holder PID
+# dead; OR pid file missing AND dir older than ~1min (don't race a holder mid-init);
+# OR dir older than the REAP ceiling (covers a reused PID after reboot).
+ss_lock_is_stale() {
+  local lockdir="$1" pid
+  pid="$(cat "$lockdir/pid" 2>/dev/null || true)"
+  if [[ "$pid" =~ ^[0-9]+$ ]]; then
+    if kill -0 "$pid" 2>/dev/null; then
+      [[ -n "$(find "$lockdir" -maxdepth 0 -mmin "+$((SS_LOCK_REAP_SECS / 60))" 2>/dev/null)" ]] && return 0
+      return 1                                        # live holder
+    fi
+    return 0                                          # pid dead → stale
+  fi
+  [[ -n "$(find "$lockdir" -maxdepth 0 -mmin +1 2>/dev/null)" ]] && return 0
+  return 1                                            # pidless but fresh → holder mid-init
+}
+
+# ss_lock_try_takeover <lockdir> -> 0 if WE now own a stale lock, 1 otherwise.
+# Serialized by the exclusive claim subdir; re-verifies staleness under the claim so
+# a holder that revived between the pre-check and the claim is never clobbered.
+ss_lock_try_takeover() {
+  local lockdir="$1"
+  ss_lock_is_stale "$lockdir" || return 1             # cheap pre-check (skip live locks)
+  # EXCLUSIVE takeover gate. A legitimate claim lives microseconds (no blocking call
+  # between mkdir and rmdir below). If mkdir fails, a claim older than ~1min is a
+  # crash-leak — a process SIGKILLed/power-lost mid-takeover — which would otherwise
+  # wedge reclaim of this lock FOREVER (the gate never reopens). Reap it so the next
+  # attempt can take over. This is the ONLY backstop for the GLOCK, which recycle.sh's
+  # sweep deliberately excludes; for per-key locks it also beats recycle's 60min cadence.
+  if ! mkdir "$lockdir/claim" 2>/dev/null; then
+    [[ -n "$(find "$lockdir/claim" -maxdepth 0 -mmin +1 2>/dev/null)" ]] && rm -rf "$lockdir/claim" 2>/dev/null
+    return 1
+  fi
+  if ss_lock_is_stale "$lockdir"; then                # re-check under the claim (TOCTOU close)
+    printf '%s\n' "$$" > "$lockdir/pid" 2>/dev/null || true
+    rmdir "$lockdir/claim" 2>/dev/null || true
+    return 0
+  fi
+  rmdir "$lockdir/claim" 2>/dev/null || true          # revived under us — not ours
   return 1
 }
 
-# ss_release_lock <lockdir>
+# ss_release_lock <lockdir> — rm -rf (NOT rmdir): the dir now holds a pid file, so
+# rmdir would fail on the non-empty dir and silently leak the lock.
 ss_release_lock() {
-  rmdir "$1" 2>/dev/null || true
+  rm -rf "$1" 2>/dev/null || true
 }
 
 # ss_flock <key> <cmd>... — per-key lock for the duration of the command.
@@ -249,7 +312,7 @@ SS_DIFF_CAP="${SS_DIFF_CAP:-4000}"
 # quiescence, start-gate) have been validated against. spawn-worker logs the running
 # version per cold spawn and WARNS on drift, so a silent claude auto-update that could
 # regress driving is visible in the log instead of failing mysteriously.
-SS_CLAUDE_VERSIONS_OK="${SS_CLAUDE_VERSIONS_OK:-2.1.145 2.1.161 2.1.170 2.1.173}"
+SS_CLAUDE_VERSIONS_OK="${SS_CLAUDE_VERSIONS_OK:-2.1.145 2.1.161 2.1.170 2.1.173 2.1.153}"
 
 # ss_tmux_wait_for <window> <pattern> [<timeout>] — generic pane-pattern wait.
 ss_tmux_wait_for() {
@@ -457,9 +520,37 @@ ss_dream_worker() {
   if [[ "$mode" == "multi" ]]; then printf '%s--dream' "$job"; else printf '%s' "$job"; fi
 }
 
+# ss_worker_has_tools_key <worker-name> -> 0 if the worker's agent file declares an
+# explicit `tools:` frontmatter key, 1 otherwise. Drives the spawn-tool clamp
+# decision in the caller (job-agent.md → spawn-tool clamp): a worker WITH a tools:
+# list is bounded by claude's native strict allowlist (the spawn tool is kept iff
+# listed) and must NOT be framework-clamped — else a helper-orchestrating worker
+# like insight-observer's dream (which lists Agent) would break. A worker with NO
+# tools: list gets the spawn tool clamped (Task/Agent) so it can't dispatch a
+# sub-agent. The file is resolved by `name:` via ss_agent_registered (single-mode
+# worker = the job file; multi-mode role = <job>--scribe.md / <job>--dream.md).
+ss_worker_has_tools_key() {
+  local worker="$1" file
+  file="$(ss_agent_registered "$worker")"
+  [[ -n "$file" ]] || return 1
+  # Test for the KEY's PRESENCE, not a non-empty value — a YAML block-list
+  #   tools:
+  #     - Agent
+  # leaves the `tools:` line itself empty, so a value test would miss it and
+  # wrongly clamp a worker that DOES list the spawn tool. Match the key line in
+  # the first frontmatter block, regardless of inline `[..]` or block form.
+  awk '
+    /^---[[:space:]]*$/ { c++; if (c>=2) exit; next }
+    c==1 && /^[[:space:]]*tools[[:space:]]*:/ { found=1; exit }
+    END { exit(found ? 0 : 1) }
+  ' "$file" 2>/dev/null
+}
+
 # --- watermarks TSV: unit \t job \t committed_through \t last_run_ts \t status ---
-# Wrap in ss_flock "watermarks". committed_through is an epoch; the cold dream
-# trigger compares it to the store subtree's newest file mtime (decision S6).
+# Wrap in ss_flock "watermarks". committed_through is the epoch FRONTIER — the max
+# last_wrote_ts the dream has consumed for this (unit, job). The due-check is the
+# UNITS registry (ss_units_dirty: last_wrote_ts > committed_through), NOT a store
+# mtime scan — the framework never lists or stats the store.
 ss_wm_get() {
   local unit="$1" job="$2"
   [[ -f "$SS_WATERMARKS" ]] || { echo 0; return; }
@@ -530,8 +621,9 @@ ss_job_cadence_threshold() {
 # (spec: job-agent.md -> Output & write-scope; overview.md store row.)
 # ss_scribe_subtree_dir <project> <scope> — the store SUBTREE the framework grants
 # by default at spawn: <store>/<project> per-project, or <store>/_global for a
-# scope: global job. The framework forms only this prefix; the contract owns the
-# <date>/<session>/<job>.md leaf within it.
+# scope: global job. The framework forms ONLY this prefix; everything below it —
+# including the recommended <date>/<session>/<job>.md leaf — is the contract's own
+# CONVENTION (the framework never forms or checks a leaf name).
 ss_scribe_subtree_dir() {
   local project="$1" scope="$2"
   if [[ "$scope" == "global" ]]; then printf '%s/_global' "$SS_STORE"

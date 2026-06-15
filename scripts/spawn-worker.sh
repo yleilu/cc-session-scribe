@@ -21,14 +21,29 @@ ss_tmux_ensure_session
 #   default (no opt-in) — acceptEdits auto-approves in-scope file edits, and Bash
 #     is clamped OFF entirely (--disallowed-tools Bash) so no Bash-command prompt
 #     can arise; an out-of-allowlist file write still prompts and the driver denies.
-#   allow-bash: true — the user's explicit trusted-shell grant. acceptEdits does
-#     NOT auto-approve Bash (each command hits a safety prompt the driver would
-#     deny), so run in bypassPermissions: in-scope git/Bash never stalls. --add-dir
-#     still scopes the workspace; the job's SAFE-MODE + the host sandbox bound the rest.
+#     Under acceptEdits, --add-dir IS the write boundary (V5).
+#   allow-bash (true/dream phase) — the user's explicit trusted-shell grant.
+#     acceptEdits does NOT auto-approve Bash (each command hits a safety prompt the
+#     driver would deny), so run in bypassPermissions: in-scope git/Bash never
+#     stalls. NOTE: under bypassPermissions, --add-dir does NOT bound writes
+#     (verified 2026-06-03 — a bypass worker wrote outside every granted dir; V5).
+#     So a bypass worker is unconfined by --add-dir; the contract's own SAFE-MODE
+#     discipline is the only bound — there is no framework write sandbox here.
+#
+# Spawn-tool clamp (job-agent.md → spawn-tool clamp): when SS_DISALLOW_SPAWN_TOOL=1
+# (the caller found the worker has NO explicit `tools:` key) disallow the sub-agent
+# spawn tool too. The live tool name varies by claude version (Task vs Agent), so
+# disallow BOTH names — naming only one would no-op on a build using the other. A
+# worker WITH a tools: list is governed by claude's native strict allowlist and is
+# NOT clamped here (so a helper-orchestrating worker that lists Agent keeps it).
 if [[ "${SS_DISALLOW_BASH:-1}" == "0" ]]; then
   PERM="bypassPermissions"; CLAMP=""
 else
   PERM="acceptEdits"; CLAMP="--disallowed-tools Bash"
+fi
+if [[ "${SS_DISALLOW_SPAWN_TOOL:-0}" == "1" ]]; then
+  if [[ -n "$CLAMP" ]]; then CLAMP="$CLAMP Task Agent"
+  else CLAMP="--disallowed-tools Task Agent"; fi
 fi
 CMD="CC_SESSION_SCRIBE_WORKER=1 '$SS_CLAUDE_BIN' --agent '$WORKER' --permission-mode $PERM $ADD_DIR_ARGS $CLAMP"
 

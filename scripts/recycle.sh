@@ -43,8 +43,12 @@ if [[ -f "$SS_UNITS" ]]; then
   ' "$WM_FILE" "$SS_UNITS" > "$tmp" && mv "$tmp" "$SS_UNITS"
 fi
 
-# 3. Sweep stale locks and dispatch temp files.
-find "$SS_LOCKS_DIR" -maxdepth 1 -type d -name '*.lockdir' -mmin +60 -exec rmdir {} \; 2>/dev/null || true
+# 3. Sweep stale locks and dispatch temp files. Lockdirs now hold a `pid` file, so
+#    sweep with `rm -rf` (NOT rmdir, which fails on the non-empty dir and silently
+#    no-ops). This sweeps only $SS_LOCKS_DIR (per-key locks); the dream GLOCK lives
+#    at $SS_STATE_DIR/dream.lockdir, one level ABOVE this dir, and is NOT swept here
+#    (it is reclaimed by the PID-aware lock primitive, not by age).
+find "$SS_LOCKS_DIR" -maxdepth 1 -type d -name '*.lockdir' -mmin +60 -exec rm -rf {} \; 2>/dev/null || true
 find "$(dirname "$SS_TMP_PREFIX")" -maxdepth 1 -name "$(basename "$SS_TMP_PREFIX")*" -mmin +120 -delete 2>/dev/null || true
 
 ss_log "recycle: done"

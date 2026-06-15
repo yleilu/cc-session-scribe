@@ -14,8 +14,12 @@ SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 source "$SCRIPT_DIR/lib.sh"
 ss_state_init
 
+# Global lock — TRY-ONCE (timeout 0): a tick skips IMMEDIATELY when a cycle is live
+# (its holder PID answers kill -0). A crashed prior cycle's lock (dead PID) is
+# reclaimed by the PID-aware primitive, so a stale lock never wedges the schedule.
+# recycle.sh does NOT sweep this lock — it lives one level ABOVE $SS_LOCKS_DIR.
 GLOCK="$SS_STATE_DIR/dream.lockdir"
-if ! ss_acquire_lock "$GLOCK" 5; then
+if ! ss_acquire_lock "$GLOCK" 0; then
   ss_log "dream: a cycle is already running; skip"
   exit 0
 fi
@@ -30,8 +34,9 @@ ss_tmux_ensure_session
 # carries only the job NAME; ss_list_jobs maps name → mode + manifest path so we
 # can resolve the dream worker, scope, allow-bash and declared dirs.
 # Buffer ss_list_jobs ONCE and read it via a here-string: piping it into an
-# `awk … exit` SIGPIPEs the producer mid-stream, and with pipefail + the set -e
-# inherited from lib.sh that aborts the whole cycle on the first dirty unit.
+# `awk … exit` SIGPIPEs the producer mid-stream, which under `pipefail` (this
+# script runs `set -uo pipefail`, no `-e`) surfaces a broken-pipe failure on the
+# first dirty unit. Buffer once and read via here-string to avoid it.
 SS_JOBS_BUF="$(ss_list_jobs)"
 JOB_MODE()     { awk -F'\t' -v j="$1" '$1==j {print $2; exit}' <<< "$SS_JOBS_BUF"; }
 JOB_MANIFEST() { awk -F'\t' -v j="$1" '$1==j {print $3; exit}' <<< "$SS_JOBS_BUF"; }
@@ -42,6 +47,13 @@ JOB_MANIFEST() { awk -F'\t' -v j="$1" '$1==j {print $3; exit}' <<< "$SS_JOBS_BUF
 while IFS=$'\t' read -r UNIT JOB CWD PROJECT_LABEL FRONTIER; do
   [[ -z "$UNIT" || -z "$JOB" ]] && continue
   [[ -n "$ONLY_JOB" && "$JOB" != "$ONLY_JOB" ]] && continue
+
+  # Heartbeat the GLOCK: refresh its mtime each unit so a long backlog cycle (many
+  # units × up to SS_DREAM_TURN_TIMEOUT each) never ages past SS_LOCK_REAP_SECS and
+  # gets reclaimed by a concurrent tick. The REAP ceiling then only fires on a
+  # genuinely stuck/dead holder (no progress for the whole ceiling), not a healthy
+  # long run. PID-liveness still gives fast reclaim for the common crash case.
+  touch "$GLOCK" 2>/dev/null || true
 
   MODE="$(JOB_MODE "$JOB")"
   MANIFEST="$(JOB_MANIFEST "$JOB")"
@@ -79,10 +91,22 @@ while IFS=$'\t' read -r UNIT JOB CWD PROJECT_LABEL FRONTIER; do
 
   ss_flock watermarks ss_wm_set "$UNIT" "$JOB" "$WM" "$NOW_ISO" "running"
 
-  if [[ "$(ss_frontmatter_value "$MANIFEST" allow-bash)" == "true" ]]; then
-    export SS_DISALLOW_BASH=0; ss_log "dream: allow-bash=true job=$JOB (clamp lifted)"
+  # Bash clamp for the DREAM phase: lifted when allow-bash is `true` (whole job) OR
+  # `dream` (the dream spawn only). Any other value (absent/false) clamps.
+  # (job-agent.md → allow-bash per-phase.)
+  AB="$(ss_frontmatter_value "$MANIFEST" allow-bash)"
+  if [[ "$AB" == "true" || "$AB" == "dream" ]]; then
+    export SS_DISALLOW_BASH=0; ss_log "dream: allow-bash=$AB job=$JOB (clamp lifted)"
   else
     export SS_DISALLOW_BASH=1
+  fi
+  # Spawn-tool clamp: clamp (=1) when the dream worker has NO explicit `tools:` key;
+  # leave it (=0) when it does (native strict allowlist governs — e.g.
+  # insight-observer--dream lists Agent to orchestrate its reviewer).
+  if ss_worker_has_tools_key "$WORKER"; then
+    export SS_DISALLOW_SPAWN_TOOL=0
+  else
+    export SS_DISALLOW_SPAWN_TOOL=1
   fi
   # shellcheck disable=SC2086
   "$SCRIPT_DIR/spawn-worker.sh" "$WINDOW" "$WORKER" "$PROJ_CWD" $ADD_DIR
@@ -100,6 +124,18 @@ while IFS=$'\t' read -r UNIT JOB CWD PROJECT_LABEL FRONTIER; do
   OK=0
   ss_tmux_run_turn "$WINDOW" "$SIG" "$SS_DREAM_TURN_TIMEOUT" && OK=1
   rm -f "$SIG"
+
+  # DREAM_RESULT sentinel — LOGGING ONLY, never gates the watermark (advance stays
+  # on pane-quiescence for crash-safety). Capture it from the pane BEFORE the
+  # kill-window below (same ordering as the scribe SCRIBE_RESULT grep); a dream
+  # worker that emits the convention has it read, otherwise we log "absent". Absence
+  # is logged, never retried (unlike scribe). Lenient grep; last match.
+  DRESULT="$(ss_tmux_capture "$WINDOW" | grep -oE 'DREAM_RESULT[: =]+(wrote|noop)' | tail -1)"
+  if [[ -n "$DRESULT" ]]; then
+    ss_log "dream: DREAM_RESULT job=$JOB unit=$UNIT ($DRESULT)"
+  else
+    ss_log "dream: DREAM_RESULT job=$JOB unit=$UNIT (absent)"
+  fi
 
   if (( OK == 1 )); then
     # Advance the watermark to the frontier ONLY on success → clears dirtiness
