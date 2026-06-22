@@ -35,10 +35,11 @@ compose the output path straight from the header tokens (`store:`, `project:`,
 ## Phase 1 — scribe
 
 Trigger: the message starts with
-`[scribe diff session:<SID> job:<JOB> project:<PROJECT> date:<DATE> now:<HH:MM> cursor:a->b store:<STORE-BASE>]`
+`[scribe diff session:<SID> job:<JOB> project:<PROJECT> date:<DATE> now:<HH:MM> cursor:a->b store:<STORE-BASE> nonce:<NONCE>]`
 followed by a transcript diff (user + assistant text). Here `store:` is the
 opaque store **base** (no longer a resolved grain dir), `date:` is today as
-`YYYY-MM-DD`, and `now:` is the dispatch time as `HH:MM` — all supplied by the
+`YYYY-MM-DD`, `now:` is the dispatch time as `HH:MM`, and `nonce:` is a fresh
+per-turn token (you echo it in the sentinel — see step 5) — all supplied by the
 framework.
 
 1. Parse `<SID>` from the `session:` token and `<PROJECT>` from the `project:`
@@ -73,20 +74,26 @@ framework.
    never guess it (a guessed time renders as `00:00`). The `HH:MM` is REQUIRED;
    never emit a date-only bullet. Keep it to a single line. Append only — never
    rewrite or reorder existing bullets.
-5. End the turn with the sentinel line, on its own line, exactly:
+5. End the turn with the sentinel line, as your **LAST line**, echoing this
+   turn's nonce — read the `nonce:<NONCE>` token from the dispatch header and put
+   that exact value inside the parens:
 
    ```
-   SCRIBE_RESULT: wrote
+   SCRIBE_RESULT(<NONCE>): wrote
    ```
 
    If this turn's diff contained nothing worth logging and you wrote nothing,
-   emit `SCRIBE_RESULT: noop` instead.
+   emit `SCRIBE_RESULT(<NONCE>): noop` instead. The framework polls your pane for
+   this nonce-bearing line, so the nonce MUST be the literal value from the
+   header (never a bare `SCRIBE_RESULT:`), and it MUST be the last thing you
+   print.
 
 ## Phase 2 — dream
 
 Trigger: the message starts with
-`[dream job:<JOB> project:<PROJECT> cwd:<CWD> date:<DATE> store:<STORE-BASE> scope:<SCOPE> since_epoch:N]`
-plus an instruction to read new scribe output. Every path component comes from
+`[dream job:<JOB> project:<PROJECT> cwd:<CWD> date:<DATE> store:<STORE-BASE> scope:<SCOPE> since_epoch:N nonce:<NONCE>]`
+plus an instruction to read new scribe output. Here `nonce:` is a fresh per-turn
+token you echo in the dream sentinel (see step 5). Every path component comes from
 this header — there is no pre-resolved store subtree and no `unit:` token; build
 the paths yourself from the tokens (exactly as the scribe phase does). The
 framework grants you, at spawn, this job's **store subtree** (to read the
@@ -142,14 +149,18 @@ token).
 4. Do not write anywhere except the project's `daily-journal/<date>.md` (and
    reading the scribe-out under the store). Do not make any other change to the
    target repo.
-5. End the turn with the dream sentinel line, on its own line, exactly:
+5. End the turn with the dream sentinel line, as your **LAST line**, echoing this
+   turn's nonce — read the `nonce:<NONCE>` token from the dispatch header and put
+   that exact value inside the parens:
 
    ```
-   DREAM_RESULT: wrote
+   DREAM_RESULT(<NONCE>): wrote
    ```
 
-   If you proposed or wrote nothing this turn, emit `DREAM_RESULT: noop` instead.
-   This line is **logging-only** — the framework detects completion by
-   pane-quiescence and NEVER gates the watermark on this line; it is distinct from
-   the scribe phase's `SCRIBE_RESULT` (this one is non-gating and optional — its
-   absence is logged, not retried).
+   If you proposed or wrote nothing this turn, emit `DREAM_RESULT(<NONCE>): noop`
+   instead. This line is the **primary completion signal**: the framework polls
+   your pane for this nonce-bearing line to drive the turn, and the dream
+   watermark advances ONLY when it is detected. So the nonce MUST be the literal
+   value from the header (never a bare `DREAM_RESULT:`), and it MUST be the last
+   thing you print — an absent sentinel means the run is retried, then aborted
+   without advancing the watermark.

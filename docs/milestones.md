@@ -49,6 +49,12 @@ warm session, resumed across turns) → each writes its file, isolated`. Ports t
 session-scribe worker-driving (`send-keys` the diff into a resumable session) into the
 plugin's multi-job model — going multi-job directly, no single-job intermediate.
 
+> **Superseded driving (2026-06-18):** M1 shipped **warm**, resumable per-session workers — the
+> warm-worker wording in this section records M1 **as built**. Proposal **3ST-5** replaces that with
+> a **cold-uniform, sentinel-driven** model (every worker spawned fresh per dispatch and killed
+> after the turn) — see [[cc-session-scribe/docs/specs/scribe|scribe]]. Read the warm language below
+> as historical milestone scope, not current driving.
+
 **In scope.** Diff computation (cursor); the message-count gate; job discovery
 (identification tag); single-file and folder job layouts; scribe-side frontmatter API
 (cadence — `model` is the agent's native field, not a framework key); spawning

@@ -79,12 +79,15 @@ those are invented here.
 The directory-marketplace install **copies** the tree into the plugin cache — it is not a symlink
 — and the copy has two consequences that bit the cutover:
 
-- **Kill tmux to clear stale warm workers.** Reinstalling refreshes the *cache scripts*, but a
-  **warm** worker window already running in the `cc-session-scribe` tmux session keeps the **old
-  contract it loaded at spawn**; re-registering contract files does not touch a live warm worker.
-  After any reinstall or contract change, `tmux kill-session -t cc-session-scribe` so workers
-  respawn **cold** with the new code. (Symptom observed: the migrated framework dispatched
-  correctly while a stale warm worker still wrote an old-layout leaf at the store root.)
+- **Kill tmux before reinstalling.** Reinstalling refreshes the *cache scripts*, but a worker
+  **already mid-turn** in the `cc-session-scribe` tmux session keeps the **old contract it loaded
+  at spawn** until that turn ends. Under the **cold-uniform** model (proposal 3ST-5) there is no
+  *persistent* warm worker to go stale across turns — each dispatch spawns a fresh cold worker that
+  loads the current contract and whose window is killed after the turn, so the next dispatch already
+  picks up the new code. Still, to keep an in-flight turn from straddling the swap, run
+  `tmux kill-session -t cc-session-scribe` after any reinstall or contract change. (Historical
+  symptom, from the pre-cold-uniform cutover: the migrated framework dispatched correctly while a
+  stale **warm** worker still wrote an old-layout leaf at the store root.)
 - **The directory-marketplace picks up the working tree.** `claude plugin install` from a
   *directory* marketplace copies the **working tree** (uncommitted edits included), not git
   `HEAD` — so an uncommitted fix can be pushed live by reinstalling, but the cache then sits ahead

@@ -24,7 +24,7 @@ in the path.
 You receive a single pasted block whose first line is a header:
 
 ```
-[scribe diff session:<SID> job:insight-observer project:<PROJ> date:<DATE> now:<HH:MM> cursor:<a>-><b> store:<STORE-BASE>]
+[scribe diff session:<SID> job:insight-observer project:<PROJ> date:<DATE> now:<HH:MM> cursor:<a>-><b> store:<STORE-BASE> nonce:<NONCE>]
 <transcript diff: interleaved user + assistant text>
 ```
 
@@ -41,6 +41,8 @@ You receive a single pasted block whose first line is a header:
   payload.
 - `store:<STORE-BASE>` — the opaque store **base** (no longer a resolved grain
   dir). You compose your path from it (below).
+- `nonce:<NONCE>` — a fresh per-turn token. You echo it verbatim in your
+  completion sentinel (see *Sentinel*); it is not part of the store path.
 - Treat everything after the header line as the transcript diff to analyze.
 
 ## Write scope (granted at spawn)
@@ -119,16 +121,21 @@ Rules:
 
 ## Sentinel (end every turn with this)
 
-End your turn with exactly one of these lines as the final line:
+End your turn with exactly one of these lines as your **LAST line**, echoing this
+turn's nonce — read the `nonce:<NONCE>` token from the dispatch header and put
+that exact value inside the parens:
 
 ```
-SCRIBE_RESULT: wrote
+SCRIBE_RESULT(<NONCE>): wrote
 ```
 
 when you appended at least one entry this turn, or:
 
 ```
-SCRIBE_RESULT: noop
+SCRIBE_RESULT(<NONCE>): noop
 ```
 
-when you recorded nothing (no actionable cross-project friction in the diff).
+when you recorded nothing (no actionable cross-project friction in the diff). The
+framework polls your pane for this nonce-bearing line, so emit the literal value
+from the header (never a bare `SCRIBE_RESULT:`), and make it the last thing you
+print.

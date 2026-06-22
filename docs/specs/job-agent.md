@@ -43,15 +43,39 @@ That is the entire required contract: whichever phase(s) the job participates in
 provides that worker. Everything else a job might do is optional — see *Beyond the
 minimum*.
 
-**Proof-of-run sentinel (hard obligation).** A **scribe-worker MUST end its turn with a final
-line `SCRIBE_RESULT: wrote|noop`** — its proof-of-run. The dispatcher reads this off the tmux
-**pane**, so it is dispatch **protocol**, not the job's output files — it does not touch
-output-opacity (the framework still never reads what a job wrote). An **absent** sentinel on a
-done turn is **SUSPECT** → the dispatcher **retries once** → if still absent, the turn is
-**ABORTED** and the units registry is **NOT touched** (so that observation's dream never fires).
-By contrast, the dream-phase line `DREAM_RESULT: wrote|noop` is **optional and non-gating** — a
-logging convention only (the watermark advances on pane-quiescence, never on this line)
-— see [[cc-session-scribe/docs/specs/dream|dream]] for the mechanism and
+**Completion sentinel (hard obligation — the signal the framework waits on).** A worker MUST end
+its turn with a final line carrying its phase's **completion sentinel**, **echoing the per-turn
+nonce** the framework put in the dispatch header — `SCRIBE_RESULT(<nonce>): wrote|noop` for the
+scribe phase, `DREAM_RESULT(<nonce>): wrote|noop` for the dream phase — and it MUST be the worker's
+**LAST line**. This sentinel **IS completion**: the framework drives a turn by pasting the dispatch
+and then **polling the worker's tmux pane for that nonce-bearing line**, denying any off-script
+permission prompt meanwhile, up to the turn timeout. There is no other completion signal — the
+framework reads this control-plane line off the **pane**, so it is dispatch **protocol**, not the
+job's output files, and does not touch output-opacity (the framework still never reads what a job
+wrote). An **absent** sentinel within the timeout means the turn did not complete → the framework
+**retries once** → if still absent, the turn is **ABORTED** and the relevant progress state is
+**NOT advanced**.
+
+- **Why the nonce (echo this turn's, not a bare token).** The framework polls for the
+  **nonce-bearing** line, never a bare `SCRIBE_RESULT`/`DREAM_RESULT`. The scribe dispatch is
+  `header + the observed transcript diff` pasted onto the pane, so if the observed session itself
+  contains a literal `SCRIBE_RESULT: wrote|noop` — most acutely when observing a **cc-session-scribe
+  dev session** — a bare-token poll would **false-complete the turn before the worker runs**. A
+  fresh random per-turn nonce cannot appear in the pasted dispatch/diff, in a **prior turn's** pane
+  text, or (practically) in mid-turn narration, so only the worker's real, this-turn sentinel
+  matches and the turn can never false-complete. The worker MUST therefore lift the exact
+  `nonce:<value>` from the dispatch header it was given and emit it inside the sentinel's parens.
+
+- **Scribe** (`SCRIBE_RESULT(<nonce>)`): an absent sentinel is SUSPECT → retry once → ABORTED leaves
+  the **units registry untouched** (so that observation's dream never fires).
+- **Dream** (`DREAM_RESULT(<nonce>)`): a dream-worker **MUST** emit it, because it now **gates the
+  dream watermark** — the watermark advances **only** when `DREAM_RESULT(<nonce>)` is detected
+  (success). Absent
+  within the timeout → ABORTED → the watermark is **NOT advanced**, so the dream is treated as
+  not-completed and is **re-dispatched next cycle**. (This makes advance-only-on-success and
+  crash-safety strict: a crashed worker can no longer false-advance.)
+
+See [[cc-session-scribe/docs/specs/dream|dream]] for the watermark-gating mechanism and
 [[cc-session-scribe/docs/specs/scribe|scribe]] for the SUSPECT/retry/ABORT detail.
 
 ## Layouts — how workers are packaged

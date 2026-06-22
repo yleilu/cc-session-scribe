@@ -126,13 +126,13 @@ Dream: read this project's session scribe-out new since the watermark; append/ov
 ```
 
 **Scribe trace.** Session Stop → `hook.sh` (marker absent) → dispatcher computes the diff,
-gate passes at ≥5 msgs → warm `daily-journal` worker for *(this session, daily-journal)*,
+gate passes at ≥5 msgs → a **cold** `daily-journal` worker (fresh per dispatch) for *(this session, daily-journal)*,
 handed the component set (`<store>`, `<project>`, `<project-root>`, `<date>`, `<session>`,
 `<job>`) and granted the **`<store>/<project>` subtree** + the **project-root** (default; no extra
 `dirs`) → the contract writes its scribe-out
 `<store>/<project>/<date>/<session>/daily-journal.md` (inside the granted store subtree). On its `wrote` signal the
 dispatcher touches the **units registry** (sets `last_wrote_ts` for unit = this session's cwd).
-Subsequent turns resume the warm session, `send-keys` the new diff.
+Each subsequent qualifying Stop spawns a **fresh cold** worker, `send-keys` the new diff, then kills the window after the turn.
 
 **Dream trace.** 02:00 tick → due-check against the **units registry**: for **each unit** whose
 `last_wrote_ts` exceeds its `committed_through` (auto per-project — each per-project session cwd

@@ -64,6 +64,22 @@ the documented fallback if Phase 0 says cold-start is too costly.
 during Phase 1; if a reviewer reads the sentinel dependency as an output-opacity
 concern, surface it before proceeding — do not engineer around it.)
 
+## Design update (2026-06-18) — the nonce is load-bearing (not a fallback)
+
+Phase-2 prep found that **pure sentinel-primary matching is racy even with cold
+workers**: the scribe dispatch is `header + the observed transcript diff`
+(`hook.sh:50-57`), so a diff that contains a literal `SCRIBE_RESULT: wrote|noop`
+(acutely, a scribe worker observing a **cc-session-scribe** session) false-completes
+the turn *before the worker runs*. Cold panes fix only the **stale-prior-turn** match,
+not this echoed-dispatch match (nor mid-turn narration). **Decision (Sponsor-approved):
+adopt the per-turn nonce** — `hook.sh` / `dream-trigger.sh` mint a fresh `nonce:<value>`
+into the dispatch header, the contract echoes `SENTINEL(<nonce>): wrote|noop`, and the
+driver polls for the **nonce-bearing** line. This is a **correctness requirement**, not
+the cold-start fallback the `[fallback]` tags elsewhere in this plan refer to (those are
+the separate warm-lifecycle alternative, which we are **not** taking). The Phase-1 spec
+addendum encoding the nonce is **done**; Phase 2 below is updated (note `hook.sh` joins
+scope).
+
 ---
 
 ## Phase 0 — Cold-start spike (verify-FIRST gate)
@@ -86,6 +102,26 @@ backgrounded, ≥5-message-gated scribe dispatch is acceptable?
 > Everything below assumes the **cold-uniform** outcome. Deltas for the warm+nonce
 > fallback are flagged inline as **[fallback]**.
 
+### Phase 0 results — VM spike, 2026-06-18 → **GO: cold-uniform** (Sponsor-approved)
+
+Measured on the OCI VM (aarch64, 4 cores / 23 GiB; claude 2.1.169→2.1.170 mid-run).
+
+- **Cold spawn → ready (the cold penalty):** p95 **~0.85s** single (median 0.74s),
+  **~1.0s** at 3-way concurrency — no meaningful degradation on the 4-core box.
+  With the framework's deliberate 2s post-ready settle, effective cold spin-up
+  ≈ **3s** (~1% of `SS_SCRIBE_TURN_TIMEOUT`=240).
+- **Cold turn → `SCRIBE_RESULT`:** **not measured** — the VM's claude OAuth token
+  had expired (~2026-06-15) → 401 on every turn; needs an interactive `/login`.
+  This is an environment gap, **not** a cold-start finding.
+- **Decision:** **GO cold-uniform.** Cold-vs-warm differ *only* in spawn→ready,
+  measured at ~1s and bounded by the separate `SS_SPAWN_TIMEOUT`=90 (not the 240
+  turn budget); the turn (ready→sentinel) is model inference — identical warm or
+  cold and already satisfied by the live warm system. Spawn concurrency showed no
+  4-core contention; inference concurrency is API-bound, not unique to cold-uniform.
+- **Follow-up (not gating this decision):** after the VM is re-authed, re-run
+  Part 2 (single + 3-concurrent full turns) to record the ready→sentinel split —
+  also a prerequisite for Phases 2 & 4 VM verification.
+
 ---
 
 ## Phase 1 — Spec / docs update (`spec-driven-change` Step 1)
@@ -106,8 +142,10 @@ user sign-off on the spec before Phase 2.
     audit); reaffirm it is mandatory and must be the worker's last line.
 - [ ] **`docs/specs/dream.md`** — the drive primitive is now **shared** with
       scribe (sentinel-wait on `DREAM_RESULT`); dream is already cold, so this is
-      mostly a cross-reference + noting `DREAM_RESULT` drives completion (still
-      non-gating for the watermark — watermark advances on success as today).
+      mostly a cross-reference + noting `DREAM_RESULT` now **gates** the watermark.
+      (Sponsor-acknowledged tightening, superseding this line's earlier "non-gating"
+      wording: the watermark advances ONLY on a detected `DREAM_RESULT`; absent ⇒
+      timeout ⇒ ABORT ⇒ not advanced ⇒ re-dispatched next cycle.)
 - [ ] **`docs/specs/overview.md`** — update *Runtime state & driving*: one drive
       primitive; warm lifecycle removed; version-guard no longer gates; `recycle`
       no longer GCs worker windows (lock/temp/TSV pruning only).
@@ -127,32 +165,42 @@ before commit.
 
 - [ ] **`scripts/lib.sh`**
   - Rewrite `ss_tmux_run_turn` to signature `(<window> <file> <sentinel_re> [<max>])`:
-    send file → loop until the sentinel regex matches in `ss_tmux_capture` (echo the
-    match, return 0) or deadline (return 1); deny perm dialogs inside the loop.
+    send file → poll `ss_tmux_capture` until `<sentinel_re>` matches (return 0) or the
+    deadline (return 1); **deny any off-script perm dialog inside the loop**. The caller
+    passes the **nonce-bearing** regex (`SCRIBE_RESULT\(<nonce>\)[: =]+(wrote|noop)`); the
+    caller re-captures the pane after a 0 to read `wrote`/`noop`.
+  - Add `ss_nonce` — a fresh random per-turn token (hex from `/dev/urandom`, with a
+    `$RANDOM`/pid/time fallback; bash-3.2 + BSD-safe).
   - **Delete** `ss_tmux_is_busy`, `SS_BUSY_PATTERN`, `SS_TURN_START_WINDOW`,
-    `SS_TURN_IDLE_SECS`. Delete `ss_tmux_pane_sig` (cksum) once confirmed unused.
-  - **Keep** `ss_tmux_capture`, `ss_tmux_is_perm_dialog`, `ss_tmux_send_file`,
-    `ss_tmux_wait_for`, `SS_SPAWN_READY_PATTERN`, `SS_SPAWN_TIMEOUT` (spawn-time readiness is
-    still needed). `ss_tmux_wait_ready` + `SS_READY_PATTERN` are unused by any current script
-    and can be removed along with the other deprecated primitives.
-  - Retire `SS_CLAUDE_VERSIONS_OK` **gating**; keep a plain version **log** line.
+    `SS_TURN_IDLE_SECS`, `ss_tmux_pane_sig` (cksum). Remove `ss_tmux_wait_ready` +
+    `SS_READY_PATTERN` once grep-confirmed unused (keep `SS_READY_TIMEOUT`, still the
+    `ss_tmux_wait_for` default).
+  - Retire `SS_CLAUDE_VERSIONS_OK` **gating** and delete the constant.
+- [ ] **`scripts/hook.sh`** *(NEW in scope — the nonce is load-bearing)* — mint a fresh
+      `nonce` per dispatch; add `nonce:<value>` to the scribe dispatch header; pass the
+      nonce as an extra arg to the dispatcher.
 - [ ] **`scripts/hook-dispatcher.sh`**
-  - Remove the warm/cold branch (`ss_tmux_has_window` → `KIND=warm`); **always
-    spawn cold**. **[fallback]** keep the branch.
-  - Call the new `ss_tmux_run_turn` with `SCRIBE_RESULT[: =]+(wrote|noop)`; collapse
-    the SUSPECT/retry/grep block into: run → `||` retry once → `case` on wrote/noop/
-    else-ABORTED. (Result comes back from `ss_tmux_run_turn` directly.)
-  - **Kill the window after the turn** (like dream). **[fallback]** do not kill.
-  - Fold in the cheap hardening: add `DISPATCH_FILE` to the EXIT trap.
-- [ ] **`scripts/dream-trigger.sh`** — switch its drive call to the new
-      `ss_tmux_run_turn` signature with `DREAM_RESULT[: =]+(wrote|noop)`; it already
-      kills its window; remove any logic made redundant by the shared primitive.
-- [ ] **`scripts/spawn-worker.sh`** — drop the version-guard WARN gating (keep the
-      version log); confirm cold-spawn path is unchanged otherwise.
-- [ ] **`scripts/recycle.sh`** — remove warm-worker window GC; keep lock/temp/TSV
-      pruning. **[fallback]** leave window GC in place.
-- [ ] Platform check every diff: bash 3.2 + BSD/GNU-safe; preserve `set -uo
-      pipefail` (and the `set -e` scripts' `|| true` guards).
+  - Remove the warm/cold branch (`ss_tmux_has_window`); **always spawn cold**. Take the
+    nonce arg; build the **nonce-bearing** poll regex.
+  - Factor the spawn into a retryable step; collapse the drive into: spawn + run_turn →
+    on a miss, **kill window + fresh cold respawn + run_turn once more** → `case`
+    wrote/noop/else-ABORTED (re-capture the pane for the value). **Preserve** the
+    per-`(session,job)` TURN LOCK (try-once, PID-aware) and units-touch-only-on-`wrote`.
+  - **Kill the window after the turn** (success or ABORT) and clean `DISPATCH_FILE` — put
+    both in the EXIT trap, which is set **after** the lock acquire so a DROPPED second
+    dispatcher never kills the live holder's window.
+- [ ] **`scripts/dream-trigger.sh`** — mint a nonce per unit; add `nonce:<value>` to the
+      dream (SIG) header; call `ss_tmux_run_turn` with the nonce-bearing
+      `DREAM_RESULT\(<nonce>\)[: =]+(wrote|noop)`; **add a retry-once** (kill + fresh
+      respawn + run_turn). `OK` now means `DREAM_RESULT` detected — which is what **gates
+      the watermark**; it already kills its window.
+- [ ] **`scripts/spawn-worker.sh`** — drop the version-guard WARN gating (keep a plain
+      version log); confirm the cold-spawn path is otherwise unchanged.
+- [ ] **`scripts/recycle.sh`** — remove the idle worker-window GC (§1); keep cursor/units
+      pruning + lock/temp sweep.
+- [ ] Platform check every diff: bash 3.2 + BSD/GNU-safe; respect each script's set-mode
+      (`hook-dispatcher.sh` runs `set -uo pipefail` **without** `-e`; spawn-worker uses
+      `set -euo pipefail`) and preserve the `|| true` guards.
 
 ---
 
@@ -190,6 +238,28 @@ regressions BEFORE any commit.
       `ss_tmux_pane_sig`, `SS_TURN_START_WINDOW`, `SS_TURN_IDLE_SECS`) → zero refs.
 - [ ] Independent review (fresh agent) → fix findings → **then** request commit
       approval (`/commit`, per-script messages).
+
+### Phase 4 results — VM, 2026-06-18 (claude 2.1.170) → **GREEN**
+
+Run on the OCI VM with full per-scenario isolation (`CC_SESSION_SCRIBE_DIR` +
+`SS_TMUX_SESSION` + `SS_AGENTS_DIR` + `SS_TMP_PREFIX`), against the synced branch.
+Independent review of the framework diff (3-reviewer panel) passed earlier; nits fixed.
+
+| Scenario | Result |
+|---|---|
+| Cold scribe `wrote` | ✅ spawn→ready ~3s, full turn **~7s**, units touched |
+| `noop` | ✅ units **untouched** |
+| Broken contract (no sentinel) | ✅ retry → **ABORTED**, units untouched |
+| **False-match (nonce defense)** — broken worker + diff carrying a bare `SCRIBE_RESULT: wrote` | ✅ echoed bare token did **not** complete → ABORT, units untouched |
+| 3-way concurrency | ✅ 3/3 completed, 0 collisions |
+| Dream success | ✅ `DREAM_RESULT(<nonce>)` detected → watermark advances to frontier |
+| Dream fail (no sentinel) | ✅ retry-once → watermark **not** advanced (re-dispatch next cycle) |
+| Cross-version | ✅ drives on 2.1.170 with **no** version gate (version-independence) |
+| Dead-symbol grep on synced tree | ✅ zero refs |
+
+`hook.sh` nonce-minting is covered by the diff review + the downstream dispatcher
+tests (which drive workers off a header in `hook.sh`'s exact format). VM artifacts
+cleaned post-run.
 
 ---
 

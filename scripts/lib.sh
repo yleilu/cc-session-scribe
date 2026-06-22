@@ -57,10 +57,6 @@ SS_THRESHOLD="${SS_THRESHOLD:-5}"
 
 # Worker-ready detection (M1 driving).
 SS_READY_TIMEOUT="${SS_READY_TIMEOUT:-60}"
-# Ready prompt is a bare `❯` (capture-pane -J strips the trailing space, so do
-# NOT require one). Safe because the drive loop checks the permission dialog
-# (`❯ 1.`) FIRST, and worker dirs are pre-trusted (no trust-dialog `❯`).
-SS_READY_PATTERN="${SS_READY_PATTERN:-(-- INSERT --|❯)}"
 
 # --- Logging ---
 ss_log() {
@@ -268,18 +264,6 @@ ss_tmux_capture() {
   tmux capture-pane -t "${SS_TMUX_SESSION}:$1" -p -J 2>/dev/null
 }
 
-# Wait for the ready prompt. Dirs are pre-trusted so the only bottom-line `❯`
-# is the real input prompt (not the trust dialog — see CLAUDE.md gotcha).
-ss_tmux_wait_ready() {
-  local name="$1" timeout="${2:-$SS_READY_TIMEOUT}"
-  local deadline=$(( $(date +%s) + timeout ))
-  while (( $(date +%s) < deadline )); do
-    ss_tmux_capture "$name" | grep -qE "$SS_READY_PATTERN" && return 0
-    sleep 0.5
-  done
-  return 1
-}
-
 # A worker is fully initialized (input-ready, not just showing a transient `❯`
 # during startup) once the permission-mode footer is painted. spawn-worker waits
 # for THIS before the first paste — a bare `❯` matches too early and the paste is
@@ -308,11 +292,6 @@ SS_DREAM_TURN_TIMEOUT="${SS_DREAM_TURN_TIMEOUT:-480}"
 # this many bytes; an over-cap slice is truncated WITH a visible marker (ss_extract_diff),
 # so a contract can tell it received a prefix rather than the full window.
 SS_DIFF_CAP="${SS_DIFF_CAP:-4000}"
-# Claude versions the worker-driving heuristics (ready-pattern, pane-activity
-# quiescence, start-gate) have been validated against. spawn-worker logs the running
-# version per cold spawn and WARNS on drift, so a silent claude auto-update that could
-# regress driving is visible in the log instead of failing mysteriously.
-SS_CLAUDE_VERSIONS_OK="${SS_CLAUDE_VERSIONS_OK:-2.1.145 2.1.161 2.1.170 2.1.173 2.1.153}"
 
 # ss_tmux_wait_for <window> <pattern> [<timeout>] — generic pane-pattern wait.
 ss_tmux_wait_for() {
@@ -352,109 +331,39 @@ ss_tmux_is_perm_dialog() {
   ss_tmux_capture "$1" | grep -qE "$SS_PERM_DIALOG_PATTERN"
 }
 
-# --- Busy-state signature (turn running vs idle/done) ---
-# A turn is RUNNING while the live spinner shows its working line, which carries a
-# token-rate counter and an elapsed-in-parens, e.g.
-#   ✻ Coalescing… (7s · ↑ 237 tokens · thinking)
-# When the turn ENDS the line collapses to a static past-tense summary that KEEPS
-# the spinner glyph and an elapsed "Ns" but DROPS the counter, e.g.
-#   ✻ Baked for 18s
-# so neither the glyph nor a bare "Ns" can tell busy from done. The busy-ONLY
-# signal is the "(Ns ·" elapsed-in-parens the LIVE spinner prints — gone in the
-# done-form, and (unlike the bare word "tokens") absent from a completed sub-agent
-# summary like "Done (1 tool · 15k tokens · 23s)" and from streamed output text,
-# both of which would otherwise false-trigger busy and wedge completion. Plus
-# "esc to interrupt" so a build that prints it still works. Matched in pure ASCII
-# (locale-safe; the glyphs are multibyte). Verified against v2.1.145 (no "esc to
-# interrupt") and v2.1.161 (thinking spinner "✶ … (2s · thinking)"). is_busy is a
-# Phase-1 fast-hint ONLY — completion keys on pane-quiescence (ss_tmux_pane_sig).
-SS_BUSY_PATTERN="${SS_BUSY_PATTERN:-(esc to interrupt|\\([0-9]+s)}"
-ss_tmux_is_busy() {
-  # Bottom region only — the live spinner sits just above the input box, so a
-  # stray "(Ns"/"esc to interrupt" in scrollback transcript can't false-trigger.
-  ss_tmux_capture "$1" | tail -15 | grep -qE "$SS_BUSY_PATTERN"
+# ss_nonce — fresh random per-turn token. The dispatch header carries it and the
+# worker echoes it inside its completion sentinel (SCRIBE_RESULT(<nonce>) /
+# DREAM_RESULT(<nonce>)); the driver polls for the NONCE-BEARING line. A fresh
+# random nonce can't appear in the pasted dispatch (which echoes the observed diff,
+# possibly a cc-session-scribe session carrying a literal SCRIBE_RESULT), in a stale
+# prior turn, or (practically) in mid-turn narration — so it can't false-complete.
+ss_nonce() {
+  local n
+  n="$(od -An -N8 -tx1 /dev/urandom 2>/dev/null | tr -dc 'a-f0-9')"
+  [[ -n "$n" ]] || n="$(date +%s)$$$RANDOM"
+  printf '%s' "$n"
 }
 
-# A signature of the pane's current visible content: stable when the worker is
-# idle, changes while a turn renders (the thinking counter ticks each second,
-# streamed output grows, a running sub-agent updates its progress). The
-# version-robust activity signal that completion keys on — independent of the
-# spinner's text format. A capture MISS yields the empty-input cksum (4294967295
-# 0), which differs from any real non-empty pane, so a single transient miss
-# registers as a CHANGE (resets the idle timer) rather than spurious quiescence; a
-# SUSTAINED miss means the window is gone, which the Phase-2 deadline bounds.
-# `|| true` keeps the command substitution from tripping `set -e`.
-ss_tmux_pane_sig() { ss_tmux_capture "$1" | cksum || true; }
-
-# ss_tmux_run_turn <window> <file> [<max_secs>] — paste <file> as one turn and
-# drive it to completion via an ACTIVITY handshake. Send; wait for the turn to
-# START (the pane begins CHANGING — thinking counter ticks / output streams; or a
-# busy spinner / perm dialog as fast hints), tolerating a slow opus start up to
-# SS_TURN_START_WINDOW; then wait for it to FINISH (the pane stops changing for
-# SS_TURN_IDLE_SECS), DENYING any out-of-allowlist permission
-# dialog meanwhile. Returns 0 (done), 1 (never started / timed out).
-#
-# Keying on pane CHANGE (not just the busy-spinner text) is what makes this robust
-# across claude versions: v2.1.161's spinner no longer prints the "tokens"/"esc to
-# interrupt" cues is_busy relied on, and shows nothing at all during the (long)
-# streaming phase — so a spinner-only driver false-reports "submit lost" on a turn
-# that actually ran. A real turn keeps the pane changing throughout; a genuinely
-# lost submit leaves it static (the unsubmitted paste just sits there), so
-# consecutive identical captures correctly fail Phase 1 rather than falsely
-# advancing the watermark. The is_busy / SS_BUSY_PATTERN checks remain as fast
-# hints and as an extra "not idle" guard, keeping the v2.1.145 path working.
-SS_TURN_START_WINDOW="${SS_TURN_START_WINDOW:-90}"
-SS_TURN_IDLE_SECS="${SS_TURN_IDLE_SECS:-8}"
+# ss_tmux_run_turn <window> <file> <sentinel_re> [<max_secs>] — paste <file> as one
+# turn and drive it to completion by WAITING FOR THE COMPLETION SENTINEL on the pane.
+# <sentinel_re> is the caller's NONCE-BEARING regex, e.g.
+# 'SCRIBE_RESULT\('"$NONCE"'\)[: =]+(wrote|noop)'. The sentinel IS completion: no
+# start-gate, no pane-quiescence/cksum phase. While polling, DENY any off-script
+# permission dialog so the worker never stalls. Returns 0 the moment the sentinel
+# matches, 1 if it never appears within <max_secs>. Version-INDEPENDENT: it matches a
+# string the JOB prints, not Claude's TUI chrome.
 ss_tmux_run_turn() {
-  local name="$1" file="$2" max="${3:-240}"
+  local name="$1" file="$2" re="$3" max="${4:-240}"
   ss_tmux_send_file "$name" "$file"
-  # Phase 1 — confirm the turn STARTED: a perm dialog or busy spinner (fast hints,
-  # keep the v2.1.145 path), or — authoritative — the pane CHANGING between two
-  # consecutive captures. Compare consecutive in-loop captures (NOT a pre-send
-  # baseline): a lost submit shows the static unsubmitted paste, whose captures
-  # are identical, so it never trips "started" and correctly fails.
-  # NB: the is_busy/perm fast-hint is safe to lean on for the WATERMARK-advancing
-  # caller (dream) only because dream spawns a FRESH window per cycle — no stale
-  # prior-turn spinner can false-start it. (A warm scribe worker's completed prior
-  # turn shows the done-form, which carries no "(Ns" anyway, and scribe advances
-  # its cursor at dispatch, so a false-start there cannot false-advance.) If dream
-  # workers ever become warm, gate this hint on a fresh-window check.
-  local sd=$(( $(date +%s) + SS_TURN_START_WINDOW )) started=0
-  local prev cur; prev="$(ss_tmux_pane_sig "$name")"
-  while (( $(date +%s) < sd )); do
-    if ss_tmux_is_perm_dialog "$name" || ss_tmux_is_busy "$name"; then started=1; break; fi
-    cur="$(ss_tmux_pane_sig "$name")"
-    if [[ "$cur" != "$prev" ]]; then started=1; break; fi
-    prev="$cur"
-    sleep 0.5
-  done
-  if (( ! started )); then
-    ss_log "drive: turn never started (submit lost?) window=$name"
-    return 1
-  fi
-  # Phase 2 — drive to completion: deny any out-of-allowlist permission prompt;
-  # the turn is DONE once the pane has stopped changing for SS_TURN_IDLE_SECS.
-  # EVERY busy state repaints the pane within ~1-2s (measured on v2.1.161):
-  # thinking ("(Ns · thinking"), streaming (output grows), a sub-agent (the
-  # parent's spinner ticks), and even a blocking Bash ("⎿ Running… (Ns)" with a
-  # live elapsed) — so only a genuinely settled pane goes quiescent. IDLE_SECS=8
-  # is ~4x that cadence; the data-loss asymmetry (too-short = false advance,
-  # too-long = mere latency) favors the larger window. (is_busy is deliberately
-  # NOT consulted here: a stray "(Ns" in completed output would wedge completion.)
   local deadline=$(( $(date +%s) + max ))
-  local last; last="$(date +%s)"; prev=""
   while (( $(date +%s) < deadline )); do
     if ss_tmux_is_perm_dialog "$name"; then
       tmux send-keys -t "$SS_TMUX_SESSION:$name" Escape 2>/dev/null || true
       ss_log "drive: denied off-script prompt window=$name"
-      prev=""; last="$(date +%s)"
       sleep 1
       continue
     fi
-    cur="$(ss_tmux_pane_sig "$name")"
-    if [[ "$cur" != "$prev" ]]; then
-      prev="$cur"; last="$(date +%s)"
-    elif (( $(date +%s) - last >= SS_TURN_IDLE_SECS )); then
+    if ss_tmux_capture "$name" | grep -qE "$re"; then
       return 0
     fi
     sleep 0.5

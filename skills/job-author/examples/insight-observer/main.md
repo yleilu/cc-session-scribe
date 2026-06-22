@@ -59,16 +59,18 @@ conventionally NOT `<job>.md` (`<date>.md` — anti-self-ingest).
 ## Workflow
 
 1. **Observe (per session, every 5 messages).** The scribe worker receives a
-   `[scribe diff session:<SID> job:insight-observer project:<PROJ> date:<DATE> now:<HH:MM> cursor:a->b store:<STORE-BASE>]`
+   `[scribe diff session:<SID> job:insight-observer project:<PROJ> date:<DATE> now:<HH:MM> cursor:a->b store:<STORE-BASE> nonce:<NONCE>]`
    header (`store:` is the opaque store base; `date:` is today, supplied by the
-   framework). It extracts genuine friction signals from the transcript diff and
+   framework; `nonce:` is a fresh per-turn token the worker echoes in its
+   sentinel). It extracts genuine friction signals from the transcript diff and
    appends them to `<store>/_global/<date>/<session>/insight-observer.md`,
    one dated, project-tagged entry per observation. Idempotent: keyed by date +
-   project + title. It ends each turn with `SCRIBE_RESULT: wrote` (or
-   `SCRIBE_RESULT: noop`).
+   project + title. It ends each turn — as its last line — with
+   `SCRIBE_RESULT(<nonce>): wrote` (or `SCRIBE_RESULT(<nonce>): noop`), echoing
+   the header's nonce.
 
 2. **Synthesize + propose (08:00 and 20:00).** The dream worker receives a
-   `[dream job:insight-observer project:<PROJ> cwd:<CWD> date:<DATE> store:<STORE-BASE> scope:global since_epoch:N]`
+   `[dream job:insight-observer project:<PROJ> cwd:<CWD> date:<DATE> store:<STORE-BASE> scope:global since_epoch:N nonce:<NONCE>]`
    block — it composes its `_global` paths from the `store:` and `date:` tokens
    (the `project:`/`cwd:` tokens are unused for a global job). Because the job is
    global, it reads the `_global` partition aggregating insights from all

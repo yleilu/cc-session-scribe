@@ -4,8 +4,9 @@
 # (Linux). Global lock (skip if a cycle is running); the due-check reads the
 # `units` dirtiness registry (ss_units_dirty) — the framework's SOLE dirtiness
 # source, NEVER a store scan; spawn a FRESH dream worker per dirty (unit, job)
-# within its --add-dir allowlist; advance the watermark ONLY on success, to the
-# unit's frontier. No framework git/merge — the worker just writes.
+# within its --add-dir allowlist; advance the watermark ONLY on success — where
+# success now means the worker's nonce-bearing DREAM_RESULT(<nonce>) sentinel was
+# detected — to the unit's frontier. No framework git/merge — the worker just writes.
 #
 # Optional arg: a job name to restrict the cycle to (force-run one job).
 
@@ -87,7 +88,12 @@ while IFS=$'\t' read -r UNIT JOB CWD PROJECT_LABEL FRONTIER; do
   # and the `> "$SIG"` write aborts the cycle.
   SAFE_UNIT="$(printf '%s' "$UNIT" | tr -c 'A-Za-z0-9_-' '_')"
   WINDOW="dream-${WORKER}-${SAFE_UNIT}"
-  ss_tmux_kill_window "$WINDOW"   # fresh, never warm
+
+  # Per-turn nonce: the worker echoes it inside DREAM_RESULT(<nonce>) and the driver
+  # waits for THAT line, so it can't match a stale/echoed sentinel. The dream pane is
+  # always fresh (cold), but the nonce keeps the match version-independent and robust.
+  NONCE="$(ss_nonce)"
+  SENTINEL_RE='DREAM_RESULT\('"$NONCE"'\)[: =]+(wrote|noop)'
 
   ss_flock watermarks ss_wm_set "$UNIT" "$JOB" "$WM" "$NOW_ISO" "running"
 
@@ -108,29 +114,38 @@ while IFS=$'\t' read -r UNIT JOB CWD PROJECT_LABEL FRONTIER; do
   else
     export SS_DISALLOW_SPAWN_TOOL=1
   fi
-  # shellcheck disable=SC2086
-  "$SCRIPT_DIR/spawn-worker.sh" "$WINDOW" "$WORKER" "$PROJ_CWD" $ADD_DIR
 
   # Dream dispatch header carries COMPONENTS (never a resolved output path): the
   # worker composes its dream-out and Globs its scribe output windowed by
-  # since_epoch (= the current committed_through). store: is the bare base.
+  # since_epoch (= the current committed_through). store: is the bare base. nonce: is
+  # the per-turn token the worker echoes inside DREAM_RESULT(<nonce>). Created BEFORE
+  # driving so the retry loop can re-paste it.
   SIG="$(printf '%s.dream.%s.%s.%s.txt' "$SS_TMP_PREFIX" "$JOB" "$SAFE_UNIT" "$$")"
   {
-    printf '[dream job:%s project:%s cwd:%s date:%s store:%s scope:%s since_epoch:%s]\n' \
-      "$JOB" "$PROJECT_LABEL" "$CWD" "$DATE" "$SS_STORE" "${SCOPE:-project}" "$WM"
+    printf '[dream job:%s project:%s cwd:%s date:%s store:%s scope:%s since_epoch:%s nonce:%s]\n' \
+      "$JOB" "$PROJECT_LABEL" "$CWD" "$DATE" "$SS_STORE" "${SCOPE:-project}" "$WM" "$NONCE"
     printf 'Glob your scribe output windowed by since_epoch and act per your dream workflow.\n'
   } > "$SIG"
   ss_log "dream: dispatched job=$JOB unit=$UNIT worker=$WORKER wm=$WM frontier=$FRONTIER"
+
+  # Drive to the nonce-bearing DREAM_RESULT sentinel; retry ONCE with a fresh cold
+  # respawn on a miss (paste lost / worker died mid-turn). OK = sentinel detected.
   OK=0
-  ss_tmux_run_turn "$WINDOW" "$SIG" "$SS_DREAM_TURN_TIMEOUT" && OK=1
+  for attempt in 1 2; do
+    touch "$GLOCK" 2>/dev/null || true   # heartbeat per attempt: the retry doubles a
+    ss_tmux_kill_window "$WINDOW"         # unit's max wall time — keep the GLOCK fresh
+    # shellcheck disable=SC2086
+    "$SCRIPT_DIR/spawn-worker.sh" "$WINDOW" "$WORKER" "$PROJ_CWD" $ADD_DIR
+    if ss_tmux_run_turn "$WINDOW" "$SIG" "$SENTINEL_RE" "$SS_DREAM_TURN_TIMEOUT"; then OK=1; break; fi
+    [[ "$attempt" == 1 ]] && ss_log "dream: SUSPECT no DREAM_RESULT job=$JOB unit=$UNIT — retry once"
+  done
   rm -f "$SIG"
 
-  # DREAM_RESULT sentinel — LOGGING ONLY, never gates the watermark (advance stays
-  # on pane-quiescence for crash-safety). Capture it from the pane BEFORE the
-  # kill-window below (same ordering as the scribe SCRIBE_RESULT grep); a dream
-  # worker that emits the convention has it read, otherwise we log "absent". Absence
-  # is logged, never retried (unlike scribe). Lenient grep; last match.
-  DRESULT="$(ss_tmux_capture "$WINDOW" | grep -oE 'DREAM_RESULT[: =]+(wrote|noop)' | tail -1)"
+  # DREAM_RESULT is now the PRIMARY, watermark-GATING signal: OK (run_turn success =
+  # DREAM_RESULT detected) is what advances the watermark below. Re-capture the
+  # nonce-bearing value here only for the LOG line; an OK turn has it, an aborted one
+  # logs "absent". Lenient grep; last match.
+  DRESULT="$(ss_tmux_capture "$WINDOW" | grep -oE "$SENTINEL_RE" | tail -1)"
   if [[ -n "$DRESULT" ]]; then
     ss_log "dream: DREAM_RESULT job=$JOB unit=$UNIT ($DRESULT)"
   else

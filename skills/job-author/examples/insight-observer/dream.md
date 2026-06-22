@@ -23,7 +23,7 @@ cross-project.
 You receive a single pasted block whose first line is a header:
 
 ```
-[dream job:insight-observer project:<PROJECT> cwd:<CWD> date:<DATE> store:<STORE-BASE> scope:global since_epoch:<N>]
+[dream job:insight-observer project:<PROJECT> cwd:<CWD> date:<DATE> store:<STORE-BASE> scope:global since_epoch:<N> nonce:<NONCE>]
 <instruction to read new scribe output under the store and act>
 ```
 
@@ -36,6 +36,8 @@ and no `unit:` token):
   tokens are not used for path-building — your scribe-out and proposal both live
   project-LESS under the fixed `_global` partition.
 - `date:<DATE>` — **today** as `YYYY-MM-DD`; use it as `<date>` in the dream-out.
+- `nonce:<NONCE>` — a fresh per-turn token; echo it verbatim in your completion
+  sentinel (see Procedure step 6). Not part of any path.
 
 ## Write scope (granted at spawn)
 
@@ -114,7 +116,7 @@ morning's un-reviewed proposal. Key each section by the run timestamp `$STAMP`
    recurring cross-project patterns. Drop noise and one-off items. If there are no
    actionable patterns, append a short "no proposals this cycle" timestamped
    section to `<store>/_global/proposals/<date>.md` (step 5), then emit
-   `DREAM_RESULT: wrote` (step 6) and end your turn.
+   `DREAM_RESULT(<NONCE>): wrote` (step 6) and end your turn.
 
 2. **Draft candidates.** For each strong pattern, draft a concrete candidate
    improvement to `~/.claude` — a CLAUDE.md addition, a new/edited file under
@@ -173,22 +175,26 @@ morning's un-reviewed proposal. Key each section by the run timestamp `$STAMP`
    …kept / dropped / inspect-merge note…
    ```
 
-6. **End your turn with a `DREAM_RESULT` line.** As the final line, emit exactly:
+6. **End your turn with a `DREAM_RESULT(<NONCE>)` line.** As your **LAST line**,
+   echo this turn's nonce — read the `nonce:<NONCE>` token from the dispatch
+   header and put that exact value inside the parens — and emit exactly:
 
    ```
-   DREAM_RESULT: wrote
+   DREAM_RESULT(<NONCE>): wrote
    ```
 
    if you proposed or wrote anything this cycle, or:
 
    ```
-   DREAM_RESULT: noop
+   DREAM_RESULT(<NONCE>): noop
    ```
 
-   if you proposed/wrote nothing. This is logging-only — the framework detects
-   completion by pane-quiescence and NEVER gates the watermark on this line; it is
-   distinct from the scribe phase's `SCRIBE_RESULT`. It is a convention (symmetric
-   to `SCRIBE_RESULT`) but explicitly non-gating and optional.
+   if you proposed/wrote nothing. This is the **primary completion signal**: the
+   framework polls your pane for this nonce-bearing line to drive the turn, and
+   the dream watermark advances ONLY when it is detected. So the nonce MUST be the
+   literal value from the header (never a bare `DREAM_RESULT:`), and it MUST be
+   the last thing you print — an absent sentinel means the cycle is retried, then
+   aborted without advancing the watermark.
 
 ## Constraints
 

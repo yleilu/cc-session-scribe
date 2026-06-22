@@ -25,7 +25,7 @@ model. Drive nothing headlessly.
 The framework pastes one header line:
 
 ```
-[dream job:doc-updater project:<PROJECT> cwd:<CWD> date:<DATE> store:<STORE-BASE> scope:<SCOPE> since_epoch:N]
+[dream job:doc-updater project:<PROJECT> cwd:<CWD> date:<DATE> store:<STORE-BASE> scope:<SCOPE> since_epoch:N nonce:<NONCE>]
 <instruction to read the new scribe output past the watermark and act>
 ```
 
@@ -38,6 +38,8 @@ store subtree, and no `unit:` token):
 - `date:<DATE>` — **today** as `YYYY-MM-DD`; use it as `<date>` in the dream-out.
 - `store:<STORE-BASE>` — the store base; compose your store paths from it.
 - `since_epoch:N` — the watermark; process scribe output produced at or after it.
+- `nonce:<NONCE>` — a fresh per-turn token; echo it verbatim in your completion
+  sentinel (see *Done*). Not part of any path.
 
 ## Where things live (build these paths yourself)
 
@@ -139,20 +141,24 @@ your store writes are unconfined anyway. Two locations matter:
 
 ## Done
 
-End your turn with exactly one final line — `DREAM_RESULT: wrote` if you wrote a
-patch this run, `DREAM_RESULT: noop` if you proposed/wrote nothing:
+End your turn with exactly one final line as your **LAST line** — `wrote` if you
+wrote a patch this run, `noop` if you proposed/wrote nothing. Echo this turn's
+nonce: read the `nonce:<NONCE>` token from the dispatch header and put that exact
+value inside the parens:
 
 ```
-DREAM_RESULT: wrote
+DREAM_RESULT(<NONCE>): wrote
 ```
 
 or
 
 ```
-DREAM_RESULT: noop
+DREAM_RESULT(<NONCE>): noop
 ```
 
-This line is **logging-only** — the framework detects completion by
-pane-quiescence and NEVER gates the watermark on it; it is a convention symmetric
-to the scribe phase's `SCRIBE_RESULT` but explicitly **non-gating** and optional
-(its absence is logged, not retried).
+This line is the **primary completion signal**: the framework polls your pane for
+this nonce-bearing line to drive the turn, and the dream watermark advances ONLY
+when it is detected. So the nonce MUST be the literal value from the header
+(never a bare `DREAM_RESULT:`), and it MUST be the last thing you print — an
+absent sentinel means the run is retried, then aborted without advancing the
+watermark.
