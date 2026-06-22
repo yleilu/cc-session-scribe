@@ -50,6 +50,12 @@ git remote is configured yet, so the only proven install is the **local director
 dev path recorded under *Migration* below. Lock the exact git-URL syntax against a target Claude
 Code version when this section is drafted.
 
+**Maintainer dev/test reinstall (not a user path).** `tools/test-reinstall.sh (--vm | --local
+--yes)` re-applies the working tree to an install deterministically — kill tmux → uninstall →
+drop the **version-keyed** cache → reinstall → **verify cache == source** — for the migrate→test
+loop. The `plugin-reinstall` skill documents the workflow. End users follow the marketplace
+commands above, never this script.
+
 ## Migration off the live session-scribe
 
 > This is a **record of the executed cutover**, not a forward-looking plan. The teardown the older
