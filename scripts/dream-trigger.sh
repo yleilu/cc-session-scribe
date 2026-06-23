@@ -1,12 +1,19 @@
 #!/bin/bash
-# dream-trigger.sh — the dream cycle (M3). Platform-agnostic entry point: invoke
-# DIRECTLY (the "forced cycle") or from launchd (macOS) / systemd-timer|cron
+# dream-trigger.sh — the dream cycle (M3, 3ST-8). Platform-agnostic entry point:
+# invoke DIRECTLY (the "forced cycle") or from launchd (macOS) / systemd-timer|cron
 # (Linux). Global lock (skip if a cycle is running); the due-check reads the
 # `units` dirtiness registry (ss_units_dirty) — the framework's SOLE dirtiness
-# source, NEVER a store scan; spawn a FRESH dream worker per dirty (unit, job)
+# source, NEVER a store scan; drive a FRESH dream worker per dirty (unit, job)
 # within its --add-dir allowlist; advance the watermark ONLY on success — where
-# success now means the worker's nonce-bearing DREAM_RESULT(<nonce>) sentinel was
-# detected — to the unit's frontier. No framework git/merge — the worker just writes.
+# success means the worker's bare DREAM_RESULT: wrote|noop sentinel was detected —
+# to the unit's frontier. No framework git/merge — the worker just writes.
+#
+# Drives the worker HEADLESS via ss_run_worker (claude -p, no tmux/pane/send-keys).
+# Dream is always COLD (no --resume): cycles are hours apart, past the 1-hour cache
+# TTL, so there is nothing to reuse — every turn mints a throwaway session whose id
+# is discarded. The session-establishing flags (--add-dir … --permission-mode …
+# --disallowed-tools …) are passed every dispatch (always a mint). Completion = the
+# worker's bare DREAM_RESULT: wrote|noop read from --output-format json .result.
 #
 # Optional arg: a job name to restrict the cycle to (force-run one job).
 
@@ -29,7 +36,17 @@ trap 'ss_release_lock "$GLOCK"' EXIT
 NOW_ISO="$(date +'%Y-%m-%dT%H:%M:%S%z')"
 DATE="$(date +%Y-%m-%d)"
 ONLY_JOB="${1:-}"
-ss_tmux_ensure_session
+
+# parse_drive_result <line> — split ss_run_worker's "<rc>\t<minted>\t<val>" into the
+# globals RC / MINTED / VAL. MUST NOT use `IFS=$'\t' read` here: TAB is an IFS-WHITESPACE
+# char, so `read` COLLAPSES adjacent tabs of a noop/abort line ("0\t\tnoop", "1\t\t")
+# and would shift fields. Parameter-expansion split preserves every empty field. Dream
+# always mints cold, so MINTED is discarded (no worker-session-id is persisted).
+parse_drive_result() {
+  local line="$1" rest tab=$'\t'
+  RC="${line%%${tab}*}";   rest="${line#*${tab}}"
+  MINTED="${rest%%${tab}*}"; VAL="${rest#*${tab}}"
+}
 
 # Resolve a job's (mode, manifest) from the job registry. The units registry
 # carries only the job NAME; ss_list_jobs maps name → mode + manifest path so we
@@ -56,10 +73,10 @@ while IFS=$'\t' read -r UNIT JOB CWD PROJECT_LABEL FRONTIER; do
   # long run. PID-liveness still gives fast reclaim for the common crash case.
   touch "$GLOCK" 2>/dev/null || true
 
-  MODE="$(JOB_MODE "$JOB")"
+  JMODE="$(JOB_MODE "$JOB")"
   MANIFEST="$(JOB_MANIFEST "$JOB")"
-  [[ -z "$MODE" || -z "$MANIFEST" ]] && { ss_log "dream: skip unit=$UNIT job=$JOB (job not registered)"; continue; }
-  WORKER="$(ss_dream_worker "$JOB" "$MODE")"
+  [[ -z "$JMODE" || -z "$MANIFEST" ]] && { ss_log "dream: skip unit=$UNIT job=$JOB (job not registered)"; continue; }
+  WORKER="$(ss_dream_worker "$JOB" "$JMODE")"
   [[ -z "$(ss_agent_registered "$WORKER")" ]] && { ss_log "dream: skip job=$JOB (no dream worker $WORKER)"; continue; }
   SCOPE="$(ss_frontmatter_value "$MANIFEST" scope)"
 
@@ -83,87 +100,87 @@ while IFS=$'\t' read -r UNIT JOB CWD PROJECT_LABEL FRONTIER; do
   fi
   ADD_DIR+="$(ss_job_dirs_add_args "$MANIFEST" "$PROJ_CWD")"
 
-  # Sanitize the unit for the window name AND the SIG filename: a per-project unit
-  # is the cwd (slashes) — raw in the SIG path it forms a nonexistent nested dir
-  # and the `> "$SIG"` write aborts the cycle.
+  # Sanitize the unit for the SIG filename: a per-project unit is the cwd (slashes)
+  # — raw in the SIG path it forms a nonexistent nested dir and the `> "$SIG"` write
+  # aborts the cycle. (No tmux window under the headless transport; ss_run_worker owns
+  # its own child process group.)
   SAFE_UNIT="$(printf '%s' "$UNIT" | tr -c 'A-Za-z0-9_-' '_')"
-  WINDOW="dream-${WORKER}-${SAFE_UNIT}"
-
-  # Per-turn nonce: the worker echoes it inside DREAM_RESULT(<nonce>) and the driver
-  # waits for THAT line, so it can't match a stale/echoed sentinel. The dream pane is
-  # always fresh (cold), but the nonce keeps the match version-independent and robust.
-  NONCE="$(ss_nonce)"
-  SENTINEL_RE='DREAM_RESULT\('"$NONCE"'\)[: =]+(wrote|noop)'
 
   ss_flock watermarks ss_wm_set "$UNIT" "$JOB" "$WM" "$NOW_ISO" "running"
 
-  # Bash clamp for the DREAM phase: lifted when allow-bash is `true` (whole job) OR
-  # `dream` (the dream spawn only). Any other value (absent/false) clamps.
-  # (job-agent.md → allow-bash per-phase.)
+  # --- Session-establishing flags (dream is always a COLD mint) -------------------
+  # Permission MODE + Bash clamp for the DREAM phase: lifted (bypassPermissions) when
+  # allow-bash is `true` (whole job) OR `dream` (the dream spawn only) — acceptEdits
+  # won't auto-approve Bash, and each command would otherwise stall a headless worker
+  # with no TTY to answer. Any other value (absent/false) clamps + acceptEdits
+  # (--add-dir IS the write boundary, V5). (job-agent.md → allow-bash per-phase.)
   AB="$(ss_frontmatter_value "$MANIFEST" allow-bash)"
   if [[ "$AB" == "true" || "$AB" == "dream" ]]; then
-    export SS_DISALLOW_BASH=0; ss_log "dream: allow-bash=$AB job=$JOB (clamp lifted)"
+    MODE=bypassPermissions; CLAMP=(); ss_log "dream: allow-bash=$AB job=$JOB (Bash clamp LIFTED)"
   else
-    export SS_DISALLOW_BASH=1
+    MODE=acceptEdits; CLAMP=(--disallowed-tools Bash)
   fi
-  # Spawn-tool clamp: clamp (=1) when the dream worker has NO explicit `tools:` key;
-  # leave it (=0) when it does (native strict allowlist governs — e.g.
-  # insight-observer--dream lists Agent to orchestrate its reviewer).
-  if ss_worker_has_tools_key "$WORKER"; then
-    export SS_DISALLOW_SPAWN_TOOL=0
-  else
-    export SS_DISALLOW_SPAWN_TOOL=1
+  # Spawn-tool clamp: clamp the sub-agent spawn tool when the worker's agent file has
+  # NO explicit `tools:` key; leave it when it does (claude's native strict allowlist
+  # governs — e.g. insight-observer--dream lists Agent to orchestrate its reviewer).
+  # The live tool name varies by claude version (Task vs Agent), so disallow BOTH.
+  if ! ss_worker_has_tools_key "$WORKER"; then
+    if [[ ${#CLAMP[@]} -gt 0 ]]; then CLAMP=(--disallowed-tools Bash Task Agent)
+    else CLAMP=(--disallowed-tools Task Agent); fi
   fi
+  # ADD_DIR (assembled above: store subtree + project cwd + declared dirs) echoes
+  # "--add-dir X --add-dir Y "; split into an array so each path is its own argv
+  # element. MINT_FLAGS = the full session-establishing envelope passed every dispatch
+  # (dream is always cold, so always a mint).
+  ADD_DIR_ARR=()
+  # Intentional word-split: ADD_DIR is "--add-dir X --add-dir Y " and we want each
+  # token as its own argv element (the deliberate --add-dir X --add-dir Y split).
+  read -r -a ADD_DIR_ARR <<< "$ADD_DIR"
+  # Guard the possibly-empty CLAMP for bash 3.2 (macOS, the live dev-Mac): under
+  # `set -u` a bare "${CLAMP[@]}" aborts when CLAMP=() (allow-bash dream/true + an
+  # explicit tools: key). ADD_DIR_ARR is always non-empty (--add-dir $SUBTREE seeds it).
+  MINT_FLAGS=( "${ADD_DIR_ARR[@]}" ${CLAMP[@]+"${CLAMP[@]}"} )
 
   # Dream dispatch header carries COMPONENTS (never a resolved output path): the
   # worker composes its dream-out and Globs its scribe output windowed by
-  # since_epoch (= the current committed_through). store: is the bare base. nonce: is
-  # the per-turn token the worker echoes inside DREAM_RESULT(<nonce>). Created BEFORE
-  # driving so the retry loop can re-paste it.
+  # since_epoch (= the current committed_through). store: is the bare base. The worker
+  # ends its turn with a bare DREAM_RESULT: wrote|noop. Created BEFORE driving so the
+  # retry loop can re-send it.
   SIG="$(printf '%s.dream.%s.%s.%s.txt' "$SS_TMP_PREFIX" "$JOB" "$SAFE_UNIT" "$$")"
   {
-    printf '[dream job:%s project:%s cwd:%s date:%s store:%s scope:%s since_epoch:%s nonce:%s]\n' \
-      "$JOB" "$PROJECT_LABEL" "$CWD" "$DATE" "$SS_STORE" "${SCOPE:-project}" "$WM" "$NONCE"
+    printf '[dream job:%s project:%s cwd:%s date:%s store:%s scope:%s since_epoch:%s]\n' \
+      "$JOB" "$PROJECT_LABEL" "$CWD" "$DATE" "$SS_STORE" "${SCOPE:-project}" "$WM"
     printf 'Glob your scribe output windowed by since_epoch and act per your dream workflow.\n'
   } > "$SIG"
   ss_log "dream: dispatched job=$JOB unit=$UNIT worker=$WORKER wm=$WM frontier=$FRONTIER"
 
-  # Drive to the nonce-bearing DREAM_RESULT sentinel; retry ONCE with a fresh cold
-  # respawn on a miss (paste lost / worker died mid-turn). OK = sentinel detected.
-  OK=0
+  # Drive COLD via ss_run_worker (no --resume); retry ONCE on a miss (no DREAM_RESULT
+  # / non-zero / is_error / timeout). RC=0 = the bare DREAM_RESULT sentinel was read
+  # from the worker's --output-format json .result. The wrote|noop VAL comes from
+  # ss_run_worker's return — no second capture. MINTED is discarded (dream never
+  # persists a worker-session-id; the throwaway session is past the TTL next cycle).
+  RC=1; VAL=""
   for attempt in 1 2; do
     touch "$GLOCK" 2>/dev/null || true   # heartbeat per attempt: the retry doubles a
-    ss_tmux_kill_window "$WINDOW"         # unit's max wall time — keep the GLOCK fresh
-    # shellcheck disable=SC2086
-    "$SCRIPT_DIR/spawn-worker.sh" "$WINDOW" "$WORKER" "$PROJ_CWD" $ADD_DIR
-    if ss_tmux_run_turn "$WINDOW" "$SIG" "$SENTINEL_RE" "$SS_DREAM_TURN_TIMEOUT"; then OK=1; break; fi
+                                         # unit's max wall time — keep the GLOCK fresh
+    parse_drive_result "$(ss_run_worker "$WORKER" "$PROJ_CWD" "$SIG" DREAM_RESULT "$SS_DREAM_TURN_TIMEOUT" "" "$MODE" "${MINT_FLAGS[@]}")"
+    [[ "$RC" == 0 ]] && break
     [[ "$attempt" == 1 ]] && ss_log "dream: SUSPECT no DREAM_RESULT job=$JOB unit=$UNIT — retry once"
   done
   rm -f "$SIG"
 
-  # DREAM_RESULT is now the PRIMARY, watermark-GATING signal: OK (run_turn success =
-  # DREAM_RESULT detected) is what advances the watermark below. Re-capture the
-  # nonce-bearing value here only for the LOG line; an OK turn has it, an aborted one
-  # logs "absent". Lenient grep; last match.
-  DRESULT="$(ss_tmux_capture "$WINDOW" | grep -oE "$SENTINEL_RE" | tail -1)"
-  if [[ -n "$DRESULT" ]]; then
-    ss_log "dream: DREAM_RESULT job=$JOB unit=$UNIT ($DRESULT)"
-  else
-    ss_log "dream: DREAM_RESULT job=$JOB unit=$UNIT (absent)"
-  fi
-
-  if (( OK == 1 )); then
+  if [[ "$RC" == 0 ]]; then
     # Advance the watermark to the frontier ONLY on success → clears dirtiness
     # (a second cycle finds last_wrote_ts <= committed_through = not due).
     ss_flock watermarks ss_wm_set "$UNIT" "$JOB" "$FRONTIER" "$NOW_ISO" "idle"
-    ss_log "dream: done job=$JOB unit=$UNIT watermark ${WM}->${FRONTIER}"
+    ss_log "dream: done job=$JOB unit=$UNIT watermark ${WM}->${FRONTIER} (DREAM_RESULT: ${VAL})"
   else
     # Crash-safety: leave committed_through unchanged so the unit stays dirty and
-    # is re-processed next cycle (advance-only-on-success).
+    # is re-processed next cycle (advance-only-on-success). No DREAM_RESULT after the
+    # retry (non-zero exit, .is_error, timeout, or an absent sentinel).
     ss_flock watermarks ss_wm_set "$UNIT" "$JOB" "$WM" "$NOW_ISO" "idle"
-    ss_log "dream: TIMEOUT job=$JOB unit=$UNIT (watermark NOT advanced, re-process next cycle)"
+    ss_log "dream: ABORTED job=$JOB unit=$UNIT (watermark NOT advanced, re-process next cycle)"
   fi
-  ss_tmux_kill_window "$WINDOW"
 done < <(ss_units_dirty)
 
 ss_log "dream: cycle complete"

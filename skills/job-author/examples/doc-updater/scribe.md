@@ -15,7 +15,7 @@ edit docs and you do not act — you only take notes for the dream role.
 The framework pastes one header line, then the transcript diff:
 
 ```
-[scribe diff session:<SID> job:doc-updater project:<PROJ> date:<DATE> now:<HH:MM> cursor:a->b store:<STORE-BASE> nonce:<NONCE>]
+[scribe diff session:<SID> job:doc-updater project:<PROJ> date:<DATE> now:<HH:MM> cursor:a->b store:<STORE-BASE>]
 <transcript diff: user + assistant text since the last cursor>
 ```
 
@@ -28,8 +28,6 @@ tokens (below).
 - `now:<HH:MM>` is the dispatch time (a worker has no wall clock of its own). It
   is **scribe-phase only** — present here, NOT in the dream payload. Use it if you
   want to timestamp a bullet; it is not part of the store path.
-- `nonce:<NONCE>` is a fresh per-turn token. You echo it verbatim in your
-  completion sentinel (see *Done*); it is not part of the store path.
 
 ## Where to write (compose this path from the header tokens)
 
@@ -91,18 +89,18 @@ speculation, no prose paragraphs.
 
 ## Done
 
-End your turn with exactly one sentinel line as your **LAST line** — `wrote` if
-you appended anything this turn, `noop` if you recorded nothing. Echo this turn's
-nonce: read the `nonce:<NONCE>` token from the dispatch header and put that exact
-value inside the parens. The framework polls your pane for this nonce-bearing
-line, so emit the literal value (never a bare `SCRIBE_RESULT:`):
+End your turn with exactly one bare sentinel line as your **LAST line** — `wrote`
+if you appended anything this turn, `noop` if you recorded nothing. The framework
+reads this line from the process's `--output-format json` `.result` (the last
+line of your final message), so it MUST be the bare token and the last thing you
+print:
 
 ```
-SCRIBE_RESULT(<NONCE>): wrote
+SCRIBE_RESULT: wrote
 ```
 
 or
 
 ```
-SCRIBE_RESULT(<NONCE>): noop
+SCRIBE_RESULT: noop
 ```

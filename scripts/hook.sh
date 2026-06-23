@@ -47,15 +47,15 @@ while IFS=$'\t' read -r JOB MODE MANIFEST; do
   fi
 
   DISPATCH_FILE="$(printf '%s.%s.%s.%s.%s.txt' "$SS_TMP_PREFIX" "$SESSION_ID" "$JOB" "$NOW_TS" "$$")"
-  NONCE="$(ss_nonce)"
   {
     # Hand the worker the COMPONENT SET; it composes its own scribe-out path.
     # store: is the opaque store-BASE (not a resolved path); date: is today.
-    # nonce: is the per-turn token the worker must echo inside SCRIBE_RESULT(<nonce>)
-    # so the driver can match its OWN turn's completion sentinel, not a stale/echoed
-    # one. (spec: job-agent.md phase-signaling; scribe.md output.)
-    printf '[scribe diff session:%s job:%s project:%s date:%s now:%s cursor:%d->%d store:%s nonce:%s]\n' \
-      "$SESSION_ID" "$JOB" "$PROJECT" "$DATE" "$NOW_HM" "$CURSOR" "$CURRENT" "$SS_STORE" "$NONCE"
+    # The worker ends its turn with a bare SCRIBE_RESULT: wrote|noop sentinel; the
+    # headless driver reads it from the process's own .result, never a shared pane,
+    # so a diff echoing a literal SCRIBE_RESULT cannot false-complete the turn.
+    # (spec: scribe.md driving/completion-signal.)
+    printf '[scribe diff session:%s job:%s project:%s date:%s now:%s cursor:%d->%d store:%s]\n' \
+      "$SESSION_ID" "$JOB" "$PROJECT" "$DATE" "$NOW_HM" "$CURSOR" "$CURRENT" "$SS_STORE"
     ss_extract_diff "$TRANSCRIPT_PATH" "$CURSOR" "$CURRENT"
   } > "$DISPATCH_FILE"
 
@@ -64,7 +64,7 @@ while IFS=$'\t' read -r JOB MODE MANIFEST; do
   ss_flock cursors ss_cursor_set "$SESSION_ID" "$JOB" "$CURRENT" "$NOW_TS"
 
   ss_log "hook: dispatch job=$JOB session=$SESSION_ID cursor=${CURSOR}->${CURRENT}"
-  nohup "$SS_DISPATCHER" "$SESSION_ID" "$JOB" "$WORKER" "$PROJECT" "$CWD" "$MANIFEST" "$DISPATCH_FILE" "$NONCE" \
+  nohup "$SS_DISPATCHER" "$SESSION_ID" "$JOB" "$WORKER" "$PROJECT" "$CWD" "$MANIFEST" "$DISPATCH_FILE" \
     >> "$SS_LOG" 2>&1 &
   disown
 done < <(ss_list_jobs)

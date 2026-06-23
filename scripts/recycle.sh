@@ -31,6 +31,23 @@ if [[ -f "$SS_UNITS" ]]; then
   ' "$WM_FILE" "$SS_UNITS" > "$tmp" && mv "$tmp" "$SS_UNITS"
 fi
 
+# 1c. Worker-sessions hygiene (3ST-8): (a) drop rows whose (session,job) cursor is gone — a dead
+#     session has nothing left to replay, so its stored worker-session-id is stale; and (b)
+#     independently sweep orphaned worker-sessions rows whose cursor was already pruned. A missing
+#     session degrades to a cold mint (correctness-neutral), but the TSV would leak unbounded without
+#     this. The (post-prune) cursors file is the authority for live (session,job) pairs; a single pass
+#     covers both (a) and (b) — any worker-sessions row whose (session,job) is not in the surviving
+#     cursors is dropped, whether the cursor was just pruned in step 1 or never existed (spec:
+#     scribe.md "recycle.sh ... drops that pair's stale worker-session-id ... plus sweeping").
+if [[ -f "$SS_WORKER_SESSIONS" ]]; then
+  CURS="$SS_CURSORS"; [[ -f "$CURS" ]] || CURS=/dev/null
+  tmp="$(mktemp "${SS_WORKER_SESSIONS}.XXXXXX")"
+  awk -F'\t' '
+    FNR==NR { live[$1 FS $2] = 1; next }   # cursors: (session,job) pairs still alive after step 1
+    ($1 FS $2) in live { print }           # keep only worker-sessions rows whose cursor survives
+  ' "$CURS" "$SS_WORKER_SESSIONS" > "$tmp" && mv "$tmp" "$SS_WORKER_SESSIONS"
+fi
+
 # 2. Sweep stale locks and dispatch temp files. Lockdirs now hold a `pid` file, so
 #    sweep with `rm -rf` (NOT rmdir, which fails on the non-empty dir and silently
 #    no-ops). This sweeps only $SS_LOCKS_DIR (per-key locks); the dream GLOCK lives

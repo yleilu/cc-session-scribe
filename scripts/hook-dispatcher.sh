@@ -1,126 +1,161 @@
 #!/bin/bash
-# hook-dispatcher.sh — backgrounded per-(session,job) scribe dispatch (M1).
-# Args: <sid> <job> <worker> <project> <cwd> <manifest> <dispatch_file> <nonce>
+# hook-dispatcher.sh — backgrounded per-(session,job) scribe dispatch (3ST-8).
+# Args: <sid> <job> <worker> <project> <cwd> <manifest> <dispatch_file>
 #
-# Resolves the deterministic window; spawns the worker COLD (full allowlist at
-# spawn) per dispatch and kills it after the turn; pastes the diff; then drives the
-# turn by WAITING for the worker's nonce-bearing SCRIBE_RESULT(<nonce>) completion
-# sentinel, DENYING any out-of-allowlist permission prompt so the worker never stalls.
+# Drives the worker HEADLESS via ss_run_worker (claude -p, no tmux/pane/send-keys):
+# resumes the pair's WARM Claude session (--resume <worker-session-id>), or mints a
+# fresh one (--session-id <uuid>) on the first turn. Completion = the worker's bare
+# SCRIBE_RESULT: wrote|noop read from the process's --output-format json .result.
+# The worker-session-id is read/minted/persisted INSIDE the held per-(session,job)
+# turn lock so two near-simultaneous first turns can't double-mint. The session-
+# establishing flags (--add-dir … --permission-mode … --disallowed-tools …) are
+# passed ONLY on a mint; a --resume turn re-passes none (byte-identical-prefix
+# caching invariant — scribe.md "Caching"). units is touched ONLY on `wrote`.
 
 set -uo pipefail
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 source "$SCRIPT_DIR/lib.sh"
 
-SID="$1"; JOB="$2"; WORKER="$3"; PROJECT="$4"; CWD="$5"; MANIFEST="$6"; DISPATCH_FILE="$7"; NONCE="${8:-}"
-# A stale dispatcher nohup'd by an OLD hook.sh (a cross-version reinstall window) or a
-# manual invocation may omit the nonce; log + exit 0 rather than die under `set -u`.
-[[ -n "$NONCE" ]] || { ss_log "dispatch: ABORT missing nonce job=${JOB:-?} session=${SID:-?} (stale dispatcher?)"; exit 0; }
+SID="$1"; JOB="$2"; WORKER="$3"; PROJECT="$4"; CWD="$5"; MANIFEST="$6"; DISPATCH_FILE="$7"
 
-WINDOW="$(ss_window_name "$WORKER" "$SID")"
 SCOPE="$(ss_frontmatter_value "$MANIFEST" scope)"
 SUBTREE="$(ss_scribe_subtree_dir "$PROJECT" "$SCOPE")"
 
-# Per-window TURN LOCK — held across the WHOLE drive (spawn + every paste + the
-# SUSPECT retry + the units touch), released in a trap on any exit. Acquired
-# TRY-ONCE (timeout 0): a second dispatcher for the same window (a Stop firing
-# while a turn is still running on a live worker) finds the LIVE holder, logs
-# DROPPED and exits 0 WITHOUT spawning, driving, or pasting — the running worker is
-# never interrupted mid-turn. Safe because the cursor advanced at dispatch (S5), so
-# a dropped dispatch leaves no gap. A DEAD holder PID (crashed prior dispatcher) is
-# reclaimed by the PID-aware primitive, so a healthy 240s turn is never stolen.
+# Per-(session,job) TURN LOCK — held across the WHOLE drive (the worker-session-id
+# lookup/mint/persist + the headless run + the SUSPECT retry + the units touch),
+# released in a trap on any exit. Keyed off a SANITIZED (session, job) identity (the
+# session UUID is safe, but the job name may carry chars illegal in a path), NOT a
+# window name (there is no window under the headless transport). Acquired TRY-ONCE
+# (timeout 0): a second dispatcher for the same pair (a Stop firing while a turn is
+# still running) finds the LIVE holder, logs DROPPED and exits 0 WITHOUT spawning or
+# driving — the running worker is never interrupted mid-turn. Safe because the cursor
+# advanced at dispatch (S5), so a dropped dispatch leaves no gap. A DEAD holder PID
+# (crashed prior dispatcher) is reclaimed by the PID-aware primitive, so a healthy
+# 240s turn is never stolen.
 mkdir -p "$SS_LOCKS_DIR" 2>/dev/null || true
-TURN_LOCK="$SS_LOCKS_DIR/turn-${WINDOW}.lockdir"
+# Sanitize EACH component separately (strip hyphens too), then join with a single '-'.
+# A combined `printf '%s-%s' | tr -c '...-' '_'` keeps hyphens, so (sid=a, job=b-c) and
+# (sid=a-b, job=c) would collide onto one lock — and job names DO contain hyphens
+# (doc-updater, daily-journal) while session ids are hyphenated UUIDs. The single '-' is
+# now the only hyphen, an unambiguous boundary.
+SAFE_SID="$(printf '%s' "$SID" | tr -c 'A-Za-z0-9_' '_')"
+SAFE_JOB="$(printf '%s' "$JOB" | tr -c 'A-Za-z0-9_' '_')"
+SAFE_KEY="${SAFE_SID}-${SAFE_JOB}"
+TURN_LOCK="$SS_LOCKS_DIR/turn-${SAFE_KEY}.lockdir"
 if ! ss_acquire_lock "$TURN_LOCK" 0; then
-  ss_log "dispatch: DROPPED (busy worker) job=$JOB session=$SID window=$WINDOW"
+  ss_log "dispatch: DROPPED (busy worker) job=$JOB session=$SID"
   exit 0
 fi
-# Set the cleanup trap ONLY after the lock is held. It kills the worker window
-# post-turn (success or abort — workers are now cold + fresh per dispatch) and
-# removes the dispatch temp. CRITICAL: it must be set AFTER the try-once acquire so
-# a DROPPED second dispatcher (which exits 0 above, before this line) never kills
-# the LIVE holder's window or deletes a file it doesn't own.
-trap 'ss_tmux_kill_window "$WINDOW"; rm -f "$DISPATCH_FILE"; ss_release_lock "$TURN_LOCK"' EXIT
+# Set the cleanup trap ONLY after the lock is held: remove the dispatch temp + release
+# the lock. There is NO window to kill under the headless transport (ss_run_worker owns
+# and reaps its own child process group). CRITICAL: set AFTER the try-once acquire so a
+# DROPPED second dispatcher (which exits 0 above, before this line) never deletes a file
+# it doesn't own or releases a lock it never held.
+trap 'rm -f "$DISPATCH_FILE"; ss_release_lock "$TURN_LOCK"' EXIT
 
-ss_tmux_ensure_session
-
-# Clamps + allowlist computed ONCE (always cold now — no warm/cold branch).
-# Bash clamp for the SCRIBE phase: lifted ONLY when allow-bash is exactly `true`
-# (the whole-job grant). `allow-bash: dream` lifts the dream spawn only — the
-# scribe worker stays acceptEdits + Bash-clamped (job-agent.md → allow-bash
-# per-phase). Any other value (absent/false) clamps.
+# --- Session-establishing flags (mint-only) -------------------------------------
+# Permission MODE + clamp keyed on the allow-bash opt-in for the SCRIBE phase. Lifted
+# ONLY when allow-bash is exactly `true` (the whole-job grant); `allow-bash: dream`
+# lifts the dream spawn only — the scribe worker stays acceptEdits + Bash-clamped
+# (job-agent.md → allow-bash per-phase). Any other value (absent/false) clamps.
+#   default      — acceptEdits (--add-dir IS the write boundary, V5) + --disallowed-tools Bash.
+#   allow-bash   — bypassPermissions (acceptEdits won't auto-approve Bash; each command
+#                  would otherwise stall a headless worker with no TTY to answer).
 if [[ "$(ss_frontmatter_value "$MANIFEST" allow-bash)" == "true" ]]; then
-  export SS_DISALLOW_BASH=0
+  MODE=bypassPermissions; CLAMP=()
   ss_log "dispatch: allow-bash=true job=$JOB (Bash clamp LIFTED by opt-in)"
 else
-  export SS_DISALLOW_BASH=1
+  MODE=acceptEdits; CLAMP=(--disallowed-tools Bash)
 fi
-# Spawn-tool clamp: clamp (=1) when the worker's agent file has NO explicit
-# `tools:` key; leave it (=0) when it does (claude's native strict allowlist
-# governs the listed case — a helper-orchestrating worker that lists Agent keeps
-# it). job-agent.md → spawn-tool clamp.
-if ss_worker_has_tools_key "$WORKER"; then
-  export SS_DISALLOW_SPAWN_TOOL=0
-else
-  export SS_DISALLOW_SPAWN_TOOL=1
+# Spawn-tool clamp: clamp the sub-agent spawn tool when the worker's agent file has NO
+# explicit `tools:` key; leave it when it does (claude's native strict allowlist
+# governs — a helper-orchestrating worker that lists Agent keeps it). job-agent.md →
+# spawn-tool clamp. The live tool name varies by claude version (Task vs Agent), so
+# disallow BOTH names — naming only one would no-op on a build using the other.
+if ! ss_worker_has_tools_key "$WORKER"; then
+  if [[ ${#CLAMP[@]} -gt 0 ]]; then CLAMP=(--disallowed-tools Bash Task Agent)
+  else CLAMP=(--disallowed-tools Task Agent); fi
 fi
-ADD_DIR="$(ss_build_add_dir_args "$SUBTREE" "$CWD" "$MANIFEST")"
+# Full allowlist via --add-dir (decision S12=A): the store SUBTREE + the project cwd +
+# the contract's declared dirs. ss_build_add_dir_args echoes "--add-dir X --add-dir Y ";
+# split into an array so each path is its own argv element for ss_run_worker.
+ADD_DIR_ARR=()
+read -r -a ADD_DIR_ARR <<< "$(ss_build_add_dir_args "$SUBTREE" "$CWD" "$MANIFEST")"
+# Guard the possibly-empty CLAMP for bash 3.2 (macOS, the live dev-Mac): under `set -u`
+# a bare "${CLAMP[@]}" aborts when CLAMP=() (allow-bash=true). ADD_DIR_ARR is always
+# non-empty (--add-dir $SUBTREE seeds it). Mirrors dream-trigger.sh.
+MINT_FLAGS=( "${ADD_DIR_ARR[@]}" ${CLAMP[@]+"${CLAMP[@]}"} )
 
-# The driver waits for the worker's OWN turn's completion sentinel: the
-# nonce-bearing SCRIBE_RESULT(<nonce>). A fresh nonce can't appear in the pasted
-# diff, a stale turn, or mid-turn narration — so the match is this turn's real
-# completion, not an echoed/stale one.
-SENTINEL_RE='SCRIBE_RESULT\('"$NONCE"'\)[: =]+(wrote|noop)'
-
-# spawn_and_drive — kill any prior window, spawn a fresh COLD worker, paste the
-# diff and drive to the sentinel. Returns ss_tmux_run_turn's status (0 sentinel
-# seen, 1 timed out). Used twice: the first attempt and the SUSPECT retry.
-spawn_and_drive() {
-  ss_tmux_kill_window "$WINDOW"
-  # shellcheck disable=SC2086
-  "$SCRIPT_DIR/spawn-worker.sh" "$WINDOW" "$WORKER" "$CWD" $ADD_DIR
-  ss_tmux_run_turn "$WINDOW" "$DISPATCH_FILE" "$SENTINEL_RE" "$SS_SCRIBE_TURN_TIMEOUT"
+# --- Drive: warm-resume lifecycle ------------------------------------------------
+# drive <resume_id> — run ONE headless turn. On a resume turn pass NOTHING past <mode>
+# (caching invariant); on a mint pass the session-establishing MINT_FLAGS. Echoes
+# ss_run_worker's "<rc>\t<minted_id>\t<wrote|noop|>" line.
+drive() {
+  local resume="$1"
+  if [[ -n "$resume" ]]; then
+    ss_run_worker "$WORKER" "$CWD" "$DISPATCH_FILE" SCRIBE_RESULT "$SS_SCRIBE_TURN_TIMEOUT" "$resume" "$MODE"
+  else
+    ss_run_worker "$WORKER" "$CWD" "$DISPATCH_FILE" SCRIBE_RESULT "$SS_SCRIBE_TURN_TIMEOUT" "" "$MODE" "${MINT_FLAGS[@]}"
+  fi
 }
 
-ss_log "dispatch: sending job=$JOB session=$SID window=$WINDOW"
-OK=0
-if spawn_and_drive; then
-  OK=1
-else
-  # No SCRIBE_RESULT within the budget: a paste may have been lost, or the worker
-  # died mid-turn. Retry ONCE with a fresh cold respawn (the dispatch file is still
-  # present). Cold-uniform: there is no warm worker to re-paste into.
-  ss_log "dispatch: SUSPECT no SCRIBE_RESULT job=$JOB session=$SID — retry once (fresh cold respawn)"
-  spawn_and_drive && OK=1
+# parse_drive_result <line> — split ss_run_worker's "<rc>\t<minted>\t<val>" into the
+# globals RC / MINTED / VAL. MUST NOT use `IFS=$'\t' read` here: TAB is an IFS-WHITESPACE
+# char, so `read` COLLAPSES the two adjacent tabs of a resume/abort line ("0\t\tval")
+# and would shift the value into MINTED — overwriting the stored worker-session-id and
+# breaking the persist gate. Parameter-expansion split preserves every empty field.
+parse_drive_result() {
+  local line="$1" rest tab=$'\t'
+  RC="${line%%${tab}*}";   rest="${line#*${tab}}"
+  MINTED="${rest%%${tab}*}"; VAL="${rest#*${tab}}"
+}
+
+# Read the pair's warm worker-session-id under the held turn lock (an empty value =
+# no warm session → mint cold). The ss_flock "worker-sessions" sub-lock serializes
+# only the TSV read/write; the per-(session,job) turn lock above is what prevents two
+# first turns from racing a double-mint.
+WSID="$(ss_flock worker-sessions ss_worker_session_get "$SID" "$JOB")"
+
+ss_log "dispatch: sending job=$JOB session=$SID $([[ -n "$WSID" ]] && echo "resume=${WSID:0:8}" || echo "mint")"
+parse_drive_result "$(drive "$WSID")"
+if [[ "$RC" != 0 && -n "$WSID" ]]; then
+  # SUSPECT on a resume turn: the stored session may be missing/pruned. Fall back to a
+  # fresh COLD mint and retry once (never strand a resume into a nonexistent session).
+  ss_log "dispatch: SUSPECT resume failed job=$JOB session=$SID — fallback cold mint + retry once"
+  parse_drive_result "$(drive "")"
+elif [[ "$RC" != 0 ]]; then
+  # SUSPECT on a mint (no SCRIBE_RESULT / non-zero / is_error / timeout): retry once
+  # with a fresh mint (the dispatch file is still present).
+  ss_log "dispatch: SUSPECT no SCRIBE_RESULT job=$JOB session=$SID — retry once (fresh mint)"
+  parse_drive_result "$(drive "")"
 fi
 
-if (( OK == 1 )); then
-  ss_log "dispatch: done job=$JOB session=$SID window=$WINDOW"
-  # The sentinel matched: re-capture the pane to read wrote/noop (the nonce-bearing
-  # last match). Lenient grep (markdown may mangle the line); last match.
-  RESULT="$(ss_tmux_capture "$WINDOW" | grep -oE "$SENTINEL_RE" | tail -1)"
-  if [[ "$RESULT" == *noop* ]]; then
-    ss_log "dispatch: noop job=$JOB session=$SID (no units touch)"
-  elif [[ "$RESULT" == *wrote* ]]; then
-    # __all__ for a global job's dirtiness key; resolved cwd otherwise. cwd is
-    # ALWAYS the real (pwd -P) session cwd so even a global unit records which
-    # project produced the signal.
-    RESOLVED_CWD="$( (cd "$CWD" 2>/dev/null && pwd -P) || printf '%s' "$CWD" )"
-    if [[ "$SCOPE" == "global" ]]; then UNIT="__all__"; else UNIT="$RESOLVED_CWD"; fi
-    TS="$(date +%s)"
-    # A lock timeout must never abort the dispatch — log and continue.
-    if ss_flock units ss_units_touch "$UNIT" "$JOB" "$RESOLVED_CWD" "$PROJECT" "$TS"; then
-      ss_log "dispatch: wrote job=$JOB session=$SID unit=$UNIT ts=$TS (units touched)"
-    else
-      ss_log "dispatch: units touch FAILED (lock) job=$JOB session=$SID unit=$UNIT (dirtiness may lag)"
-    fi
+# Persist the minted worker-session-id ONLY after a clean completion (a half-minted id
+# must never strand a future resume into a nonexistent session). A clean RESUME keeps
+# the existing WSID (MINTED is empty — nothing to write). Done under the held turn lock.
+if [[ "$RC" == 0 && -n "$MINTED" ]]; then
+  ss_flock worker-sessions ss_worker_session_set "$SID" "$JOB" "$MINTED"
+fi
+
+# --- wrote|noop → units (from ss_run_worker's parsed value; no second capture) ---
+if [[ "$RC" == 0 && "$VAL" == wrote ]]; then
+  ss_log "dispatch: done job=$JOB session=$SID (SCRIBE_RESULT: wrote)"
+  # __all__ for a global job's dirtiness key; resolved cwd otherwise. cwd is ALWAYS the
+  # real (pwd -P) session cwd so even a global unit records which project produced it.
+  RESOLVED_CWD="$( (cd "$CWD" 2>/dev/null && pwd -P) || printf '%s' "$CWD" )"
+  if [[ "$SCOPE" == "global" ]]; then UNIT="__all__"; else UNIT="$RESOLVED_CWD"; fi
+  TS="$(date +%s)"
+  # A lock timeout must never abort the dispatch — log and continue.
+  if ss_flock units ss_units_touch "$UNIT" "$JOB" "$RESOLVED_CWD" "$PROJECT" "$TS"; then
+    ss_log "dispatch: wrote job=$JOB session=$SID unit=$UNIT ts=$TS (units touched)"
   else
-    # OK but the sentinel value didn't parse as wrote|noop (e.g. it scrolled off the
-    # captured pane before the re-read). Conservative: touch nothing, but log the gap.
-    ss_log "dispatch: WARN job=$JOB session=$SID — SCRIBE_RESULT matched but value unparseable; units NOT touched"
+    ss_log "dispatch: units touch FAILED (lock) job=$JOB session=$SID unit=$UNIT (dirtiness may lag)"
   fi
+elif [[ "$RC" == 0 && "$VAL" == noop ]]; then
+  ss_log "dispatch: noop job=$JOB session=$SID (no units touch)"
 else
-  # No sentinel after the retry: the worker produced no proof-of-run (paste lost,
-  # died mid-turn, or never printed its sentinel). Do NOT touch units (touching
+  # No clean SCRIBE_RESULT after the retry (non-zero exit, .is_error, timeout, or an
+  # absent sentinel): the worker produced no proof-of-run. Do NOT touch units (touching
   # would manufacture phantom dirtiness). The observation is dropped (the cursor
   # advanced at dispatch, S5) — logged so the gap is visible.
   ss_log "dispatch: ABORTED job=$JOB session=$SID — no SCRIBE_RESULT after retry; units NOT touched (observation dropped)"

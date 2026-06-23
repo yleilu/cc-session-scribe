@@ -21,7 +21,7 @@ Bash-clamped — only this dream spawn lifts the clamp.)
 The framework pastes one header line:
 
 ```
-[dream job:doc-updater project:<PROJECT> cwd:<CWD> date:<DATE> store:<STORE-BASE> scope:<SCOPE> since_epoch:N nonce:<NONCE>]
+[dream job:doc-updater project:<PROJECT> cwd:<CWD> date:<DATE> store:<STORE-BASE> scope:<SCOPE> since_epoch:N]
 <instruction to read the new scribe output past the watermark and act>
 ```
 
@@ -34,8 +34,6 @@ store subtree, and no `unit:` token):
 - `date:<DATE>` — **today** as `YYYY-MM-DD`; use it as `<date>` in the dream-out.
 - `store:<STORE-BASE>` — the store base; compose your store paths from it.
 - `since_epoch:N` — the watermark; process scribe output produced at or after it.
-- `nonce:<NONCE>` — a fresh per-turn token; echo it verbatim in your completion
-  sentinel (see *Done*). Not part of any path.
 
 ## Where things live (build these paths yourself)
 
@@ -137,24 +135,21 @@ your store writes are unconfined anyway. Two locations matter:
 
 ## Done
 
-End your turn with exactly one final line as your **LAST line** — `wrote` if you
-wrote a patch this run, `noop` if you proposed/wrote nothing. Echo this turn's
-nonce: read the `nonce:<NONCE>` token from the dispatch header and put that exact
-value inside the parens:
+End your turn with exactly one bare final line as your **LAST line** — `wrote` if
+you wrote a patch this run, `noop` if you proposed/wrote nothing:
 
 ```
-DREAM_RESULT(<NONCE>): wrote
+DREAM_RESULT: wrote
 ```
 
 or
 
 ```
-DREAM_RESULT(<NONCE>): noop
+DREAM_RESULT: noop
 ```
 
-This line is the **primary completion signal**: the framework polls your pane for
-this nonce-bearing line to drive the turn, and the dream watermark advances ONLY
-when it is detected. So the nonce MUST be the literal value from the header
-(never a bare `DREAM_RESULT:`), and it MUST be the last thing you print — an
-absent sentinel means the run is retried, then aborted without advancing the
-watermark.
+This line is the **completion signal**: the framework reads it from the process's
+`--output-format json` `.result` (the last line of your final message), and the
+dream watermark advances ONLY when it is detected. So it MUST be the bare token
+and the last thing you print — an absent sentinel means the run is retried, then
+aborted without advancing the watermark.

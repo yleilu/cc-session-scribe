@@ -1,16 +1,17 @@
 #!/bin/bash
 # lib.sh — shared helpers for cc-session-scribe.
-# Sourced by hook.sh, hook-dispatcher.sh, recycle.sh, spawn-worker.sh,
-# dream-trigger.sh. Ported from the proven session-scribe M1 lib with the
-# redesign deltas (consolidated TSV state under one dir; plugin-root discovery;
-# cc-session-scribe namespace). macOS bash 3.2 / BSD-safe; mkdir-based locks.
+# Sourced by hook.sh, hook-dispatcher.sh, recycle.sh, dream-trigger.sh. Ported
+# from the proven session-scribe M1 lib with the redesign deltas (consolidated
+# TSV state under one dir; plugin-root discovery; cc-session-scribe namespace).
+# macOS bash 3.2 / BSD-safe; mkdir-based locks.
 #
 # M0 scope: plugin-root discovery, the consolidated state paths, logging, and
-# the generic lock primitives. TSV cursors/watermarks helpers, tmux driving,
-# and diff extraction land in M1/M2.
+# the generic lock primitives. TSV cursors/watermarks helpers, diff extraction,
+# and the headless ss_run_worker drive primitive (claude -p; no tmux) land in
+# M1/M2.
 
 # -uo pipefail only (NOT -e). lib.sh is SOURCED: an entry script that wants -e sets
-# it itself BEFORE sourcing (hook.sh, spawn-worker.sh keep their own -e). The
+# it itself BEFORE sourcing (hook.sh keeps its own -e). The
 # long-running dispatchers (hook-dispatcher, dream-trigger, recycle) deliberately
 # run WITHOUT -e so a single command-substitution failure — an absent SCRIBE_RESULT
 # sentinel (the spec's fail-safe path), a lock timeout — doesn't abort the cycle and
@@ -40,10 +41,10 @@ fi
 SS_CURSORS="${SS_CURSORS:-$SS_STATE_DIR/cursors}"        # TSV: session  job  cursor  last-run-ts (M1)
 SS_WATERMARKS="${SS_WATERMARKS:-$SS_STATE_DIR/watermarks}" # TSV: unit  job  committed_through  last_run  status (M2)
 SS_UNITS="${SS_UNITS:-$SS_STATE_DIR/units}"             # TSV: unit  job  cwd  project_label  last_wrote_ts (M3 dirtiness; spec: overview.md "units" row)
-SS_TMUX_SESSION="${SS_TMUX_SESSION:-cc-session-scribe}"
+SS_WORKER_SESSIONS="${SS_WORKER_SESSIONS:-$SS_STATE_DIR/worker-sessions}" # TSV: session  job  worker-session-id (3ST-8 warm resume)
 SS_DISPATCHER="${SS_DISPATCHER:-$SS_PLUGIN_ROOT/scripts/hook-dispatcher.sh}"
 # claude binary: prefer PATH (hook runs inside a claude session), fall back to
-# the common install location (tmux's spawned shell may lack ~/.local/bin).
+# the common install location (a backgrounded dispatcher shell may lack ~/.local/bin).
 SS_CLAUDE_BIN="${SS_CLAUDE_BIN:-$(command -v claude 2>/dev/null || echo "$HOME/.local/bin/claude")}"
 SS_TMP_PREFIX="${SS_TMP_PREFIX:-/tmp/cc-session-scribe-dispatch}"
 
@@ -54,9 +55,6 @@ SS_TMP_PREFIX="${SS_TMP_PREFIX:-/tmp/cc-session-scribe-dispatch}"
 # honesty surfaces; the runtime threshold below stays silent (it runs on every Stop,
 # so a WARN here would fire on every event for a spec-legal form).
 SS_THRESHOLD="${SS_THRESHOLD:-5}"
-
-# Worker-ready detection (M1 driving).
-SS_READY_TIMEOUT="${SS_READY_TIMEOUT:-60}"
 
 # --- Logging ---
 ss_log() {
@@ -173,7 +171,7 @@ ss_flock() {
 }
 
 # ============================================================================
-# M1 additions — scribe multi-job: TSV cursors, diff, tmux driving, discovery.
+# M1 additions — scribe multi-job: TSV cursors, diff, headless driving, discovery.
 # ============================================================================
 
 # --- cursors TSV: one line per (session, job): sid \t job \t cursor \t last_run_ts ---
@@ -194,6 +192,26 @@ ss_cursor_set() {
   fi
   printf '%s\t%s\t%s\t%s\n' "$sid" "$job" "$cursor" "$ts" >> "$tmp"
   mv "$tmp" "$SS_CURSORS"
+}
+
+# --- worker-sessions TSV: one line per (session, job): sid \t job \t worker_session_id ---
+# The per-(observed-session, job) resumable Claude session UUID a warm scribe --resumes.
+# Minted on the first turn (passed as --session-id), reused via --resume, re-minted on a
+# missing-session fallback. Persisted ONLY after a clean completion (see ss_run_worker), so a
+# half-minted id never strands a resume into a nonexistent session. Wrap in ss_flock "worker-sessions".
+ss_worker_session_get() {
+  local sid="$1" job="$2"
+  [[ -f "$SS_WORKER_SESSIONS" ]] || return 0
+  awk -F'\t' -v s="$sid" -v j="$job" '$1==s && $2==j {print $3; exit}' "$SS_WORKER_SESSIONS"
+}
+
+ss_worker_session_set() {
+  local sid="$1" job="$2" wsid="$3"
+  ss_state_init
+  local tmp; tmp="$(mktemp "${SS_WORKER_SESSIONS}.XXXXXX")"
+  [[ -f "$SS_WORKER_SESSIONS" ]] && awk -F'\t' -v s="$sid" -v j="$job" '!($1==s && $2==j)' "$SS_WORKER_SESSIONS" > "$tmp"
+  printf '%s\t%s\t%s\n' "$sid" "$job" "$wsid" >> "$tmp"
+  mv "$tmp" "$SS_WORKER_SESSIONS"
 }
 
 # --- Count new USER messages in JSONL since cursor (user-only — decision S4) ---
@@ -234,45 +252,6 @@ ss_extract_diff() {
   fi
 }
 
-# --- Deterministic tmux window name (decision S14): <worker>-<first8(sid)> ---
-# The live tmux server is the worker->window map; spawn and resume compute this
-# identically, so a mismatch degrades to a (correct) cold re-spawn.
-ss_window_name() {
-  local worker="$1" sid="$2"
-  printf '%s-%s' "$worker" "${sid:0:8}"
-}
-
-ss_tmux_ensure_session() {
-  tmux has-session -t "$SS_TMUX_SESSION" 2>/dev/null && return 0
-  # Tolerate a concurrent create: on a single Stop, hook.sh forks one dispatcher
-  # per due job in parallel, so several may reach here at once — the loser's
-  # new-session errors harmlessly rather than aborting the spawn.
-  if tmux new-session -d -s "$SS_TMUX_SESSION" -n main 2>/dev/null; then
-    ss_log "tmux: created session $SS_TMUX_SESSION"
-  fi
-}
-
-ss_tmux_has_window() {
-  tmux list-windows -t "$SS_TMUX_SESSION" -F '#W' 2>/dev/null | grep -qFx "$1"
-}
-
-ss_tmux_kill_window() {
-  tmux kill-window -t "${SS_TMUX_SESSION}:$1" 2>/dev/null || true
-}
-
-ss_tmux_capture() {
-  tmux capture-pane -t "${SS_TMUX_SESSION}:$1" -p -J 2>/dev/null
-}
-
-# A worker is fully initialized (input-ready, not just showing a transient `❯`
-# during startup) once the permission-mode footer is painted. spawn-worker waits
-# for THIS before the first paste — a bare `❯` matches too early and the paste is
-# lost. Match either footer: "accept edits on" (default jobs) or "bypass
-# permissions on" (allow-bash jobs run in bypassPermissions — see spawn-worker).
-SS_SPAWN_READY_PATTERN="${SS_SPAWN_READY_PATTERN:-(accept edits on|bypass permissions on)}"
-# Cold-spawn ready-wait (seconds), tunable: the worker TUI's first paint is slow
-# over SSH / under load, so raise this for VM/remote runs (e.g. SS_SPAWN_TIMEOUT=180).
-SS_SPAWN_TIMEOUT="${SS_SPAWN_TIMEOUT:-90}"
 # Scribe turn budget (seconds): how long the dispatcher drives ONE scribe turn
 # before giving up. A COLD first turn (model spin-up + reading the diff) can run
 # ~2.5min; the old hardcoded 150 spuriously TIMEOUT'd a worker that HAD already
@@ -293,82 +272,108 @@ SS_DREAM_TURN_TIMEOUT="${SS_DREAM_TURN_TIMEOUT:-480}"
 # so a contract can tell it received a prefix rather than the full window.
 SS_DIFF_CAP="${SS_DIFF_CAP:-4000}"
 
-# ss_tmux_wait_for <window> <pattern> [<timeout>] — generic pane-pattern wait.
-ss_tmux_wait_for() {
-  local name="$1" pat="$2" timeout="${3:-$SS_READY_TIMEOUT}"
-  local deadline=$(( $(date +%s) + timeout ))
-  while (( $(date +%s) < deadline )); do
-    ss_tmux_capture "$name" | grep -qE "$pat" && return 0
-    sleep 0.5
-  done
-  return 1
+# ss_uuid — RFC-ish UUID for --session-id minting (uuidgen if present, else /dev/urandom; BSD-safe).
+ss_uuid() {
+  if command -v uuidgen >/dev/null 2>&1; then uuidgen | tr 'A-Z' 'a-z'; return; fi
+  local h; h="$(od -An -N16 -tx1 /dev/urandom 2>/dev/null | tr -dc 'a-f0-9')"
+  printf '%s-%s-%s-%s-%s\n' "${h:0:8}" "${h:8:4}" "${h:12:4}" "${h:16:4}" "${h:20:12}"
 }
 
-# Send a line then Enter. The 1s gap lets the TUI consume the literal text before
-# Enter is treated as submit (0.1s is unreliable on a fresh spawn).
-ss_tmux_send_line() {
-  local name="$1" line="$2"
-  tmux send-keys -t "${SS_TMUX_SESSION}:${name}" -l -- "$line"
-  sleep 1
-  tmux send-keys -t "${SS_TMUX_SESSION}:${name}" Enter
-}
+# ss_run_worker — THE headless drive primitive (shared by scribe + dream).
+# Args:  <worker-agent> <cwd> <dispatch_file> <sentinel_token> <max_secs> <resume_id> <mode> <clamp_args...>
+#   <sentinel_token>  = SCRIBE_RESULT | DREAM_RESULT (bare; NO nonce).
+#   <resume_id>       = a worker-session-id to --resume, OR "" to mint cold (dream always "").
+#   <mode>            = acceptEdits | bypassPermissions (per SS_DISALLOW_BASH; selected by caller).
+#   <clamp_args...>   = the SESSION-ESTABLISHING flags: --add-dir … --disallowed-tools …
+#                       Passed ONLY on a mint (cold/first turn). On a --resume turn the caller passes
+#                       NONE of these (byte-identical-prefix caching invariant; scribe.md "Caching").
+# Behavior: run `claude -p "<dispatch>"` headless, bounded by a portable bash-watchdog (kills the child
+# PROCESS GROUP at <max_secs>; no GNU `timeout`), capture --output-format json stdout, and read .result.
+# Echoes to STDOUT exactly one line: "<rc>\t<minted_id>\t<wrote|noop|>" where
+#   rc        = 0 iff exit 0 AND .is_error==false AND the bare sentinel matched .result; else 1.
+#   minted_id = the fresh UUID this call generated for a mint, else "" (a --resume turn re-uses caller's id).
+#   wrote|noop= the parsed sentinel value (empty if rc=1). The CALLER persists minted_id ONLY when rc=0.
+# Diagnostics (version log, denials, .session_id mismatch) go to ss_log, never to stdout.
+ss_run_worker() {
+  local worker="$1" cwd="$2" dispatch="$3" token="$4" max="$5" resume_id="$6" mode="$7"; shift 7
+  local clamp_args=( "$@" )                       # --add-dir … --disallowed-tools … (mint only)
+  [[ -d "$cwd" ]] || cwd="$HOME"
 
-# Send multi-line content (a diff) as a single paste, then submit. Pasting
-# avoids per-line Enter mis-submits that `send-keys -l` would cause.
-ss_tmux_send_file() {
-  local name="$1" file="$2"
-  tmux load-buffer -b ss-diff "$file" 2>/dev/null || return 1
-  tmux paste-buffer -t "${SS_TMUX_SESSION}:${name}" -b ss-diff -d 2>/dev/null || true
-  sleep 1
-  tmux send-keys -t "${SS_TMUX_SESSION}:${name}" Enter
-}
+  # Build argv as an ARRAY (no string interpolation): the dispatch rides in the positional -p prompt
+  # and may carry shell metacharacters / a literal SCRIBE_RESULT line; an array passes it as one argv
+  # element so nothing is re-evaluated and the diff can never break the invocation. The prompt is read
+  # from the dispatch FILE via "$(cat …)" so embedded newlines/quotes/$ survive intact.
+  local minted_id="" prompt; prompt="$(cat "$dispatch")"
+  local argv=( "$SS_CLAUDE_BIN" -p "$prompt" --agent "$worker" --output-format json )
+  if [[ -n "$resume_id" ]]; then
+    argv+=( --resume "$resume_id" )               # WARM: session-establishing flags NOT re-passed
+  else
+    minted_id="$(ss_uuid)"
+    argv+=( --session-id "$minted_id" --permission-mode "$mode" "${clamp_args[@]}" )
+  fi
 
-# --- Permission-dialog signature (out-of-allowlist write → the driver denies) ---
-# A permission/confirm dialog shows a numbered "❯ 1." choice list with a
-# "Do you want to" / "allow" prompt; the ready prompt has none of that.
-SS_PERM_DIALOG_PATTERN="${SS_PERM_DIALOG_PATTERN:-(Do you want|❯ 1\.|allow all edits)}"
-ss_tmux_is_perm_dialog() {
-  ss_tmux_capture "$1" | grep -qE "$SS_PERM_DIALOG_PATTERN"
-}
+  ss_log "run: worker=$worker mode=$mode $([[ -n "$resume_id" ]] && echo "resume=${resume_id:0:8}" || echo "mint=${minted_id:0:8}") cwd=$cwd"
 
-# ss_nonce — fresh random per-turn token. The dispatch header carries it and the
-# worker echoes it inside its completion sentinel (SCRIBE_RESULT(<nonce>) /
-# DREAM_RESULT(<nonce>)); the driver polls for the NONCE-BEARING line. A fresh
-# random nonce can't appear in the pasted dispatch (which echoes the observed diff,
-# possibly a cc-session-scribe session carrying a literal SCRIBE_RESULT), in a stale
-# prior turn, or (practically) in mid-turn narration — so it can't false-complete.
-ss_nonce() {
-  local n
-  n="$(od -An -N8 -tx1 /dev/urandom 2>/dev/null | tr -dc 'a-f0-9')"
-  [[ -n "$n" ]] || n="$(date +%s)$$$RANDOM"
-  printf '%s' "$n"
-}
+  # --- Run headless in its OWN process group; poll-based watchdog kills the GROUP at the deadline ---
+  local out; out="$(mktemp "${SS_TMP_PREFIX}.out.XXXXXX")"
+  # The child runs in a NEW process group so a timed-out -p child (and any sub-agent it spawned)
+  # cannot survive to write after ABORT. `set -m` (job control) puts the backgrounded job in its own
+  # pgid; we signal the whole group via the negative pgid (kill -SIG -"$child"). bash 3.2 / BSD safe.
+  #
+  # SINGLE-killer poll loop (no separate racing watchdog subshell): the killer fires exactly once,
+  # from inside the loop, ONLY while `kill -0 "$child"` confirms the child is still alive — then it
+  # breaks and reaps. A delayed/backgrounded watchdog that kills AFTER the parent reaps is unsafe:
+  # the child PID/pgid is recycled the instant it's reaped (a parse helper — jq/grep — can land in
+  # pgid "$child"), so a deferred `kill -KILL -"$child"` would deterministically nuke an innocent
+  # group (the dispatcher itself). Polling keeps the kill and the liveness check race-free.
+  #
+  # NB: do NOT bracket this in `set +e` / `set -e` — lib.sh runs `-uo pipefail` (NEVER `-e`; see the
+  # header), and an empty-result `grep -oE` below legitimately exits 1; re-enabling `-e` here would
+  # let that (and pipefail) abort the whole dispatcher on every noop/timeout/failure turn.
+  ( set -m
+    CC_SESSION_SCRIBE_WORKER=1 ENABLE_PROMPT_CACHING_1H=1 "${argv[@]}" >"$out" 2>>"$SS_LOG" &
+    local child=$!
+    local deadline=$(( $(date +%s) + max ))
+    while kill -0 "$child" 2>/dev/null; do
+      if (( $(date +%s) >= deadline )); then
+        kill -TERM -"$child" 2>/dev/null       # ABORT the whole group (child + any sub-agents)
+        sleep 2
+        kill -KILL -"$child" 2>/dev/null        # child still alive here (we never reaped it yet)
+        break
+      fi
+      sleep 0.3
+    done
+    wait "$child"; exit $?                       # propagate the child's real exit (143 on a kill)
+  )
+  local exitcode=$?
 
-# ss_tmux_run_turn <window> <file> <sentinel_re> [<max_secs>] — paste <file> as one
-# turn and drive it to completion by WAITING FOR THE COMPLETION SENTINEL on the pane.
-# <sentinel_re> is the caller's NONCE-BEARING regex, e.g.
-# 'SCRIBE_RESULT\('"$NONCE"'\)[: =]+(wrote|noop)'. The sentinel IS completion: no
-# start-gate, no pane-quiescence/cksum phase. While polling, DENY any off-script
-# permission dialog so the worker never stalls. Returns 0 the moment the sentinel
-# matches, 1 if it never appears within <max_secs>. Version-INDEPENDENT: it matches a
-# string the JOB prints, not Claude's TUI chrome.
-ss_tmux_run_turn() {
-  local name="$1" file="$2" re="$3" max="${4:-240}"
-  ss_tmux_send_file "$name" "$file"
-  local deadline=$(( $(date +%s) + max ))
-  while (( $(date +%s) < deadline )); do
-    if ss_tmux_is_perm_dialog "$name"; then
-      tmux send-keys -t "$SS_TMUX_SESSION:$name" Escape 2>/dev/null || true
-      ss_log "drive: denied off-script prompt window=$name"
-      sleep 1
-      continue
-    fi
-    if ss_tmux_capture "$name" | grep -qE "$re"; then
-      return 0
-    fi
-    sleep 0.5
-  done
-  return 1
+  # --- Parse the outcome from the captured JSON ---
+  local is_err result session_id ver denials
+  # NB: NOT `.is_error // true` — jq's `//` treats a literal `false` as empty and would
+  # fall through to `true`, reporting EVERY clean turn (is_error:false) as an error. Default
+  # to true ONLY when the key is absent/null (missing/garbage JSON ⇒ assume error).
+  is_err="$(jq -r 'if .is_error == null then true else .is_error end' "$out" 2>/dev/null || echo true)"
+  result="$(jq -r '.result // ""' "$out" 2>/dev/null || echo "")"
+  session_id="$(jq -r '.session_id // ""' "$out" 2>/dev/null || echo "")"
+  denials="$(jq -r '(.permission_denials | length) // 0' "$out" 2>/dev/null || echo 0)"
+  ver="$(jq -r '.model // ""' "$out" 2>/dev/null || echo "")"
+  ss_log "run: exit=$exitcode is_error=$is_err denials=$denials model=$ver session_id=${session_id:0:8}"
+  # .session_id mismatch on a resume is log-only diagnostic (resume preserves it; never a gate).
+  if [[ -n "$resume_id" && -n "$session_id" && "$session_id" != "$resume_id" ]]; then
+    ss_log "run: WARN resumed=${resume_id:0:8} but .session_id=${session_id:0:8} (diagnostic only)"
+  fi
+
+  # Lenient sentinel match over .result text (last match wins). Spec adopts the lenient rule, NOT
+  # strict last-physical-line equality (a chatty final message may trail prose after the sentinel).
+  local hit; hit="$(printf '%s' "$result" | grep -oE "${token}[: =]+(wrote|noop)" | tail -1 || true)"
+  local val=""; case "$hit" in *wrote*) val=wrote ;; *noop*) val=noop ;; esac
+
+  rm -f "$out"
+  if [[ "$exitcode" -eq 0 && "$is_err" == "false" && -n "$val" ]]; then
+    printf '0\t%s\t%s\n' "$minted_id" "$val"
+  else
+    printf '1\t%s\t\n' "$minted_id"
+  fi
 }
 
 # --- Job discovery: scan ~/.claude/agents/ for cc-session-scribe-tagged jobs ---
