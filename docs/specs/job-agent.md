@@ -447,8 +447,12 @@ for the fixtures' acts and locations.)
   — a bypass-mode worker wrote a file outside every granted dir), so `allow-bash` (bypass) workers
   are **unconfined by `--add-dir`**. The **no-out-of-dir-write** block (under `acceptEdits`) holds, and **headless `claude -p`
   never stalls** on an out-of-allowlist write — there is no interactive permission prompt to
-  hang on; the write is refused and the turn proceeds (the write still never happens). *(The
-  headless structural denial is a code-phase gate still to force-test — see the redesign plan.)*
+  hang on; the write is refused and the turn proceeds. **VM-verified (3ST-8, force-tested):** the
+  out-of-scope write is denied on a cold mint *and* on a `--resume` turn — but **only because the
+  enforcement envelope (`--permission-mode` + `--add-dir` + clamp) is re-passed on every turn.** Those
+  flags are process-level, NOT stored in the session, so a *bare* `--resume` reverts to the no-deny
+  default and the write SUCCEEDS; re-passing the identical envelope restores the boundary while keeping
+  the cache (see [[cc-session-scribe/docs/specs/scribe|scribe]] → the re-pass-every-turn discipline).
 
 **Spawn mechanism — DECIDED (headless `claude -p`, VM-gate-verified 2026-06-23):**
 Entry workers launch **headless** — `claude -p "<dispatch>" --agent <worker> --output-format json`.

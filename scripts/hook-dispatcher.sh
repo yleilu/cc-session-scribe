@@ -9,8 +9,9 @@
 # The worker-session-id is read/minted/persisted INSIDE the held per-(session,job)
 # turn lock so two near-simultaneous first turns can't double-mint. The session-
 # establishing flags (--add-dir … --permission-mode … --disallowed-tools …) are
-# passed ONLY on a mint; a --resume turn re-passes none (byte-identical-prefix
-# caching invariant — scribe.md "Caching"). units is touched ONLY on `wrote`.
+# re-passed on EVERY turn (mint AND resume): they are process-level enforcement, lost
+# on a bare --resume (VM Gate 2 — an out-of-scope write SUCCEEDED), so re-asserting them
+# every turn holds the write boundary while keeping the cache. units is touched ONLY on `wrote`.
 
 set -uo pipefail
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
@@ -87,13 +88,16 @@ read -r -a ADD_DIR_ARR <<< "$(ss_build_add_dir_args "$SUBTREE" "$CWD" "$MANIFEST
 MINT_FLAGS=( "${ADD_DIR_ARR[@]}" ${CLAMP[@]+"${CLAMP[@]}"} )
 
 # --- Drive: warm-resume lifecycle ------------------------------------------------
-# drive <resume_id> — run ONE headless turn. On a resume turn pass NOTHING past <mode>
-# (caching invariant); on a mint pass the session-establishing MINT_FLAGS. Echoes
+# drive <resume_id> — run ONE headless turn. Re-pass the session-establishing MINT_FLAGS on
+# EVERY turn (mint AND resume): the --add-dir/--permission-mode/--disallowed-tools deny-boundary
+# is process-level, lost on a bare resume (VM Gate 2 — an out-of-scope write SUCCEEDED there).
+# Re-passing the IDENTICAL flags restores it and keeps the 1h cache (they do not change the cached
+# prefix — VM-verified: resume-with-flags => cache_read>0). Only the resume-id ($6) differs. Echoes
 # ss_run_worker's "<rc>\t<minted_id>\t<wrote|noop|>" line.
 drive() {
   local resume="$1"
   if [[ -n "$resume" ]]; then
-    ss_run_worker "$WORKER" "$CWD" "$DISPATCH_FILE" SCRIBE_RESULT "$SS_SCRIBE_TURN_TIMEOUT" "$resume" "$MODE"
+    ss_run_worker "$WORKER" "$CWD" "$DISPATCH_FILE" SCRIBE_RESULT "$SS_SCRIBE_TURN_TIMEOUT" "$resume" "$MODE" "${MINT_FLAGS[@]}"
   else
     ss_run_worker "$WORKER" "$CWD" "$DISPATCH_FILE" SCRIBE_RESULT "$SS_SCRIBE_TURN_TIMEOUT" "" "$MODE" "${MINT_FLAGS[@]}"
   fi

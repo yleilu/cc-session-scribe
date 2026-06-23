@@ -229,12 +229,21 @@ processes only the new diff. The discipline that keeps it firing:
 - **`ENABLE_PROMPT_CACHING_1H=1` at spawn** pins the 1-hour TTL deterministically (subscription auth
   auto-selects it, but the framework sets it explicitly so it never depends on auth detection). Never
   set `FORCE_PROMPT_CACHING_5M` / `DISABLE_PROMPT_CACHING`.
+- **Re-pass the enforcement envelope every turn (safety + cache).** `--permission-mode` and the
+  `--add-dir` / `--disallowed-tools` clamp are re-passed **identically on every turn — mint AND
+  resume**, never only on the first mint. They are **process-level enforcement, NOT stored in the
+  session**: a bare `--resume` reverts to the no-deny default and an out-of-scope write SUCCEEDS, so
+  the `--add-dir` write boundary (the **safety principle**) must be re-asserted every turn. Re-passing
+  the **identical** flags restores the boundary *and* keeps the cache — they do not change the cached
+  prompt prefix (the prompt content is already in the resumed session). **VM-verified (3ST-8):** a
+  bare-resume out-of-scope write succeeded; re-passing the flags denied it on resume with
+  `cache_read > 0`, `input_tokens ~= 2`.
 - **Byte-identical-prefix discipline.** The cached prefix — the system prompt, the agent definition,
-  the prior conversation, and the **constant** per-`(session, job)` spawn flags — must not change
-  turn-to-turn. **All volatile content** (the date, the cursor bounds, the diff) lives in the
-  **user-turn tail** (the positional `-p` dispatch, *after* the cached prefix); with the nonce gone
-  there is nothing else volatile to leak into the prefix. A drifted prefix only costs **one cold
-  write** (1.0×) that turn — degradation, never breakage.
+  the prior conversation, and the re-passed (identical) spawn flags — must not change turn-to-turn.
+  **All volatile content** (the date, the cursor bounds, the diff) lives in the **user-turn tail**
+  (the positional `-p` dispatch, *after* the cached prefix); with the nonce gone there is nothing else
+  volatile to leak into the prefix. A drifted prefix only costs **one cold write** (1.0×) that turn —
+  degradation, never breakage.
 - **Refresh-on-use** keeps the entry warm for free as long as consecutive scribe turns are **< 1h
   apart** (1h is the ceiling — Anthropic offers only 5-min and 1-hour ephemeral tiers). Scribe turns
   are minutes apart, so they stay inside the window → cheap delta turns. (The cache is **server-side,

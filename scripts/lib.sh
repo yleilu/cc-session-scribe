@@ -284,9 +284,11 @@ ss_uuid() {
 #   <sentinel_token>  = SCRIBE_RESULT | DREAM_RESULT (bare; NO nonce).
 #   <resume_id>       = a worker-session-id to --resume, OR "" to mint cold (dream always "").
 #   <mode>            = acceptEdits | bypassPermissions (per SS_DISALLOW_BASH; selected by caller).
-#   <clamp_args...>   = the SESSION-ESTABLISHING flags: --add-dir … --disallowed-tools …
-#                       Passed ONLY on a mint (cold/first turn). On a --resume turn the caller passes
-#                       NONE of these (byte-identical-prefix caching invariant; scribe.md "Caching").
+#   <clamp_args...>   = the SESSION-ESTABLISHING enforcement flags: --add-dir … --disallowed-tools …
+#                       Re-passed on EVERY turn (mint AND resume): they are process-level enforcement,
+#                       NOT stored in the session, so a bare --resume loses the --add-dir write boundary
+#                       (VM Gate 2 — an out-of-scope write SUCCEEDED). Re-passing the IDENTICAL flags
+#                       restores the boundary AND keeps the cache (scribe.md → re-pass-every-turn).
 # Behavior: run `claude -p "<dispatch>"` headless, bounded by a portable bash-watchdog (kills the child
 # PROCESS GROUP at <max_secs>; no GNU `timeout`), capture --output-format json stdout, and read .result.
 # Echoes to STDOUT exactly one line: "<rc>\t<minted_id>\t<wrote|noop|>" where
@@ -296,7 +298,7 @@ ss_uuid() {
 # Diagnostics (version log, denials, .session_id mismatch) go to ss_log, never to stdout.
 ss_run_worker() {
   local worker="$1" cwd="$2" dispatch="$3" token="$4" max="$5" resume_id="$6" mode="$7"; shift 7
-  local clamp_args=( "$@" )                       # --add-dir … --disallowed-tools … (mint only)
+  local clamp_args=( "$@" )                       # --add-dir … --disallowed-tools … (re-passed EVERY turn)
   [[ -d "$cwd" ]] || cwd="$HOME"
 
   # Build argv as an ARRAY (no string interpolation): the dispatch rides in the positional -p prompt
@@ -304,12 +306,19 @@ ss_run_worker() {
   # element so nothing is re-evaluated and the diff can never break the invocation. The prompt is read
   # from the dispatch FILE via "$(cat …)" so embedded newlines/quotes/$ survive intact.
   local minted_id="" prompt; prompt="$(cat "$dispatch")"
-  local argv=( "$SS_CLAUDE_BIN" -p "$prompt" --agent "$worker" --output-format json )
+  # Session-establishing ENFORCEMENT flags (--permission-mode + the --add-dir/--disallowed-tools
+  # clamp) are re-passed on EVERY turn — mint AND resume. They are process-level, NOT stored in the
+  # session, so a bare resume reverts to the no-deny default and an out-of-scope write SUCCEEDS
+  # (VM-verified, 3ST-8 Gate 2). Re-passing the IDENTICAL flags restores the deny-boundary every
+  # turn WITHOUT changing the cached prompt prefix (the prompt content is already in the resumed
+  # session), so the 1h cache still fires (VM-verified: resume-with-flags => cache_read>0,
+  # input_tokens~=2). Only --session-id (first turn) vs --resume (subsequent) differs.
+  local argv=( "$SS_CLAUDE_BIN" -p "$prompt" --agent "$worker" --output-format json --permission-mode "$mode" ${clamp_args[@]+"${clamp_args[@]}"} )
   if [[ -n "$resume_id" ]]; then
-    argv+=( --resume "$resume_id" )               # WARM: session-establishing flags NOT re-passed
+    argv+=( --resume "$resume_id" )
   else
     minted_id="$(ss_uuid)"
-    argv+=( --session-id "$minted_id" --permission-mode "$mode" "${clamp_args[@]}" )
+    argv+=( --session-id "$minted_id" )
   fi
 
   ss_log "run: worker=$worker mode=$mode $([[ -n "$resume_id" ]] && echo "resume=${resume_id:0:8}" || echo "mint=${minted_id:0:8}") cwd=$cwd"

@@ -31,7 +31,12 @@ type: plan
 > line → corrupts the worker-session-id); (4) guard possibly-empty arrays as `${ARR[@]+"${ARR[@]}"}`
 > under bash 3.2 `set -u`; (5) the watchdog is a single-killer poll loop (no racing subshell —
 > PID-reuse hazard); (6) the per-`(session,job)` lock key sanitizes each component separately, then
-> joins with one `-` (job names contain hyphens). Also: Task 18 rewrites the **repo examples only**;
+> joins with one `-` (job names contain hyphens); **(7) the session-establishing enforcement envelope
+> (`--permission-mode` + `--add-dir` + clamp) is re-passed on EVERY turn (mint AND resume), NOT only on
+> the mint** — a bare `--resume` loses the `--add-dir` write boundary (VM Gate 2: an out-of-scope write
+> SUCCEEDED on resume); re-passing the identical flags restores the boundary AND keeps the cache. **This
+> SUPERSEDES every "passed ONLY on a mint" / "caching invariant" line below** (Tasks 2/6/8, e.g. the
+> code blocks around the original lines ~202/213/289). Also: Task 18 rewrites the **repo examples only**;
 > the registered `~/.claude/agents/` flip is the Task 19 atomic cutover.
 
 ## Goal
