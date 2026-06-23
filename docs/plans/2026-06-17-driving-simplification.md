@@ -57,7 +57,7 @@ the documented fallback if Phase 0 says cold-start is too costly.
 | Principle | Verdict |
 |---|---|
 | **Prime directive** (framework runs pipeline; contract owns output) | Unchanged. |
-| **Interactive-only** (tmux relay, never `claude -p`/SDK) | Unchanged — still interactive, still subscription billing. |
+| **Interactive-only** (tmux relay, never `claude -p`/SDK) | Still interactive (the tmux relay is unchanged). Note: the interactive-only **billing** principle was REMOVED by proposal 3ST-7 (Anthropic paused the 2026-06-15 API/subscription split on 2026-06-16), so the billing rationale no longer holds; the transport itself is undecided. |
 | **Output-opacity** (framework blind to output location/format) | Unchanged. The sentinel is a **control-plane** line on the pane (already read today), NOT the job's output file — so promoting it to the primary completion signal does not make the framework read job *output*. |
 
 → **Principle-legal.** No `docs/principles.md` edit required. (Confirm this holds

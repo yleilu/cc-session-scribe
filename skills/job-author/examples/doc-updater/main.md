@@ -75,7 +75,3 @@ clamp — the dream role needs `git diff` to build the patch. The DREAM worker r
 `bypassPermissions` (unconfined by `--add-dir`), so it writes the patch under the
 store with no prompt; the SCRIBE worker stays `acceptEdits` + Bash-clamped
 (genuinely confined — it has no shell and writes only under the store).
-
-This job has a shell (`allow-bash: dream`); it must NEVER invoke `claude -p` or
-the Agent SDK — that bills as API usage and defeats the interactive-only billing
-model. Drive nothing headlessly.

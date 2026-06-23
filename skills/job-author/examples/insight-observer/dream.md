@@ -56,10 +56,6 @@ commands below. (Under bypass, writes are not prompt-gated; keep yourself strict
 inside those two subtrees regardless.) The scribe worker stays `acceptEdits` +
 Bash-clamped — it needs no shell.
 
-This job has a shell (`allow-bash: dream`); it must NEVER invoke `claude -p` or
-the Agent SDK — that bills as API usage and defeats the interactive-only billing
-model. Drive nothing headlessly.
-
 ## SAFE-MODE (mandatory)
 
 This is a review-only job. **You MUST NOT edit the live `~/.claude` working

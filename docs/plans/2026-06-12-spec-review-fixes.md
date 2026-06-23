@@ -44,6 +44,9 @@ were ruled on by Lei (2026-06-12):
   anything a job runs in its shell. A job must never invoke `claude -p`/SDK; `job-verify` flags
   contract text that calls for it.
 
+  > **[SUPERSEDED 2026-06-22 by proposal 3ST-7: the interactive-only billing premise was
+  > invalidated (Anthropic paused the 2026-06-15 split), so the P2 ruling no longer holds.]**
+
 **Consequence of P1 worth stating plainly:** with the guard advisory, a contract that ignores the
 convention can build a self-ingesting job — that is the author's own program and the author's own
 risk (Prime directive). The authoring skill (M3) must carry the warning prominently.

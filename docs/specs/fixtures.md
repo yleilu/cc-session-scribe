@@ -14,7 +14,9 @@ related:
 
 # Spec — Reference Fixtures
 
-> Status: `live`. Three reference jobs that double as the design's **test harness**.
+> Status: `live`. Three reference jobs that double as the design's **test harness**. The worker transport shown is the **headless `claude -p`
+> design** (3ST-7); the framework code still uses tmux until the 3ST-7 code follow-up (truth priority:
+> spec > code).
 > Each is traced end-to-end through the pipeline defined in
 > [[cc-session-scribe/docs/specs/job-agent|job-agent]] /
 > [[cc-session-scribe/docs/specs/scribe|scribe]] /
@@ -64,7 +66,9 @@ Shared facts (so the traces don't repeat them):
   `--add-dir`-granted **at spawn**. (The store subtree is what lets a worker reach its own I/O:
   scribe writes its scribe-out under `<store>/<project>/…` and dream reads it there; the
   project-root is not the store.)
-  Workers spawn as **interactive `claude --agent`** (tmux + `send-keys`), marker env. Safe-write
+  Workers spawn **headless** (`claude -p`, marker env + `ENABLE_PROMPT_CACHING_1H=1`): scribe
+  **resumes** a warm per-`(session, job)` session (`--resume <worker-session-id>`; `--session-id
+  <uuid>` on the first turn), dream is **cold** (no `--resume`). Safe-write
   spawns use `--disallowed-tools "Bash"` + `acceptEdits`; an `allow-bash` spawn uses
   `bypassPermissions` (no clamp, unconfined by `--add-dir`). `allow-bash` is **per-phase**
   (see [[cc-session-scribe/docs/specs/job-agent|job-agent]]): doc-updater and insight-observer both
@@ -126,20 +130,23 @@ Dream: read this project's session scribe-out new since the watermark; append/ov
 ```
 
 **Scribe trace.** Session Stop → `hook.sh` (marker absent) → dispatcher computes the diff,
-gate passes at ≥5 msgs → a **cold** `daily-journal` worker (fresh per dispatch) for *(this session, daily-journal)*,
-handed the component set (`<store>`, `<project>`, `<project-root>`, `<date>`, `<session>`,
-`<job>`) and granted the **`<store>/<project>` subtree** + the **project-root** (default; no extra
-`dirs`) → the contract writes its scribe-out
+gate passes at ≥5 msgs → a **warm** `daily-journal` worker for *(this session, daily-journal)* —
+resumed headless via `claude -p --resume <worker-session-id>` (the first turn mints the id with
+`--session-id <uuid>`), handed the component set (`<store>`, `<project>`, `<project-root>`,
+`<date>`, `<session>`, `<job>`) and granted the **`<store>/<project>` subtree** + the
+**project-root** (default; no extra `dirs`) → the contract writes its scribe-out
 `<store>/<project>/<date>/<session>/daily-journal.md` (inside the granted store subtree). On its `wrote` signal the
 dispatcher touches the **units registry** (sets `last_wrote_ts` for unit = this session's cwd).
-Each subsequent qualifying Stop spawns a **fresh cold** worker, `send-keys` the new diff, then kills the window after the turn.
+Each subsequent qualifying Stop **resumes the same session** with the new diff as the dispatch
+(the user-turn tail), so the worker receives only the delta and reuses the 1-hour prompt cache.
 
 **Dream trace.** 02:00 tick → due-check against the **units registry**: for **each unit** whose
 `last_wrote_ts` exceeds its `committed_through` (auto per-project — each per-project session cwd
-is its own unit) → spawn a fresh `daily-journal` worker for *(unit, daily-journal)*, handed the
-component set and granted the **`<store>/<project>` subtree** (to read the scribe-out) + the
-**project-root** (default; no extra `dirs`), `send-keys` the
-watermark → the contract reads the project's session scribe-out new since the watermark and
+is its own unit) → spawn a **cold** `daily-journal` worker for *(unit, daily-journal)* (dream is
+always cold — no `--resume`, cycles are past the cache TTL), handed the component set and granted
+the **`<store>/<project>` subtree** (to read the scribe-out) + the **project-root** (default; no
+extra `dirs`), with the watermark in the dispatch → the contract reads the project's session
+scribe-out new since the watermark and
 appends today's entry to its dream-out `<project-root>/daily-journal/<date>.md` — into the
 **project's own repo**, and with a `<date>.md` leaf that conventionally is not `<job>.md`
 (anti-self-ingest) → on success, that unit's `committed_through` advances to the consumed
@@ -314,9 +321,11 @@ partition). On its `wrote` signal the dispatcher touches the **units registry** 
 
 **Dream trace.** 08:00 (or 20:00) tick → `scope: global` ⇒ the `__all__` unit is the **one** unit
 for the whole job; due when its `last_wrote_ts` exceeds the single `committed_through` → spawn one
-fresh `insight-observer--dream` worker, granted **at spawn** (via `--add-dir`) the full allowlist:
+**cold** `insight-observer--dream` worker (dream is always cold — no `--resume`), granted **at
+spawn** (via `--add-dir`) the full allowlist:
 the **`<store>/_global` subtree** (read all projects' global scribe-out under `<store>/_global/…`)
-∪ the declared `dirs` (`~/.claude`) — **no project-root** (global has none) — `send-keys` the single watermark → worker
+∪ the declared `dirs` (`~/.claude`) — **no project-root** (global has none) — with the single
+watermark in the dispatch → worker
 synthesizes across projects, stages edits in a **`~/.claude` worktree**, spawns
 **`insight-observer--reviewer`** (Agent tool) to vet each; insight-observer declares
 `allow-bash: dream`, so this dream spawn runs `bypassPermissions` — staging into the `~/.claude`

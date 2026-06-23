@@ -15,20 +15,24 @@ related:
 
 # Spec — Dream
 
-> Status: `live`. The **dream-phase mechanism**. Contract in
+> Status: design = headless `claude -p` (3ST-7, LOCKED + VM-gate-verified 2026-06-23); framework
+> **code** migration is the 3ST-7 code follow-up (the code still uses tmux until then).
+>
+> This doc specifies the **dream-phase mechanism**. Contract in
 > [[cc-session-scribe/docs/specs/job-agent|job-agent]]; flow in
 > [[cc-session-scribe/docs/core|core]]; the governing principles in
 > [[cc-session-scribe/docs/principles|the principles]]. Worker spawning **and the
-> sentinel-wait drive primitive** are shared with — and defined in —
-> [[cc-session-scribe/docs/specs/scribe|scribe]] (dream waits for `DREAM_RESULT(<nonce>)` where
-> scribe waits for `SCRIBE_RESULT(<nonce>)`); this doc adds only the scheduler, windowing, and act
-> handling.
+> headless drive primitive** (`ss_run_worker`) are shared with — and defined in —
+> [[cc-session-scribe/docs/specs/scribe|scribe]] (dream waits for the bare `DREAM_RESULT: wrote|noop`
+> where scribe waits for `SCRIBE_RESULT: wrote|noop`); this doc adds only the scheduler, windowing,
+> and act handling.
 
 ## Summary
 
-`scheduled wake → due-check → window → interactive dream-worker → act`. On a schedule, a
-bash dispatcher finds due jobs, windows the new scribe output, and drives an interactive
-`claude --agent` dream-worker that acts on it.
+`scheduled wake → due-check → window → headless dream-worker → act`. On a schedule, a
+bash dispatcher finds due jobs, windows the new scribe output, and drives a **cold headless**
+`claude -p --agent <job>` dream-worker that acts on it — via the same `ss_run_worker` primitive
+scribe uses (defined in [[cc-session-scribe/docs/specs/scribe|scribe]]).
 
 ## Scheduler / dispatcher
 
@@ -79,8 +83,9 @@ bash dispatcher finds due jobs, windows the new scribe output, and drives an int
   since the watermark**. The framework **never parses** the user-defined output format, **never
   scans the store**, and is fully location-agnostic; windowing is the worker's job (given the
   watermark + the contract).
-- **`committed_through` advances ONLY on success** — i.e. only when the worker's
-  `DREAM_RESULT(<nonce>)` sentinel is detected within the timeout (see *The act*) — to the
+- **`committed_through` advances ONLY on success** — i.e. only when the worker's bare
+  `DREAM_RESULT: wrote|noop` sentinel is detected (process exit 0 + `.is_error == false` + the
+  sentinel as the last line of `.result`; see *The act*) — to the
   **frontier** — the max
   `last_wrote_ts` consumed from the units registry this cycle — which **clears the unit's
   dirtiness** (`last_wrote_ts` no longer exceeds `committed_through`, so the unit is no longer
@@ -94,15 +99,20 @@ bash dispatcher finds due jobs, windows the new scribe output, and drives an int
 
 ## Spawn & drive the dream-worker
 
-- Per due `(unit, job)`: spawn the dream worker as an **interactive `claude --agent`**
-  (tmux), `--disallowed-tools "Bash"`, the marker env — all per the job-agent spawn mechanism —
-  then build the **dream dispatch header** carrying a fresh per-turn **`nonce:<value>`**
-  (`dream-trigger.sh`'s to mint, symmetric to scribe's hook.sh), `send-keys` the header + watermark,
-  and **drive the turn with the shared sentinel-wait primitive** (defined in
-  [[cc-session-scribe/docs/specs/scribe|scribe]]): paste the dispatch, then poll the pane for the
-  worker's own **nonce-bearing** `DREAM_RESULT(<nonce>)` completion sentinel — denying any off-script
-  permission dialog meanwhile — up to `SS_DREAM_TURN_TIMEOUT`. The sentinel **is** completion;
-  there is no start-gate and no pane-quiescence phase. The worker is spawned with **`--add-dir` over the full
+- Per due `(unit, job)`: spawn the dream worker as a **cold headless `claude -p --agent <job>`**
+  (no `--resume` — dream cycles are hours apart, always past the 1-hour cache TTL, so there is
+  nothing to reuse), `--disallowed-tools "Bash"`, the marker env, `--output-format json` — all per
+  the job-agent spawn mechanism — passing the **dream dispatch** (the header — **no nonce** — plus the
+  watermark) as the **positional `-p` prompt**, and **driving the turn with the shared
+  `ss_run_worker` primitive** (defined in [[cc-session-scribe/docs/specs/scribe|scribe]]): run the
+  worker, capture its JSON stdout, and read the **bare** `DREAM_RESULT: wrote|noop` completion
+  sentinel as the **last line of `.result`** (the worker's final message), bounded by a **portable
+  bash-watchdog timeout** (`SS_DREAM_TURN_TIMEOUT`; no GNU `timeout` dependency). Completion is
+  **process exit 0 AND `.is_error == false` AND the sentinel present** — there is no shared pane, no
+  start-gate, no pane-quiescence phase, and no nonce (the headless transport reads the stdout of a
+  process the framework owns, so the entire shared-pane false-match class disappears). Any
+  off-script permission prompt is denied by the worker's own `--permission-mode` /
+  `--disallowed-tools` envelope, not a pane driver. The worker is spawned with **`--add-dir` over the full
   allowlist AT SPAWN**, and NOTHING broader — the **`<store>/<project>` subtree** (formed from
   the `<store>` base + the `<project>` component; or **`<store>/_global`** for a `scope: global`
   job) **unioned with the project-root taken from the units registry `cwd`** (so e.g.
@@ -124,10 +134,10 @@ bash dispatcher finds due jobs, windows the new scribe output, and drives an int
   only runtime job is to **deny** any permission prompt that appears (a truly out-of-allowlist,
   off-script write) so the worker doesn't stall — see Write-scope in
   [[cc-session-scribe/docs/specs/job-agent|job-agent]].
-- **Cold, fresh per dispatch:** every dream worker is spawned cold and its window is **killed
-  after the turn** — the same cold-uniform lifecycle scribe now shares (no warm reuse, no
-  recycle-window GC anywhere in the framework). Dream cycles are hours apart, so there is
-  nothing to reuse anyway.
+- **Cold, fresh per dispatch:** every dream worker is a **one-shot headless process** that exits
+  when its turn ends — there is no persisted worker session-id and no `--resume` (unlike scribe,
+  which resumes a warm session per `(observed-session, job)`). Dream cycles are hours apart, always
+  past the 1-hour cache TTL, so there is nothing to reuse anyway.
 - **Helpers are the worker's own workflow.** A reviewer / review rounds / consensus are the
   *job's* design, orchestrated by the (top-level) dream-worker via the `Agent` tool — not
   framework machinery. See job-agent → *Beyond the minimum*.
@@ -141,26 +151,30 @@ bash dispatcher finds due jobs, windows the new scribe output, and drives an int
 - **No framework git/merge.** If the act edits a git-tracked tree (e.g. `~/.claude`), the
   worker just writes the files; the user reviews them with their own git (`git diff` →
   commit/revert), post-hoc. The framework does not stage, branch, or merge.
-- **Success** = the framework **detects the `DREAM_RESULT(<nonce>)` sentinel** on the worker's pane
-  within `SS_DREAM_TURN_TIMEOUT` (default `480`s, env-tunable). On success → advance
-  `committed_through` and record `status`/`last_run`.
-- **On timeout / absent sentinel:** the dispatch is **retried once**; if `DREAM_RESULT(<nonce>)` is
-  still absent within the timeout the cycle is **ABORTED** — the window is **killed**, the watermark is
+- **Success** = the framework reads the bare `DREAM_RESULT: wrote|noop` sentinel from the worker's
+  `.result` (process exit 0 + `.is_error == false`) within `SS_DREAM_TURN_TIMEOUT` (default `480`s,
+  env-tunable). On success → advance `committed_through` and record `status`/`last_run`.
+- **On non-zero exit / timeout / absent sentinel (SUSPECT):** the dispatch is **retried once
+  (fresh)**; if `DREAM_RESULT: wrote|noop` is still absent the cycle is **ABORTED** — the watermark is
   left **unchanged**, the unit stays dirty and is **re-dispatched next cycle**
-  (advance-only-on-success). This is a framework-imposed deadline, not only an external crash.
-- **`DREAM_RESULT(<nonce>): wrote|noop` sentinel — the primary, watermark-gating completion
-  signal:** a dream worker emits as its **last line** `DREAM_RESULT(<nonce>): wrote|noop`, echoing
-  the per-turn nonce from the dream dispatch header (a dream-phase contract convention, symmetric to
-  scribe's `SCRIBE_RESULT(<nonce>)`). The framework polls the pane for that nonce-bearing line to
-  **drive the turn**, and the **watermark advances ONLY when `DREAM_RESULT(<nonce>)` is detected
-  (success)**; if it is absent ⇒ timeout ⇒ ABORT ⇒ watermark **not** advanced ⇒ unit
-  re-dispatched next cycle. This **gates** the watermark — it is no longer logging-only. Because a
-  crashed worker emits no sentinel, an empty/quiescent pane can **never** false-advance the
-  watermark for an unprocessed window: crash-safety and advance-only-on-success are strictly
-  better than the old quiescence rule. The signal is only useful if the **dream worker emits it**
-  — the convention lives in [[cc-session-scribe/docs/specs/job-agent|job-agent]] and the example
-  jobs emit it; a job that omits it will always time out and never advance (so emitting it is
-  effectively mandatory, as it already is for scribe).
+  (advance-only-on-success). The bash-watchdog timeout is a framework-imposed deadline, not only an
+  external crash.
+- **Bare `DREAM_RESULT: wrote|noop` sentinel — the primary, watermark-gating completion
+  signal:** a dream worker emits as its **last line** the bare `DREAM_RESULT: wrote|noop` token (a
+  dream-phase contract convention, symmetric to scribe's `SCRIBE_RESULT: wrote|noop`). There is
+  **no nonce** — the headless transport reads the stdout of a process the framework owns, so the
+  shared-pane false-match class the nonce defended against no longer exists. The framework reads
+  the sentinel from the worker's final message (`--output-format json` → `.result`, last line) to
+  **drive the turn**, and the **watermark advances ONLY when `DREAM_RESULT: wrote|noop` is detected
+  (success)**; if it is absent / the process exits non-zero / the watchdog fires ⇒ SUSPECT ⇒ retry
+  once ⇒ ABORT ⇒ watermark **not** advanced ⇒ unit re-dispatched next cycle. This **gates** the
+  watermark — it is no longer logging-only. Because a crashed worker emits no sentinel (and a
+  non-zero exit is itself a failure signal), an unprocessed window can **never** false-advance the
+  watermark: crash-safety and advance-only-on-success are strictly better than the old quiescence
+  rule. The signal is only useful if the **dream worker emits it** — the convention lives in
+  [[cc-session-scribe/docs/specs/job-agent|job-agent]] and the example jobs emit it; a job that
+  omits it will always be ABORTED and never advance (so emitting it is effectively mandatory, as it
+  already is for scribe).
 
 ## Deferred & porting notes
 

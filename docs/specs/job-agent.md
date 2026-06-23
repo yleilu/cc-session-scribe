@@ -44,36 +44,34 @@ provides that worker. Everything else a job might do is optional — see *Beyond
 minimum*.
 
 **Completion sentinel (hard obligation — the signal the framework waits on).** A worker MUST end
-its turn with a final line carrying its phase's **completion sentinel**, **echoing the per-turn
-nonce** the framework put in the dispatch header — `SCRIBE_RESULT(<nonce>): wrote|noop` for the
-scribe phase, `DREAM_RESULT(<nonce>): wrote|noop` for the dream phase — and it MUST be the worker's
-**LAST line**. This sentinel **IS completion**: the framework drives a turn by pasting the dispatch
-and then **polling the worker's tmux pane for that nonce-bearing line**, denying any off-script
-permission prompt meanwhile, up to the turn timeout. There is no other completion signal — the
-framework reads this control-plane line off the **pane**, so it is dispatch **protocol**, not the
-job's output files, and does not touch output-opacity (the framework still never reads what a job
-wrote). An **absent** sentinel within the timeout means the turn did not complete → the framework
-**retries once** → if still absent, the turn is **ABORTED** and the relevant progress state is
-**NOT advanced**.
+its turn with a final line carrying its phase's **completion sentinel**, **bare (no nonce)** —
+`SCRIBE_RESULT: wrote|noop` for the scribe phase, `DREAM_RESULT: wrote|noop` for the dream phase —
+and it MUST be the worker's **LAST line**. This sentinel **IS completion**: the framework drives a
+turn by running the worker **headless** (`claude -p`, see *Spawn mechanism*) with the dispatch as
+the positional prompt, then reading the worker's **final message** from `--output-format json`
+(`.result`) — the sentinel is the **last line of `.result`**. Completion is **process exit 0 AND
+`.is_error == false` AND the sentinel present**. There is no other completion signal — the framework
+reads this control-plane line from the **stdout of a process it owns**, so it is dispatch
+**protocol**, not the job's output files, and does not touch output-opacity (the framework still
+never reads what a job wrote). A **non-zero exit, a timeout, or a missing sentinel** means the turn
+did not complete → the framework **retries once** → if still absent, the turn is **ABORTED**
+and the relevant progress state is **NOT advanced**.
 
-- **Why the nonce (echo this turn's, not a bare token).** The framework polls for the
-  **nonce-bearing** line, never a bare `SCRIBE_RESULT`/`DREAM_RESULT`. The scribe dispatch is
-  `header + the observed transcript diff` pasted onto the pane, so if the observed session itself
-  contains a literal `SCRIBE_RESULT: wrote|noop` — most acutely when observing a **cc-session-scribe
-  dev session** — a bare-token poll would **false-complete the turn before the worker runs**. A
-  fresh random per-turn nonce cannot appear in the pasted dispatch/diff, in a **prior turn's** pane
-  text, or (practically) in mid-turn narration, so only the worker's real, this-turn sentinel
-  matches and the turn can never false-complete. The worker MUST therefore lift the exact
-  `nonce:<value>` from the dispatch header it was given and emit it inside the sentinel's parens.
+> **No nonce.** Earlier the sentinel echoed a per-turn nonce from the dispatch header, to defeat
+> shared-pane false-matches (the pasted diff echoing a literal `SCRIBE_RESULT` token, a stale
+> prior-turn pane line, mid-turn narration). The headless transport reads the stdout of a process
+> the framework owns — there is **no shared pane and no echo surface** — so that entire false-match
+> class disappears and the nonce is **removed entirely**. The sentinel is the **bare** token.
 
-- **Scribe** (`SCRIBE_RESULT(<nonce>)`): an absent sentinel is SUSPECT → retry once → ABORTED leaves
-  the **units registry untouched** (so that observation's dream never fires).
-- **Dream** (`DREAM_RESULT(<nonce>)`): a dream-worker **MUST** emit it, because it now **gates the
-  dream watermark** — the watermark advances **only** when `DREAM_RESULT(<nonce>)` is detected
-  (success). Absent
-  within the timeout → ABORTED → the watermark is **NOT advanced**, so the dream is treated as
-  not-completed and is **re-dispatched next cycle**. (This makes advance-only-on-success and
-  crash-safety strict: a crashed worker can no longer false-advance.)
+- **Scribe** (`SCRIBE_RESULT: wrote|noop`): a non-zero exit / timeout / absent sentinel is SUSPECT →
+  retry once → ABORTED leaves the **units registry untouched** (so that observation's dream never
+  fires).
+- **Dream** (`DREAM_RESULT: wrote|noop`): a dream-worker **MUST** emit it, because it now **gates the
+  dream watermark** — the watermark advances **only** when `DREAM_RESULT: wrote|noop` is detected
+  (success). A non-zero exit / timeout / absent sentinel → ABORTED → the watermark is **NOT
+  advanced**, so the dream is treated as not-completed and is **re-dispatched next cycle**. (This
+  makes advance-only-on-success and crash-safety strict: a crashed worker can no longer
+  false-advance.)
 
 See [[cc-session-scribe/docs/specs/dream|dream]] for the watermark-gating mechanism and
 [[cc-session-scribe/docs/specs/scribe|scribe]] for the SUSPECT/retry/ABORT detail.
@@ -335,7 +333,11 @@ specs.)
     (bash resolves the per-project paths and `--add-dir`s the full allowlist at spawn).
     **Safe-write workers run `acceptEdits`** (+ the `--disallowed-tools Bash` clamp);
     **`allow-bash` workers run `bypassPermissions`** (the declared whole-envelope grant —
-    see *No `Bash`* below). A worker's mode is inherited by any sub-agent it spawns and
+    see *No `Bash`* below). The headless spawn also sets **`ENABLE_PROMPT_CACHING_1H=1`** in the
+    worker's environment (pins the 1-hour prompt-cache TTL deterministically; never set
+    `FORCE_PROMPT_CACHING_5M` / `DISABLE_PROMPT_CACHING`) — caching detail lives in the
+    [[cc-session-scribe/docs/specs/scribe|scribe]] spec; it does not affect the permission envelope.
+    A worker's mode is inherited by any sub-agent it spawns and
     cannot be overridden, so the framework selects the mode **per job at the top-level spawn** —
     and, because `allow-bash` is **per-phase** (`true` = both phases; `dream` = the dream spawn
     only), the framework makes that selection **per phase**: under `allow-bash: dream` the scribe
@@ -371,14 +373,6 @@ specs.)
     `--add-dir`** (doubly so — that spawn runs in `bypassPermissions`, which by itself ignores
     `--add-dir`; see V5), and spawn unrestricted processes. So `allow-bash` is the user's
     deliberate risk acceptance for the phase(s) it covers; `job-verify` flags it **loudly**.
-  - *No headless `claude` from a job's shell (normative).* The interactive-only **billing**
-    principle binds the job's shell, not only the framework: **a job must never invoke
-    `claude -p` or the Agent SDK** — that is a **contract obligation**, and `job-verify` flags
-    contract text that calls for it. The reason: `claude -p` / the SDK bills as **API usage**
-    under the new Anthropic pricing (it consumes the capped API/Agent-SDK credit, separate from
-    the subscription) — which is exactly why **tmux is the relay layer driving Claude
-    interactively**. A shell granted by `allow-bash` technically *could* launch one; it must not.
-    (See [[cc-session-scribe/docs/principles|the principles]] → Interactive-only, *Scope*.)
   - *Residual (honest limit) — accepted as out-of-threat-model:* a helper-orchestrating
     worker keeps the spawn tool and can dispatch *any* registered agent — so if some
     unrelated registered agent has `Bash`, that's an indirect path to a shell. The guard's
@@ -451,38 +445,44 @@ for the fixtures' acts and locations.)
   an `Agent`-tool helper **inherits** the dir scope. **This boundary is an `acceptEdits` property
   only:** under **`bypassPermissions`**, `--add-dir` does **not** bound writes (verified 2026-06-03
   — a bypass-mode worker wrote a file outside every granted dir), so `allow-bash` (bypass) workers
-  are **unconfined by `--add-dir`**. The **no-out-of-dir-write** block (under `acceptEdits`) holds
-  in *both* headless and interactive; the **no-stall** property holds only
-  **headless** — in **interactive** an out-of-allowlist write raises a permission prompt,
-  which the send-keys driver resolves by **denying** it (see *Write-scope → Granting the
-  full allowlist at spawn*); until that driver is built such a write stalls the worker (the
-  write still never happens).
+  are **unconfined by `--add-dir`**. The **no-out-of-dir-write** block (under `acceptEdits`) holds, and **headless `claude -p`
+  never stalls** on an out-of-allowlist write — there is no interactive permission prompt to
+  hang on; the write is refused and the turn proceeds (the write still never happens). *(The
+  headless structural denial is a code-phase gate still to force-test — see the redesign plan.)*
 
-**Spawn mechanism — DECIDED (interactive `claude --agent`, spike-confirmed):**
-Entry workers launch as **interactive `claude --agent <worker>` in tmux, driven by
-`send-keys`** — **never `-p`** (the interactive-only principle, incl. its
-accepted-risk "send-keys bills as interactive" assumption to verify post-2026-06-15).
+**Spawn mechanism — DECIDED (headless `claude -p`, VM-gate-verified 2026-06-23):**
+Entry workers launch **headless** — `claude -p "<dispatch>" --agent <worker> --output-format json`.
+**Scribe** runs **warm via `--resume <worker-session-id>`** (one persistent Claude session per
+`(observed-session, job)`, resumed each turn so it receives only the new transcript delta and reuses
+the 1-hour prompt cache); the first turn mints the id with `--session-id <uuid>`. **Dream** runs
+**cold** (no `--resume` — cycles are hours apart, always past the cache TTL). Completion is **process
+exit 0 + `.is_error == false` + the bare `.result` sentinel** (see *Completion sentinel*); the turn
+is bounded by a **portable bash-watchdog timeout** (no GNU `timeout` dependency).
 Because `--agent` loads the *registered* agent, this resolves the dependent points:
 - **model (was B3):** the worker's **native `model:` applies directly** (Claude Code
   honors it under `--agent`); set `model: sonnet` in the file for the default.
 - **single-mode identity (was M1):** a single-mode file **is a registered agent** —
   needs `name` + `description` (+ the `cc-session-scribe` tag); spawned the same way.
-- **phase signaling (was M2):** the framework `send-keys` the phase + its payload, which
-  carries the **COMPONENT SET** for the worker to build its own paths — `<project>` /
-  `project_label`, the session `cwd`, `<date>`, `<session>`, and the `<store>` base — **never a
-  framework-resolved output path**. For **scribe** the payload adds the transcript diff it
-  computed (framework owns the transcript cursor) and **`now:` (`<now>`, the dispatch time
-  `HH:MM` — scribe-phase only)**; for **dream** it adds the watermark `since_epoch`
-  (`committed_through`) — **not `<now>`** — after which the **worker** windows its own output
-  files by its own layout (see [[cc-session-scribe/docs/specs/dream|dream]]). The framework never
-  resolves an output path nor parses the user-defined output format.
-- **helper spawning (was M3):** the (top-level interactive) worker spawns helpers via the
-  **Agent tool, which MUST be listed in its `tools:`** (spike T2/T3 — an explicit `tools:`
-  list is a strict allowlist; independent of `Bash`).
+- **phase signaling (was M2):** the framework passes the phase + its payload as the **dispatch**
+  (the positional `-p` prompt — the user-turn tail, after the cached prefix), which carries the
+  **COMPONENT SET** for the worker to build its own paths — `<project>` / `project_label`, the
+  session `cwd`, `<date>`, `<session>`, and the `<store>` base — **never a framework-resolved output
+  path**. For **scribe** the payload adds the transcript diff it computed (framework owns the
+  transcript cursor) and **`now:` (`<now>`, the dispatch time `HH:MM` — scribe-phase only)**; for
+  **dream** it adds the watermark `since_epoch` (`committed_through`) — **not `<now>`** — after which
+  the **worker** windows its own output files by its own layout (see
+  [[cc-session-scribe/docs/specs/dream|dream]]). The framework never resolves an output path nor
+  parses the user-defined output format.
+- **helper spawning (was M3):** the (top-level) worker spawns helpers via the **Agent tool, which
+  MUST be listed in its `tools:`** (spike T2/T3 — an explicit `tools:` list is a strict allowlist;
+  independent of `Bash`; sub-agents work under `-p`, VM-confirmed).
 - **registration check:** `claude --agent <bad-name>` silently runs as the *default*
   agent (no error), so bash **must confirm the agent is registered** before `--agent`.
 
-Full sequencing/lifecycle detail lands in the scribe/dream specs.
+Full sequencing/lifecycle detail (warm session-id mint/reuse/fallback, the bash-watchdog timeout,
+the byte-identical-prefix caching discipline) lands in the scribe/dream specs. **Status:** this is
+the **design** (truth priority: spec > code); the framework **code still uses interactive tmux**
+until the 3ST-7 code follow-up migrates it to the headless `ss_run_worker` primitive.
 
 **Single-phase jobs — RESOLVED: allowed.** A job may be scribe-only, dream-only, or both;
 it provides a worker for each phase it participates in. `job-verify` requires **at least

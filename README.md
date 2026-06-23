@@ -60,19 +60,29 @@ There are no framework `scribe-worker`, `dream-worker`, `reviewer`, or
 [`docs/specs/overview.md`](docs/specs/overview.md) for the full inventory and
 file tree.
 
-Workers run as interactive Claude Code sessions inside a dedicated tmux session
-— this keeps everything on your subscription rather than metered API billing.
-They run under a scoped permission model (`acceptEdits` plus
+Workers run headless via `claude -p`. A scribe worker resumes warm: one
+persistent session per `(observed session, job)`, resumed each turn with
+`--resume` so it keeps its own context and processes only the new transcript
+diff (with 1-hour prompt-cache reuse). A dream worker runs cold (no `--resume`,
+since cycles are hours apart). Either way the framework spawns the worker, bounds
+the turn, and reads completion from process exit plus a sentinel on the worker's
+final message. They run under a scoped permission model (`acceptEdits` plus
 `--disallowed-tools Bash`), with their write allowlist granted at spawn via
 `--add-dir`. A job may opt one phase into a shell (`allow-bash: dream`) when it
 genuinely needs one — e.g. a dream that runs `git` — running that phase
 unconfined while the other stays clamped.
 
+> The headless transport above is the current design; the shipped framework code
+> still drives workers via tmux; migrating to headless is a separate follow-up proposal.
+
 ## Requirements
 
 - macOS or Linux (bash 3.2 baseline; BSD- and GNU-coreutils safe)
-- `tmux`, `jq`
+- `jq`
 - Claude Code
+
+The headless transport needs no `tmux`; the shipped code still depends on it
+until the headless migration lands (see the note under *Architecture*).
 
 ## Installation
 

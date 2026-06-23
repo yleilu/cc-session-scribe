@@ -86,29 +86,6 @@ The framework therefore imposes **no store layout** and scans or parses **nothin
 (*How* it still schedules and permissions the work without seeing the output is a spec concern, not
 a principle.)
 
-## Interactive-only principle (billing)
-
-The framework drives Claude Code **only in interactive mode** — a real TUI session (in
-tmux, fed via `send-keys`) — and **never** headless `claude -p` or the Agent SDK.
-
-From **2026-06-15**, Anthropic bills programmatic usage (`-p` / SDK) against a small,
-capped monthly *Agent-SDK credit* at API rates, **separate from the subscription**;
-interactive sessions keep drawing on the subscription. Because the framework spawns many
-sessions, headless mode would exhaust that credit fast. Helper agents spawned *within* an
-interactive session (via the Agent tool) stay on the interactive side.
-
-**Scope:** this binds every Claude Code invocation the system causes — the framework's own
-spawns *and anything a job runs in its shell*. A job granted `allow-bash` technically *could*
-launch `claude -p`; it must not: that is a contract obligation, `job-verify` flags contract
-text that calls for it, and the starter jobs model the rule. The framework's own side is
-structural — it has no headless code path.
-
-> **Accepted-risk assumption (monitor):** that an automated tmux + `send-keys` session
-> bills as *interactive*. Mechanically it is a TUI session (indistinguishable from human
-> keystrokes), but the policy wording says "human at the terminal." Verify against the
-> usage dashboard after 2026-06-15; if it ever bills as programmatic, the cost model must
-> be revisited.
-
 ## Where design decisions live
 
 *How* these principles are met — the job-agent contract, the scribe/dream mechanism,

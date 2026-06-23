@@ -108,8 +108,5 @@ conventionally NOT `<job>.md` (`<date>.md` — anti-self-ingest).
   `bypassPermissions` (unconfined by `--add-dir`) and must keep itself strictly
   inside the two declared subtrees. The scribe worker stays `acceptEdits` +
   Bash-clamped (genuinely confined) — it needs no shell.
-- This job has a shell (`allow-bash: dream`); it must NEVER invoke `claude -p` or
-  the Agent SDK — that bills as API usage and defeats the interactive-only billing
-  model. Drive nothing headlessly.
 - The `<store>/_global` subtree is granted by default; the only declared `dirs`
   is the dream role's `~/.claude/**` (for the worktree).

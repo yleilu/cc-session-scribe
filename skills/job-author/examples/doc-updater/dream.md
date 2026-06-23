@@ -16,10 +16,6 @@ This job is `allow-bash: dream`, so in the dream phase you run unconfined
 and you have `Bash` for `git diff`. (The scribe role stays `acceptEdits` +
 Bash-clamped — only this dream spawn lifts the clamp.)
 
-This job has a shell (`allow-bash: dream`); it must NEVER invoke `claude -p` or
-the Agent SDK — that bills as API usage and defeats the interactive-only billing
-model. Drive nothing headlessly.
-
 ## Input
 
 The framework pastes one header line:

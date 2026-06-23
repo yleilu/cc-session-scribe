@@ -82,10 +82,17 @@ those are invented here.
 
 ### Reinstall gotchas (load-bearing)
 
+> **3ST-7 design note.** Under the headless `claude -p --resume` redesign the `cc-session-scribe`
+> **tmux session goes away** — workers become headless child processes the dispatcher owns, and
+> scribe is **warm again** (resumed per `(session, job)`). The **kill-tmux** gotcha below applies to
+> the **current code** (still interactive tmux until the 3ST-7 code follow-up); after the migration the
+> equivalent care is to let an in-flight worker **process** finish — it holds the contract it loaded
+> at spawn until it exits; there is no tmux session to kill.
+
 The directory-marketplace install **copies** the tree into the plugin cache — it is not a symlink
 — and the copy has two consequences that bit the cutover:
 
-- **Kill tmux before reinstalling.** Reinstalling refreshes the *cache scripts*, but a worker
+- **Kill tmux before reinstalling (current code, pre-3ST-7).** Reinstalling refreshes the *cache scripts*, but a worker
   **already mid-turn** in the `cc-session-scribe` tmux session keeps the **old contract it loaded
   at spawn** until that turn ends. Under the **cold-uniform** model (proposal 3ST-5) there is no
   *persistent* warm worker to go stale across turns — each dispatch spawns a fresh cold worker that
