@@ -61,8 +61,35 @@ echo "VERIFY_OK cache=\$CACHE"
 CMDS
 }
 
+# 3ST-10 guard — worker-completion-contract consistency (LIVE deploy only).
+# lib.sh accepts ONLY the bare sentinel  <TOKEN>[: =]+(wrote|noop)  (TOKEN = SCRIBE_RESULT |
+# DREAM_RESULT); it CANNOT parse the legacy nonce form  <TOKEN>(<nonce>): wrote . Reinstalling
+# this bare-matcher framework while a registered ~/.claude/agents job-agent still emits the nonce
+# form aborts EVERY dispatch until the agents are flipped (the 2026-06-23 ~6.5h broken window —
+# an explicit reinstall of in-progress code before the atomic agent flip). Refuse unless they agree.
+guard_local_contract(){  # <repo_root>
+  local src="$1" agents="$HOME/.claude/agents"
+  [ -d "$agents" ] || return 0
+  if grep -qF '${token}[: =]+(wrote|noop)' "$src/scripts/lib.sh" 2>/dev/null; then
+    local bad; bad=$(grep -rlE 'SCRIBE_RESULT\(|DREAM_RESULT\(' "$agents" 2>/dev/null || true)
+    if [ -n "$bad" ]; then
+      echo "[local] GUARD_FAIL (3ST-10): registered job-agent(s) still emit the legacy nonce sentinel," >&2
+      echo "        which this bare-sentinel framework cannot parse — every dispatch would abort:" >&2
+      printf '          - %s\n' $bad >&2
+      echo "        Flip them to bare 'SCRIBE_RESULT/DREAM_RESULT: wrote|noop' BEFORE reinstalling" >&2
+      echo "        (atomic cutover — framework and registered agents must agree). Aborting." >&2
+      exit 1
+    fi
+    echo "[local] guard ok: framework=bare-sentinel; no registered agent emits the nonce form"
+  else
+    echo "[local] GUARD_WARN (3ST-10): bare-sentinel matcher not found in lib.sh — the worker-contract" >&2
+    echo "        guard is calibrated to it; re-check the guard if the completion contract changed." >&2
+  fi
+}
+
 if [[ "$TARGET" == local ]]; then
   [[ "$YES" == 1 ]] || { echo "refusing: --local touches the LIVE dev Mac; pass --yes" >&2; exit 2; }
+  guard_local_contract "$REPO_ROOT"
   N=$(tmux list-windows -t "$TMUX_SESSION" 2>/dev/null | wc -l | tr -d ' ')
   echo "[local] killing tmux session '$TMUX_SESSION' (${N:-0} windows) so workers respawn cold on new code"
   tmux kill-session -t "$TMUX_SESSION" 2>/dev/null || true
