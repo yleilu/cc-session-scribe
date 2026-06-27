@@ -174,14 +174,18 @@ scribe uses (defined in [[cc-session-scribe/docs/specs/scribe|scribe]]).
   secondary `reason=<…>`. `success` = clean exit + `.is_error == false` + the bare sentinel;
   `hang` = the idle watchdog fired (no progress past the idle timeout); `over-budget` = the hard cap
   fired (progress never stopped, but the turn never finished within the ceiling); `transient-api` =
-  the CLI exhausted its own internal API retries (a `result` error after `api_retry` activity, or the
-  retry window outlasted the budget); `genuine-error` = a real failure (non-zero exit, `.is_error`
+  a `result` error after `api_retry` activity, **or** a watchdog cancel (idle or hard-cap) that fired
+  **while the CLI was actively retrying a transient error** (a fresh `api_retry`/`rate_limit_event`
+  within the idle window) — the hard cap itself is unchanged; only the *class* of the cancel differs
+  when a transient retry is in flight; `genuine-error` = a real failure (non-zero exit, `.is_error`
   with no transient signal, or an absent sentinel on a clean exit).
 - **Class-gated retry (layered ABOVE the CLI's own internal retry):** the framework does **not**
   duplicate the CLI's transient backoff — that is the CLI's job and an `api_retry` counts as alive.
   Above it, the dispatcher retries by class: a **`hang`** retries with a **fresh mint**; a
-  **CLI-exhausted `transient-api`** retries **fresh, bounded** (a small attempt cap + a total-time
-  guard); **`over-budget`** and **`genuine-error`** **abort** with no retry (dream is always cold, so
+  **`transient-api`** (a cancel that fired while the CLI was actively retrying, or a transient
+  `result` error) retries **fresh, bounded** by **both** a small attempt cap (`SS_RETRY_MAX`) **and**
+  a wall-clock total-time guard (`SS_DREAM_RETRY_TOTAL`);
+  **`over-budget`** and **`genuine-error`** **abort** with no retry (dream is always cold, so
   every retry is fresh anyway). The existing **resume-fallback-to-cold-mint** is **preserved** (it is
   a no-op for dream, which never resumes, but the shared `ss_run_worker` primitive keeps the branch).
   On a final miss the cycle is **ABORTED** — the watermark is left **unchanged**, the unit stays

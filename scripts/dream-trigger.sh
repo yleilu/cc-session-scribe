@@ -37,15 +37,16 @@ NOW_ISO="$(date +'%Y-%m-%dT%H:%M:%S%z')"
 DATE="$(date +%Y-%m-%d)"
 ONLY_JOB="${1:-}"
 
-# parse_drive_result <line> — split ss_run_worker's "<rc>\t<minted>\t<val>" into the
-# globals RC / MINTED / VAL. MUST NOT use `IFS=$'\t' read` here: TAB is an IFS-WHITESPACE
-# char, so `read` COLLAPSES adjacent tabs of a noop/abort line ("0\t\tnoop", "1\t\t")
+# parse_drive_result <line> — split ss_run_worker's "<rc>\t<minted>\t<val>\t<class>" into the
+# globals RC / MINTED / VAL / CLASS. MUST NOT use `IFS=$'\t' read` here: TAB is an IFS-WHITESPACE
+# char, so `read` COLLAPSES adjacent tabs of a noop/abort line ("0\t\tnoop\tclass", "1\t\t\tclass")
 # and would shift fields. Parameter-expansion split preserves every empty field. Dream
 # always mints cold, so MINTED is discarded (no worker-session-id is persisted).
 parse_drive_result() {
   local line="$1" rest tab=$'\t'
-  RC="${line%%${tab}*}";   rest="${line#*${tab}}"
-  MINTED="${rest%%${tab}*}"; VAL="${rest#*${tab}}"
+  RC="${line%%${tab}*}";     rest="${line#*${tab}}"
+  MINTED="${rest%%${tab}*}";  rest="${rest#*${tab}}"
+  VAL="${rest%%${tab}*}";     CLASS="${rest#*${tab}}"
 }
 
 # Resolve a job's (mode, manifest) from the job registry. The units registry
@@ -154,18 +155,42 @@ while IFS=$'\t' read -r UNIT JOB CWD PROJECT_LABEL FRONTIER; do
   } > "$SIG"
   ss_log "dream: dispatched job=$JOB unit=$UNIT worker=$WORKER wm=$WM frontier=$FRONTIER"
 
-  # Drive COLD via ss_run_worker (no --resume); retry ONCE on a miss (no DREAM_RESULT
-  # / non-zero / is_error / timeout). RC=0 = the bare DREAM_RESULT sentinel was read
-  # from the worker's --output-format json .result. The wrote|noop VAL comes from
-  # ss_run_worker's return — no second capture. MINTED is discarded (dream never
-  # persists a worker-session-id; the throwaway session is past the TTL next cycle).
-  RC=1; VAL=""
-  for attempt in 1 2; do
-    touch "$GLOCK" 2>/dev/null || true   # heartbeat per attempt: the retry doubles a
-                                         # unit's max wall time — keep the GLOCK fresh
-    parse_drive_result "$(ss_run_worker "$WORKER" "$PROJ_CWD" "$SIG" DREAM_RESULT "$SS_DREAM_TURN_TIMEOUT" "" "$MODE" "${MINT_FLAGS[@]}")"
+  # Drive COLD via ss_run_worker (no --resume), bounded by the IDLE watchdog
+  # (SS_DREAM_IDLE_TIMEOUT) AND the HARD CAP (SS_DREAM_TURN_TIMEOUT, demoted to the ceiling).
+  # RC=0 (class=success) = the bare DREAM_RESULT sentinel was read from the final type:result
+  # event. The wrote|noop VAL comes from ss_run_worker's return — no second capture. MINTED is
+  # discarded (dream never persists a worker-session-id; the throwaway session is past the TTL).
+  #
+  # Class-gated retry (3ST-11), layered ABOVE the CLI's own internal retry. Dream is ALWAYS a
+  # fresh cold mint, so every retry is fresh anyway:
+  #   - transient-api | hang        -> bounded fresh retry (SS_RETRY_MAX EXTRA attempts).
+  #   - over-budget | genuine-error -> ABORT (no retry).
+  # GLOCK heartbeat fires BEFORE every attempt: a single turn can now run to the full hard cap and
+  # the retry loop chains several, so refresh the lock's mtime each attempt to keep the long backlog
+  # cycle from aging past SS_LOCK_REAP_SECS (a single hard cap << the reap ceiling, so one touch per
+  # attempt bounds the gap safely).
+  # Total-time guard (I3): record the wall-clock start before the first drive; the retry loop also
+  # breaks once cumulative elapsed exceeds SS_DREAM_RETRY_TOTAL even if SS_RETRY_MAX is not yet hit
+  # (the spec wants BOTH an attempt cap and a total-time guard), so a unit can't tie up the cycle far
+  # past intent under sustained overload.
+  RC=1; VAL=""; CLASS=""
+  attempt=0
+  RETRY_T0="$(date +%s)"
+  while :; do
+    touch "$GLOCK" 2>/dev/null || true
+    parse_drive_result "$(ss_run_worker "$WORKER" "$PROJ_CWD" "$SIG" DREAM_RESULT "$SS_DREAM_TURN_TIMEOUT" "$SS_DREAM_IDLE_TIMEOUT" "" "$MODE" "${MINT_FLAGS[@]}")"
     [[ "$RC" == 0 ]] && break
-    [[ "$attempt" == 1 ]] && ss_log "dream: SUSPECT no DREAM_RESULT job=$JOB unit=$UNIT — retry once"
+    if [[ ( "$CLASS" == "transient-api" || "$CLASS" == "hang" ) && "$attempt" -lt "$SS_RETRY_MAX" ]]; then
+      if (( $(date +%s) - RETRY_T0 >= SS_DREAM_RETRY_TOTAL )); then
+        ss_log "dream: retry total-time guard hit (${SS_DREAM_RETRY_TOTAL}s) job=$JOB unit=$UNIT class=$CLASS — stop retrying"
+        break
+      fi
+      attempt=$(( attempt + 1 ))
+      ss_log "dream: SUSPECT job=$JOB unit=$UNIT class=$CLASS — fresh retry $attempt/$SS_RETRY_MAX"
+      continue
+    fi
+    [[ "$CLASS" == "over-budget" || "$CLASS" == "genuine-error" ]] && ss_log "dream: no retry for class=$CLASS job=$JOB unit=$UNIT"
+    break
   done
   rm -f "$SIG"
 
@@ -179,7 +204,7 @@ while IFS=$'\t' read -r UNIT JOB CWD PROJECT_LABEL FRONTIER; do
     # is re-processed next cycle (advance-only-on-success). No DREAM_RESULT after the
     # retry (non-zero exit, .is_error, timeout, or an absent sentinel).
     ss_flock watermarks ss_wm_set "$UNIT" "$JOB" "$WM" "$NOW_ISO" "idle"
-    ss_log "dream: ABORTED job=$JOB unit=$UNIT (watermark NOT advanced, re-process next cycle)"
+    ss_log "dream: ABORTED job=$JOB unit=$UNIT class=${CLASS:-?} (watermark NOT advanced, re-process next cycle)"
   fi
 done < <(ss_units_dirty)
 

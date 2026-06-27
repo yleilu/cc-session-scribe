@@ -252,23 +252,55 @@ ss_extract_diff() {
   fi
 }
 
-# Scribe turn budget (seconds): how long the dispatcher drives ONE scribe turn
-# before giving up. A COLD first turn (model spin-up + reading the diff) can run
-# ~2.5min; the old hardcoded 150 spuriously TIMEOUT'd a worker that HAD already
-# written + emitted its sentinel, losing the dirtiness signal (and the cursor had
-# advanced, so that diff was never re-sent). Default 240 (matches the dream turn).
+# Scribe HARD CAP (seconds): the ABSOLUTE ceiling on one scribe turn — the upper bound a
+# FOREVER-PROGRESSING turn (continuous output, no sentinel) is allowed before the watchdog
+# cancels it as `over-budget` (3ST-11). It is NOT the everyday turn budget any more: a
+# slow-but-WORKING turn that keeps streaming runs to completion; only the IDLE watchdog
+# (SS_SCRIBE_IDLE_TIMEOUT, below) kills a genuinely STALLED turn. A COLD first turn (model
+# spin-up + reading the diff) can run ~2.5min; the old elapsed-only 150 spuriously TIMEOUT'd a
+# worker that HAD already written + emitted its sentinel, losing the dirtiness signal (and the
+# cursor had advanced, so that diff was never re-sent). Default 240 (matches the dream cadence).
 SS_SCRIBE_TURN_TIMEOUT="${SS_SCRIBE_TURN_TIMEOUT:-240}"
-# Dream turn budget (seconds), env-tunable mirror of the scribe budget. A heavy dream (an
-# allow-bash doc-updater reading several docs, rendering proposed copies, and diffing them)
-# can legitimately run long; if it's killed mid-turn the framework records TIMEOUT, does NOT
-# advance the watermark, and re-dispatches the (idempotent) unit every cycle forever.
-# Measured (decision: raise default): doc-updater's dream front-loads research then writes; an
-# under-budget cap kills it before it writes ANYTHING (240 -> 480 -> 900). 480 still timed out on a
-# doc-heavy unit whose worker re-read its WHOLE note history (3ST-9); the real fix is strict
-# since_epoch windowing in the dream contract (read only the new window), and 900s (15m) is
-# generous headroom for a heavy-but-windowed batch. A light dream still finishes early (goes
-# quiescent the moment it's idle, well under the cap), so the larger budget never slows it.
+# Dream HARD CAP (seconds), env-tunable: the ABSOLUTE ceiling on one dream turn (a
+# forever-progressing turn → `over-budget`; 3ST-11). The everyday bound is the IDLE watchdog
+# (SS_DREAM_IDLE_TIMEOUT) — a heavy dream (an allow-bash doc-updater reading several docs, a long
+# sub-agent gap) keeps streaming and runs to completion; only a STALLED turn is killed. If a turn is
+# cancelled the framework records the outcome class, does NOT advance the watermark, and
+# re-dispatches the (idempotent) unit next cycle. Measured (decision: raise default): doc-updater's
+# dream front-loads research then writes; 240 -> 480 -> 900. 480 still timed out on a doc-heavy unit
+# whose worker re-read its WHOLE note history (3ST-9); the real fix is strict since_epoch windowing
+# in the dream contract (read only the new window), and 900s (15m) is generous headroom for a
+# heavy-but-windowed batch. A light dream finishes early (goes idle the moment it's done), so the
+# larger cap never slows it.
 SS_DREAM_TURN_TIMEOUT="${SS_DREAM_TURN_TIMEOUT:-900}"
+# IDLE watchdog (seconds), per phase (3ST-11): the turn is cancelled (`class=hang`) when there has
+# been NO progress for longer than this. The progress signal is the stream itself — any token-level
+# delta from --output-format stream-json --verbose --include-partial-messages refreshes a 0-byte
+# progress file's mtime; an api_retry / rate_limit_event event also counts as ALIVE (the CLI is
+# handling a transient error, not hung). Defaults are PROVISIONAL starting points (VM-tuned in a
+# later phase): scribe 90s; dream 300s (a silent sub-agent gap dominates the dream idle budget).
+SS_SCRIBE_IDLE_TIMEOUT="${SS_SCRIBE_IDLE_TIMEOUT:-90}"
+SS_DREAM_IDLE_TIMEOUT="${SS_DREAM_IDLE_TIMEOUT:-300}"
+# CLI internal-retry alive-signal (3ST-11): the CLI retries its own transient API errors
+# (429/529/timeout) with exp backoff (docs: up to ~10x, API_TIMEOUT_MS=600000 ≈ 600s). While it
+# retries it emits api_retry/rate_limit_event events that count as PROGRESS (alive), so the IDLE
+# watchdog won't fire on a CLI that is actively retrying. C3 option B1: the hard cap is UNCHANGED —
+# it still fires at SS_*_TURN_TIMEOUT — but if a cancel (idle OR hard-cap) fires WHILE the api_retry
+# flag is fresh (a transient error was in flight within the idle window), the turn is classified
+# `transient-api` (retryable) instead of hang/over-budget. (SS_CLI_RETRY_BUDGET is RETIRED — the
+# over-running budget-timer variant it powered is gone; classification is now a cancel-time check.)
+# Class-gated retry cap (3ST-11): the MAX number of fresh-mint retries the dispatcher attempts for a
+# retryable class (hang / transient-api). over-budget / genuine-error never retry. Paired with the
+# per-phase total-time guard below — the spec wants BOTH an attempt cap AND a wall-clock backstop.
+SS_RETRY_MAX="${SS_RETRY_MAX:-2}"
+# Retry total-time guard (seconds, 3ST-11): the wall-clock backstop on the WHOLE retry sequence (the
+# first drive + every class-gated retry). Once cumulative elapsed since the first drive exceeds this,
+# the dispatcher stops retrying even if SS_RETRY_MAX is not yet hit — so a unit can't tie up its
+# per-(session,job) / dream lock far beyond intent under sustained overload. ~2x the respective hard
+# cap (scribe 240 -> 480, dream 900 -> 1800), both well under the 3600s lock-reap ceiling. PROVISIONAL
+# starting points — VM-tunable alongside the idle/hard-cap defaults.
+SS_SCRIBE_RETRY_TOTAL="${SS_SCRIBE_RETRY_TOTAL:-480}"
+SS_DREAM_RETRY_TOTAL="${SS_DREAM_RETRY_TOTAL:-1800}"
 # Scribe diff byte cap: the per-dispatch transcript slice handed to a worker is capped at
 # this many bytes; an over-cap slice is truncated WITH a visible marker (ss_extract_diff),
 # so a contract can tell it received a prefix rather than the full window.
@@ -281,25 +313,48 @@ ss_uuid() {
   printf '%s-%s-%s-%s-%s\n' "${h:0:8}" "${h:8:4}" "${h:12:4}" "${h:16:4}" "${h:20:12}"
 }
 
+# ss_mtime <file> — the file's modification time in EPOCH SECONDS, portable across platforms.
+# BSD/macOS (the live dev-Mac) uses `stat -f %m`; GNU/Linux (the test VM) uses `stat -c %Y`.
+# Detected ONCE via uname and cached in SS_STAT_FLAVOR so the watchdog poll loop (3ST-11) reads
+# the 0-byte progress file's mtime cheaply each tick. Prints nothing on a missing file (the caller
+# defaults it), so it never crashes the -uo-pipefail watchdog.
+SS_STAT_FLAVOR="${SS_STAT_FLAVOR:-$( [ "$(uname)" = "Darwin" ] && echo bsd || echo gnu )}"
+ss_mtime() {
+  if [ "$SS_STAT_FLAVOR" = "bsd" ]; then stat -f %m "$1" 2>/dev/null
+  else stat -c %Y "$1" 2>/dev/null; fi
+}
+
 # ss_run_worker — THE headless drive primitive (shared by scribe + dream).
-# Args:  <worker-agent> <cwd> <dispatch_file> <sentinel_token> <max_secs> <resume_id> <mode> <clamp_args...>
+# Args:  <worker-agent> <cwd> <dispatch_file> <sentinel_token> <hard_cap_secs> <idle_secs> <resume_id> <mode> <clamp_args...>
 #   <sentinel_token>  = SCRIBE_RESULT | DREAM_RESULT (bare; NO nonce).
+#   <hard_cap_secs>   = the ABSOLUTE ceiling (SS_*_TURN_TIMEOUT, demoted to the hard cap) — a
+#                       forever-progressing turn is cancelled here as `over-budget`.
+#   <idle_secs>       = the IDLE watchdog window (SS_*_IDLE_TIMEOUT) — cancel on no-progress as `hang`.
 #   <resume_id>       = a worker-session-id to --resume, OR "" to mint cold (dream always "").
-#   <mode>            = acceptEdits | bypassPermissions (per SS_DISALLOW_BASH; selected by caller).
+#   <mode>            = acceptEdits | bypassPermissions (per allow-bash; selected by caller).
 #   <clamp_args...>   = the SESSION-ESTABLISHING enforcement flags: --add-dir … --disallowed-tools …
 #                       Re-passed on EVERY turn (mint AND resume): they are process-level enforcement,
 #                       NOT stored in the session, so a bare --resume loses the --add-dir write boundary
 #                       (VM Gate 2 — an out-of-scope write SUCCEEDED). Re-passing the IDENTICAL flags
 #                       restores the boundary AND keeps the cache (scribe.md → re-pass-every-turn).
-# Behavior: run `claude -p "<dispatch>"` headless, bounded by a portable bash-watchdog (kills the child
-# PROCESS GROUP at <max_secs>; no GNU `timeout`), capture --output-format json stdout, and read .result.
-# Echoes to STDOUT exactly one line: "<rc>\t<minted_id>\t<wrote|noop|>" where
-#   rc        = 0 iff exit 0 AND .is_error==false AND the bare sentinel matched .result; else 1.
+# Behavior (3ST-11): run `claude -p "<dispatch>" --output-format stream-json --verbose
+# --include-partial-messages` headless. Its stdout is piped through a DISCARD-FILTER that (a) ticks a
+# 0-byte progress file's mtime per stream line (the watchdog's progress signal), (b) flags an api_retry
+# /rate_limit_event transient, (c) retains ONLY the final `type:result` line. A portable bash watchdog
+# polls the progress mtime and cancels (process-GROUP kill, no GNU `timeout`) on: idle > idle_secs
+# (`hang`); elapsed > hard_cap (`over-budget`). C3 option B1: a cancel (idle OR hard-cap) fired while
+# the CLI is ACTIVELY retrying a transient error (the api_retry flag is fresh) is reclassified
+# `transient-api` (retryable) — the hard cap itself is UNCHANGED, only the class differs. The parse
+# reads the retained type:result event (.is_error/.result/.session_id).
+# Echoes to STDOUT exactly one line: "<rc>\t<minted_id>\t<wrote|noop|>\t<class>" where
+#   rc        = 0 iff class==success (exit 0 AND .is_error==false AND the bare sentinel matched .result).
 #   minted_id = the fresh UUID this call generated for a mint, else "" (a --resume turn re-uses caller's id).
-#   wrote|noop= the parsed sentinel value (empty if rc=1). The CALLER persists minted_id ONLY when rc=0.
-# Diagnostics (version log, denials, .session_id mismatch) go to ss_log, never to stdout.
+#   wrote|noop= the parsed sentinel value (empty unless success). The CALLER persists minted_id ONLY on success.
+#   class     = success | genuine-error | transient-api | hang | over-budget (caller does class-gated retry).
+# Diagnostics (per-spawn model/version LOG, denials count, .session_id mismatch, class+reason) go to
+# ss_log, never to stdout; on a non-success class a short stderr tail is logged before cleanup.
 ss_run_worker() {
-  local worker="$1" cwd="$2" dispatch="$3" token="$4" max="$5" resume_id="$6" mode="$7"; shift 7
+  local worker="$1" cwd="$2" dispatch="$3" token="$4" max="$5" idle_secs="$6" resume_id="$7" mode="$8"; shift 8
   local clamp_args=( "$@" )                       # --add-dir … --disallowed-tools … (re-passed EVERY turn)
   [[ -d "$cwd" ]] || cwd="$HOME"
 
@@ -314,8 +369,12 @@ ss_run_worker() {
   # (VM-verified, 3ST-8 Gate 2). Re-passing the IDENTICAL flags restores the deny-boundary every
   # turn WITHOUT changing the cached prompt prefix (the prompt content is already in the resumed
   # session), so the 1h cache still fires (VM-verified: resume-with-flags => cache_read>0,
-  # input_tokens~=2). Only --session-id (first turn) vs --resume (subsequent) differs.
-  local argv=( "$SS_CLAUDE_BIN" -p "$prompt" --agent "$worker" --output-format json --permission-mode "$mode" ${clamp_args[@]+"${clamp_args[@]}"} )
+  # input_tokens~=2). The stream flags --output-format stream-json --verbose
+  # --include-partial-messages join this CONSTANT re-passed set (3ST-11) — passed identically on mint
+  # AND resume — so they never perturb the cached prefix. Only --session-id vs --resume differs.
+  local argv=( "$SS_CLAUDE_BIN" -p "$prompt" --agent "$worker" \
+    --output-format stream-json --verbose --include-partial-messages \
+    --permission-mode "$mode" ${clamp_args[@]+"${clamp_args[@]}"} )
   if [[ -n "$resume_id" ]]; then
     argv+=( --resume "$resume_id" )
   else
@@ -325,50 +384,109 @@ ss_run_worker() {
 
   ss_log "run: worker=$worker mode=$mode $([[ -n "$resume_id" ]] && echo "resume=${resume_id:0:8}" || echo "mint=${minted_id:0:8}") cwd=$cwd"
 
-  # --- Run headless in its OWN process group; poll-based watchdog kills the GROUP at the deadline ---
+  # --- Run headless in its OWN process group; idle+hard-cap watchdog kills the GROUP on cancel ---
+  # Per-turn scratch: $out.prog = the 0-byte PROGRESS file (mtime ticks per stream line; never grows);
+  # $out.res = the RETAINED final type:result line (a few KB); $out.retry = a 0-byte flag that exists
+  # iff the CLI has emitted an api_retry/rate_limit_event (its mtime tracks the latest such event);
+  # $out.err = the --verbose stderr (per-turn errfile, NOT $SS_LOG — --verbose is chatty (I4)).
   local out; out="$(mktemp "${SS_TMP_PREFIX}.out.XXXXXX")"
-  # The child runs in a NEW process group so a timed-out -p child (and any sub-agent it spawned)
-  # cannot survive to write after ABORT. `set -m` (job control) puts the backgrounded job in its own
-  # pgid; we signal the whole group via the negative pgid (kill -SIG -"$child"). bash 3.2 / BSD safe.
+  local prog="$out.prog" res="$out.res" retry="$out.retry" errf="$out.err" verdict="$out.verdict" started="$out.started"
+  : >"$prog"; : >"$res"; rm -f "$retry" "$verdict" "$started"
+  local KILLCLASS=""               # set by the watchdog iff it cancels (hang|over-budget|transient-api)
+  local exitcode=1
+  # The child runs in a NEW process group so a cancelled -p child (and any sub-agent it spawned)
+  # cannot survive to write after the kill. `set -m` (job control) puts the backgrounded PIPELINE in
+  # its own pgid. We resolve the GROUP id explicitly (a pipeline's pgid is its FIRST element's PID,
+  # but $! is the LAST), then signal the whole group via the negative pgid (kill -SIG -"$pgid").
+  # `wait "$child"` on a backgrounded PIPELINE honours pipefail, so it returns claude's REAL exit
+  # (not the while-read tail's 0) — 143 on a kill. bash 3.2 / BSD + Linux safe.
+  #
+  # The watchdog runs in a FOREGROUND subshell that hands its verdict back via a FILE ($out.verdict),
+  # NOT a `$( … )` capture. bash 3.2 has a RUNTIME parser bug — `bash -n` reports it valid, but a
+  # `case` inside a backgrounded pipeline inside `$( ( … ) )` aborts at runtime with "syntax error:
+  # unexpected end of file" (the `)` of a `case` arm confuses the old cmdsubst parser). The discard
+  # filter NEEDS the case, so we never wrap this subshell in `$()`; the verdict file sidesteps it.
   #
   # SINGLE-killer poll loop (no separate racing watchdog subshell): the killer fires exactly once,
   # from inside the loop, ONLY while `kill -0 "$child"` confirms the child is still alive — then it
   # breaks and reaps. A delayed/backgrounded watchdog that kills AFTER the parent reaps is unsafe:
-  # the child PID/pgid is recycled the instant it's reaped (a parse helper — jq/grep — can land in
-  # pgid "$child"), so a deferred `kill -KILL -"$child"` would deterministically nuke an innocent
-  # group (the dispatcher itself). Polling keeps the kill and the liveness check race-free.
+  # the PID/pgid is recycled the instant it's reaped (a parse helper — jq/grep — can land there), so a
+  # deferred kill would nuke an innocent group. Polling keeps the kill and the liveness check race-free.
   #
   # NB: do NOT bracket this in `set +e` / `set -e` — lib.sh runs `-uo pipefail` (NEVER `-e`; see the
   # header), and an empty-result `grep -oE` below legitimately exits 1; re-enabling `-e` here would
-  # let that (and pipefail) abort the whole dispatcher on every noop/timeout/failure turn.
+  # let that (and pipefail) abort the whole dispatcher on every noop/cancel/failure turn.
   ( set -m
-    CC_SESSION_SCRIBE_WORKER=1 ENABLE_PROMPT_CACHING_1H=1 "${argv[@]}" >"$out" 2>>"$SS_LOG" &
-    local child=$!
-    local deadline=$(( $(date +%s) + max ))
+    CC_SESSION_SCRIBE_WORKER=1 ENABLE_PROMPT_CACHING_1H=1 "${argv[@]}" 2>"$errf" \
+      | while IFS= read -r line; do
+          : >"$prog"; : >"$started"                        # progress tick (mtime, 0 bytes) + first-line-seen marker
+          case "$line" in
+            *'"subtype":"api_retry"'*|*'"type":"rate_limit_event"'*) : >"$retry" ;;  # CLI handling a transient
+            *'"type":"result"'*)                                     printf '%s' "$line" >"$res" ;;
+          esac
+        done &
+    child=$!
+    pgid="$(ps -o pgid= -p "$child" 2>/dev/null | tr -d ' ')"; [ -n "$pgid" ] || pgid="$child"
+    t0="$(date +%s)"; killclass=""
+    prog0="$(ss_mtime "$prog")"; [ -n "$prog0" ] || prog0="$t0"   # entry mtime (no stream line yet)
     while kill -0 "$child" 2>/dev/null; do
-      if (( $(date +%s) >= deadline )); then
-        kill -TERM -"$child" 2>/dev/null       # ABORT the whole group (child + any sub-agents)
-        sleep 2
-        kill -KILL -"$child" 2>/dev/null        # child still alive here (we never reaped it yet)
-        break
+      sleep 5
+      now="$(date +%s)"
+      mtime="$(ss_mtime "$prog")"; [ -n "$mtime" ] || mtime="$prog0"
+      # C3 option B1: a CLI actively retrying a transient error — the retry flag is FRESH (touched
+      # within ~the idle window) — reclassifies the cancel as `transient-api` (retryable) instead of
+      # the default hang/over-budget. The hard cap is UNCHANGED: it still fires at its value; only
+      # the CLASS at cancel time differs when a fresh api_retry is in flight.
+      fresh_retry=0
+      if [[ -f "$retry" ]]; then
+        rmt="$(ss_mtime "$retry")"; [ -n "$rmt" ] || rmt="$now"
+        (( now - rmt < idle_secs )) && fresh_retry=1
       fi
-      sleep 0.3
+      # Cold-start grace: arm the idle clock only once the FIRST stream line has arrived ($started
+      # exists — the filter creates it on line 1), not at $t0. Until then only the hard cap applies, so
+      # a legitimate cold model spin-up (no stream line yet) is never false-killed as `hang`. Uses
+      # $started EXISTENCE, NOT a second-granularity `mtime > prog0` compare — that raced when the first
+      # line landed in the same wall-clock second as $prog0 (3ST-11 VM gate b: hang -> over-budget).
+      if [[ -f "$started" ]] && (( now - mtime >= idle_secs )); then
+        (( fresh_retry )) && killclass=transient-api || killclass=hang; break
+      fi
+      if (( now - t0 >= max )); then
+        (( fresh_retry )) && killclass=transient-api || killclass=over-budget; break
+      fi
     done
-    wait "$child"; exit $?                       # propagate the child's real exit (143 on a kill)
-  )
-  local exitcode=$?
+    if [[ -n "$killclass" ]]; then
+      kill -TERM -"$pgid" 2>/dev/null              # ABORT the whole group (child + any sub-agents)
+      sleep 2
+      kill -KILL -"$pgid" 2>/dev/null              # child still alive here (we never reaped it yet)
+    fi
+    wait "$child"; rc=$?                            # pipefail => claude's REAL exit (143 on a kill)
+    printf '%s\t%s' "$killclass" "$rc" >"$verdict" # hand the watchdog verdict back via a FILE (above)
+  ) 2>/dev/null                                    # suppress `set -m` job-control notices ([1]+ Done / Terminated)
+  if [[ -s "$verdict" ]]; then
+    local vline; vline="$(cat "$verdict" 2>/dev/null || true)"
+    KILLCLASS="${vline%%	*}"
+    exitcode="${vline##*	}"
+  fi
+  [[ "$exitcode" =~ ^[0-9]+$ ]] || exitcode=1
 
-  # --- Parse the outcome from the captured JSON ---
-  local is_err result session_id ver denials
-  # NB: NOT `.is_error // true` — jq's `//` treats a literal `false` as empty and would
-  # fall through to `true`, reporting EVERY clean turn (is_error:false) as an error. Default
-  # to true ONLY when the key is absent/null (missing/garbage JSON ⇒ assume error).
-  is_err="$(jq -r 'if .is_error == null then true else .is_error end' "$out" 2>/dev/null || echo true)"
-  result="$(jq -r '.result // ""' "$out" 2>/dev/null || echo "")"
-  session_id="$(jq -r '.session_id // ""' "$out" 2>/dev/null || echo "")"
-  denials="$(jq -r '(.permission_denials | length) // 0' "$out" 2>/dev/null || echo 0)"
-  ver="$(jq -r '.model // ""' "$out" 2>/dev/null || echo "")"
-  ss_log "run: exit=$exitcode is_error=$is_err denials=$denials model=$ver session_id=${session_id:0:8}"
+  # --- Parse the outcome from the RETAINED final type:result event (C1) ---
+  local is_err result session_id denials ver
+  if [[ -s "$res" ]]; then
+    # NB: NOT `.is_error // true` — jq's `//` treats a literal `false` as empty and would fall
+    # through to `true`, reporting EVERY clean turn (is_error:false) as an error. Default to true
+    # ONLY when the key is absent/null (missing/garbage JSON ⇒ assume error).
+    is_err="$(jq -r 'if .is_error == null then true else .is_error end' "$res" 2>/dev/null || echo true)"
+    result="$(jq -r '.result // ""' "$res" 2>/dev/null || echo "")"
+    session_id="$(jq -r '.session_id // ""' "$res" 2>/dev/null || echo "")"
+    # Diagnostics carried on the run: line (I2): denials = out-of-scope --add-dir write attempts (the
+    # only per-turn visibility into the V5 deny-boundary, safety-critical for the public repo); model
+    # = the per-spawn claude version/model (the version LOG the framework keeps for diagnostics, never
+    # a gate). Both are recovered from the SAME retained result event — additive to class=/reason=.
+    denials="$(jq -r '(.permission_denials | length) // 0' "$res" 2>/dev/null || echo 0)"
+    ver="$(jq -r '.model // ""' "$res" 2>/dev/null || echo "")"
+  else
+    is_err=true; result=""; session_id=""; denials=0; ver=""  # no result event (crash / cancel mid-stream)
+  fi
   # .session_id mismatch on a resume is log-only diagnostic (resume preserves it; never a gate).
   if [[ -n "$resume_id" && -n "$session_id" && "$session_id" != "$resume_id" ]]; then
     ss_log "run: WARN resumed=${resume_id:0:8} but .session_id=${session_id:0:8} (diagnostic only)"
@@ -379,12 +497,45 @@ ss_run_worker() {
   local hit; hit="$(printf '%s' "$result" | grep -oE "${token}[: =]+(wrote|noop)" | tail -1 || true)"
   local val=""; case "$hit" in *wrote*) val=wrote ;; *noop*) val=noop ;; esac
 
-  rm -f "$out"
-  if [[ "$exitcode" -eq 0 && "$is_err" == "false" && -n "$val" ]]; then
-    printf '0\t%s\t%s\n' "$minted_id" "$val"
+  # --- Classify (KILLCLASS wins) -> success | genuine-error | transient-api | hang | over-budget ---
+  local class reason
+  if [[ -n "$KILLCLASS" ]]; then
+    class="$KILLCLASS"
+    case "$class" in
+      hang)          reason="idle>${idle_secs}s" ;;
+      over-budget)   reason="elapsed>${max}s" ;;
+      transient-api) reason="cancel-during-api_retry" ;;  # C3 B1: cancelled while the CLI was actively retrying
+      *)             reason="watchdog" ;;
+    esac
+  elif [[ "$exitcode" -eq 0 && "$is_err" == "false" && -n "$val" ]]; then
+    class=success; reason="$val"
+  elif [[ "$is_err" == "true" && -f "$retry" ]] && jq -e '((.subtype? // "") | tostring) + " " + ((.result? // "") | tostring) | test("rate_limit|overloaded|api_error")' "$res" >/dev/null 2>&1; then
+    # transient-api ONLY when an api_retry was actually seen ([[ -f "$retry" ]]) AND the result text
+    # names a transient subtype — so a job whose .result merely MENTIONS "api_error" (e.g. a scribe
+    # observing a session that discussed API errors) is not mis-classified transient-api (M1). The
+    # `| tostring` coercion avoids a jq exit-5 string+non-string concat on a non-string .result.
+    class=transient-api; reason="result-error(transient)"
+  elif [[ -f "$retry" ]]; then
+    class=transient-api; reason="api_retry-seen"
   else
-    printf '1\t%s\t\n' "$minted_id"
+    class=genuine-error
+    if [[ "$exitcode" -ne 0 ]]; then reason="exit=$exitcode"
+    elif [[ "$is_err" == "true" ]]; then reason="is_error"
+    else reason="no-sentinel"; fi
   fi
+
+  ss_log "run: exit=$exitcode is_error=${is_err} class=$class reason=$reason denials=$denials model=$ver session_id=${session_id:0:8}"
+
+  # M2: on a NON-success class, salvage a short tail of the per-turn --verbose stderr so the FAILURE
+  # reason survives (the errfile is otherwise discarded below). --verbose is chatty, so we keep it off
+  # the shared log on SUCCESS but tail the last bytes on any failure to explain the cancel/error.
+  if [[ "$class" != success && -s "$errf" ]]; then
+    ss_log "run: errfile tail (class=$class): $(tail -c 500 "$errf" 2>/dev/null | tr '\n' ' ')"
+  fi
+
+  rm -f "$out" "$prog" "$res" "$retry" "$errf" "$verdict" "$started"
+  local rc=1; [[ "$class" == success ]] && rc=0
+  printf '%s\t%s\t%s\t%s\n' "$rc" "$minted_id" "$val" "$class"
 }
 
 # --- Job discovery: scan ~/.claude/agents/ for cc-session-scribe-tagged jobs ---

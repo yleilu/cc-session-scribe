@@ -93,25 +93,26 @@ MINT_FLAGS=( "${ADD_DIR_ARR[@]}" ${CLAMP[@]+"${CLAMP[@]}"} )
 # is process-level, lost on a bare resume (VM Gate 2 — an out-of-scope write SUCCEEDED there).
 # Re-passing the IDENTICAL flags restores it and keeps the 1h cache (they do not change the cached
 # prefix — VM-verified: resume-with-flags => cache_read>0). Only the resume-id ($6) differs. Echoes
-# ss_run_worker's "<rc>\t<minted_id>\t<wrote|noop|>" line.
+# ss_run_worker's "<rc>\t<minted_id>\t<wrote|noop|>\t<class>" line.
 drive() {
   local resume="$1"
   if [[ -n "$resume" ]]; then
-    ss_run_worker "$WORKER" "$CWD" "$DISPATCH_FILE" SCRIBE_RESULT "$SS_SCRIBE_TURN_TIMEOUT" "$resume" "$MODE" "${MINT_FLAGS[@]}"
+    ss_run_worker "$WORKER" "$CWD" "$DISPATCH_FILE" SCRIBE_RESULT "$SS_SCRIBE_TURN_TIMEOUT" "$SS_SCRIBE_IDLE_TIMEOUT" "$resume" "$MODE" "${MINT_FLAGS[@]}"
   else
-    ss_run_worker "$WORKER" "$CWD" "$DISPATCH_FILE" SCRIBE_RESULT "$SS_SCRIBE_TURN_TIMEOUT" "" "$MODE" "${MINT_FLAGS[@]}"
+    ss_run_worker "$WORKER" "$CWD" "$DISPATCH_FILE" SCRIBE_RESULT "$SS_SCRIBE_TURN_TIMEOUT" "$SS_SCRIBE_IDLE_TIMEOUT" "" "$MODE" "${MINT_FLAGS[@]}"
   fi
 }
 
-# parse_drive_result <line> — split ss_run_worker's "<rc>\t<minted>\t<val>" into the
-# globals RC / MINTED / VAL. MUST NOT use `IFS=$'\t' read` here: TAB is an IFS-WHITESPACE
-# char, so `read` COLLAPSES the two adjacent tabs of a resume/abort line ("0\t\tval")
+# parse_drive_result <line> — split ss_run_worker's "<rc>\t<minted>\t<val>\t<class>" into the
+# globals RC / MINTED / VAL / CLASS. MUST NOT use `IFS=$'\t' read` here: TAB is an IFS-WHITESPACE
+# char, so `read` COLLAPSES the two adjacent tabs of a resume/abort line ("0\t\tval\tclass")
 # and would shift the value into MINTED — overwriting the stored worker-session-id and
 # breaking the persist gate. Parameter-expansion split preserves every empty field.
 parse_drive_result() {
   local line="$1" rest tab=$'\t'
-  RC="${line%%${tab}*}";   rest="${line#*${tab}}"
-  MINTED="${rest%%${tab}*}"; VAL="${rest#*${tab}}"
+  RC="${line%%${tab}*}";     rest="${line#*${tab}}"
+  MINTED="${rest%%${tab}*}";  rest="${rest#*${tab}}"
+  VAL="${rest%%${tab}*}";     CLASS="${rest#*${tab}}"
 }
 
 # Read the pair's warm worker-session-id under the held turn lock (an empty value =
@@ -121,17 +122,42 @@ parse_drive_result() {
 WSID="$(ss_flock worker-sessions ss_worker_session_get "$SID" "$JOB")"
 
 ss_log "dispatch: sending job=$JOB session=$SID $([[ -n "$WSID" ]] && echo "resume=${WSID:0:8}" || echo "mint")"
+# Total-time guard (I3): record the wall-clock start BEFORE the first drive. The retry loops below
+# break once cumulative elapsed exceeds SS_SCRIBE_RETRY_TOTAL even if SS_RETRY_MAX is not yet hit —
+# the spec wants BOTH an attempt cap and a total-time guard so a unit can't hold its turn lock far
+# past intent under sustained overload.
+RETRY_T0="$(date +%s)"
 parse_drive_result "$(drive "$WSID")"
-if [[ "$RC" != 0 && -n "$WSID" ]]; then
-  # SUSPECT on a resume turn: the stored session may be missing/pruned. Fall back to a
-  # fresh COLD mint and retry once (never strand a resume into a nonexistent session).
-  ss_log "dispatch: SUSPECT resume failed job=$JOB session=$SID — fallback cold mint + retry once"
+
+# --- Class-gated retry (3ST-11), layered ABOVE the CLI's own internal retry ---------------------
+# ss_run_worker classifies every turn: success | genuine-error | transient-api | hang | over-budget.
+#   - transient-api | hang        -> fresh-MINT retry, bounded by SS_RETRY_MAX (drop the resume id;
+#                                    a hung/exhausted session is abandoned).
+#   - over-budget | genuine-error -> ABORT, no retry.
+# EXCEPTION (resume-fallback, I1): the FIRST turn was a --resume that came back genuine-error — the
+# stored session is likely missing/pruned. Fall back to ONE cold-mint drive (the existing self-heal),
+# even though genuine-error normally aborts; that fallback then enters the normal class-gated retry
+# loop below (up to SS_RETRY_MAX, bounded by the total-time guard) if it returns a retryable class.
+# A further genuine-error on the fresh mint is a real failure and aborts.
+if [[ "$RC" != 0 && -n "$WSID" && "$CLASS" == "genuine-error" ]]; then
+  ss_log "dispatch: SUSPECT resume failed job=$JOB session=$SID class=$CLASS — fallback cold mint + retry once"
   parse_drive_result "$(drive "")"
-elif [[ "$RC" != 0 ]]; then
-  # SUSPECT on a mint (no SCRIBE_RESULT / non-zero / is_error / timeout): retry once
-  # with a fresh mint (the dispatch file is still present).
-  ss_log "dispatch: SUSPECT no SCRIBE_RESULT job=$JOB session=$SID — retry once (fresh mint)"
+fi
+# Bounded fresh-mint retry for the retryable classes. SS_RETRY_MAX caps the EXTRA attempts (the
+# first drive above is not counted) AND a wall-clock total-time guard (SS_SCRIBE_RETRY_TOTAL) bounds
+# the whole sequence. Each retry is a fresh cold mint (resume dropped).
+attempt=0
+while [[ "$RC" != 0 && ( "$CLASS" == "transient-api" || "$CLASS" == "hang" ) && "$attempt" -lt "$SS_RETRY_MAX" ]]; do
+  if (( $(date +%s) - RETRY_T0 >= SS_SCRIBE_RETRY_TOTAL )); then
+    ss_log "dispatch: retry total-time guard hit (${SS_SCRIBE_RETRY_TOTAL}s) job=$JOB session=$SID class=$CLASS — stop retrying"
+    break
+  fi
+  attempt=$(( attempt + 1 ))
+  ss_log "dispatch: SUSPECT job=$JOB session=$SID class=$CLASS — fresh-mint retry $attempt/$SS_RETRY_MAX"
   parse_drive_result "$(drive "")"
+done
+if [[ "$RC" != 0 && ( "$CLASS" == "over-budget" || "$CLASS" == "genuine-error" ) ]]; then
+  ss_log "dispatch: no retry for class=$CLASS job=$JOB session=$SID"
 fi
 
 # Persist the minted worker-session-id ONLY after a clean completion (a half-minted id
@@ -162,6 +188,6 @@ else
   # absent sentinel): the worker produced no proof-of-run. Do NOT touch units (touching
   # would manufacture phantom dirtiness). The observation is dropped (the cursor
   # advanced at dispatch, S5) — logged so the gap is visible.
-  ss_log "dispatch: ABORTED job=$JOB session=$SID — no SCRIBE_RESULT after retry; units NOT touched (observation dropped)"
+  ss_log "dispatch: ABORTED job=$JOB session=$SID class=${CLASS:-?} — no SCRIBE_RESULT after retry; units NOT touched (observation dropped)"
 fi
 exit 0

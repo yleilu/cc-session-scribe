@@ -264,13 +264,18 @@ keeps output-opacity intact (see [[cc-session-scribe/docs/principles|the princip
 ### The `run:` log line & timeout env vars
 
 Each driven turn emits one **`run:`** line to `~/.cc-session-scribe/log` summarizing the outcome.
-Besides the existing diagnostic fields (process exit, `.is_error`, the per-spawn `claude` version,
-session-id prefix) it now carries the **outcome class**:
+Besides the existing diagnostic fields (process exit, `.is_error`, `denials=` the per-turn
+`permission_denials` count — the only per-turn visibility into out-of-scope `--add-dir` write
+attempts — `model=` the per-spawn `claude` model/version, session-id prefix) it now carries the
+**outcome class**:
 
 | field | meaning |
 |---|---|
 | `class=<…>` | the turn's **outcome class** — one of `success`, `genuine-error`, `transient-api`, `hang`, `over-budget` |
 | `reason=<…>` | a secondary free-form reason (e.g. which watchdog fired, the transient subtype) |
+
+On a **non-success** class the framework also logs a short `tail`-of-stderr line so a failure's
+reason survives (the chatty `--verbose` stderr is kept off the shared log only on success).
 
 The drive timeouts are env-tunable. The turn is bounded by an **idle watchdog** *and* a **hard cap**
 (both portable bash-watchdogs, no GNU `timeout`):
@@ -282,9 +287,20 @@ The drive timeouts are env-tunable. The turn is bounded by an **idle watchdog** 
 | `SS_SCRIBE_TURN_TIMEOUT` | scribe **HARD CAP** (**demoted** from "the turn budget" to the absolute ceiling) | `240` (existing default, retained) |
 | `SS_DREAM_TURN_TIMEOUT` | dream **HARD CAP** (**demoted** to the absolute ceiling) | `900` (existing default, retained) |
 
+The **class-gated retry** of a retryable class (`hang` / `transient-api`) is bounded by **both** an
+attempt cap and a wall-clock total-time guard:
+
+| env | role | default |
+|---|---|---|
+| `SS_RETRY_MAX` | max **fresh-mint retries** per turn for a retryable class (the first drive is not counted) | `2` |
+| `SS_SCRIBE_RETRY_TOTAL` | scribe **retry total-time guard** — stop retrying once cumulative elapsed since the first drive exceeds this | `480` (~2× the hard cap; VM-tunable) |
+| `SS_DREAM_RETRY_TOTAL` | dream **retry total-time guard** — stop retrying once cumulative elapsed since the first drive exceeds this | `1800` (~2× the hard cap; VM-tunable) |
+
 The progress signal that resets the idle watchdog is the stream itself — any token-level delta from
 `--include-partial-messages`, including an `api_retry` / `rate_limit_event` event (which counts as
-**alive**). The hard cap is the upper bound a forever-progressing turn is allowed (→ `over-budget`).
+**alive**). The hard cap is the upper bound a forever-progressing turn is allowed (→ `over-budget`);
+a watchdog cancel (idle or hard-cap) that fires while a fresh `api_retry` is in flight is classified
+`transient-api` (retryable) rather than `hang`/`over-budget` — the cap value itself is unchanged.
 
 ## Open questions
 
