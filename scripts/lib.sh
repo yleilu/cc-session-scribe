@@ -340,7 +340,7 @@ ss_mtime() {
 # Behavior (3ST-11): run `claude -p "<dispatch>" --output-format stream-json --verbose
 # --include-partial-messages` headless. Its stdout is piped through a DISCARD-FILTER that (a) ticks a
 # 0-byte progress file's mtime per stream line (the watchdog's progress signal), (b) flags an api_retry
-# /rate_limit_event transient, (c) retains ONLY the final `type:result` line. A portable bash watchdog
+# transient (api_retry ONLY — rate_limit_event is normal status, alive but not a retry), (c) retains ONLY the final `type:result` line. A portable bash watchdog
 # polls the progress mtime and cancels (process-GROUP kill, no GNU `timeout`) on: idle > idle_secs
 # (`hang`); elapsed > hard_cap (`over-budget`). C3 option B1: a cancel (idle OR hard-cap) fired while
 # the CLI is ACTIVELY retrying a transient error (the api_retry flag is fresh) is reclassified
@@ -387,7 +387,7 @@ ss_run_worker() {
   # --- Run headless in its OWN process group; idle+hard-cap watchdog kills the GROUP on cancel ---
   # Per-turn scratch: $out.prog = the 0-byte PROGRESS file (mtime ticks per stream line; never grows);
   # $out.res = the RETAINED final type:result line (a few KB); $out.retry = a 0-byte flag that exists
-  # iff the CLI has emitted an api_retry/rate_limit_event (its mtime tracks the latest such event);
+  # iff the CLI has emitted an api_retry (its mtime tracks the latest one; rate_limit_event is NOT a retry);
   # $out.err = the --verbose stderr (per-turn errfile, NOT $SS_LOG — --verbose is chatty (I4)).
   local out; out="$(mktemp "${SS_TMP_PREFIX}.out.XXXXXX")"
   local prog="$out.prog" res="$out.res" retry="$out.retry" errf="$out.err" verdict="$out.verdict" started="$out.started"
@@ -421,7 +421,7 @@ ss_run_worker() {
       | while IFS= read -r line; do
           : >"$prog"; : >"$started"                        # progress tick (mtime, 0 bytes) + first-line-seen marker
           case "$line" in
-            *'"subtype":"api_retry"'*|*'"type":"rate_limit_event"'*) : >"$retry" ;;  # CLI handling a transient
+            *'"subtype":"api_retry"'*) : >"$retry" ;;  # the CLI is actively RETRYING a transient error (api_retry ONLY — a rate_limit_event is normal status: it ticks $prog/$started above for liveness, but is NOT a retry signal, so it must not set $retry/transient-api)
             *'"type":"result"'*)                                     printf '%s' "$line" >"$res" ;;
           esac
         done &

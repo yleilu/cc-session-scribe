@@ -201,8 +201,8 @@ drive primitive, and the output (the framework imposes no file layout — see Ou
   `hang` = the idle watchdog fired (no progress past the idle timeout); `over-budget` = the hard cap
   fired (progress never stopped, but the turn never finished within the ceiling); `transient-api` =
   a `result` error after `api_retry` activity, **or** a watchdog cancel (idle or hard-cap) that fired
-  **while the CLI was actively retrying a transient error** (a fresh `api_retry`/`rate_limit_event`
-  within the idle window) — the hard cap itself is unchanged; only the *class* of the cancel differs
+  **while the CLI was actively retrying a transient error** (a fresh `api_retry` event
+  within the idle window; a `rate_limit_event` is normal status — it counts as *alive* but is NOT a retry signal) — the hard cap itself is unchanged; only the *class* of the cancel differs
   when a transient retry is in flight; `genuine-error` = a real failure (non-zero exit, `.is_error`
   with no transient signal, or an absent sentinel on a clean exit).
 - **Class-gated retry (layered ABOVE the CLI's own internal retry):** the framework does **not**
