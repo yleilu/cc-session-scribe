@@ -82,7 +82,9 @@ scribe uses (defined in [[cc-session-scribe/docs/specs/scribe|scribe]]).
   workflow wrote (daily/hourly/append), and windows it by `since_epoch`, processing what's **new
   since the watermark**. The framework **never parses** the user-defined output format, **never
   scans the store**, and is fully location-agnostic; windowing is the worker's job (given the
-  watermark + the contract).
+  watermark + the contract). **Window strictly:** read only what is new at/after `since_epoch` —
+  do **not** re-scan the whole accumulated history each cycle; re-reading everything makes the
+  per-run cost grow without bound and can exceed `SS_DREAM_TURN_TIMEOUT` on a busy unit.
 - **`committed_through` advances ONLY on success** — i.e. only when the worker's bare
   `DREAM_RESULT: wrote|noop` sentinel is detected (process exit 0 + `.is_error == false` + the
   sentinel as the last line of `.result`; see *The act*) — to the
@@ -152,8 +154,9 @@ scribe uses (defined in [[cc-session-scribe/docs/specs/scribe|scribe]]).
   worker just writes the files; the user reviews them with their own git (`git diff` →
   commit/revert), post-hoc. The framework does not stage, branch, or merge.
 - **Success** = the framework reads the bare `DREAM_RESULT: wrote|noop` sentinel from the worker's
-  `.result` (process exit 0 + `.is_error == false`) within `SS_DREAM_TURN_TIMEOUT` (default `480`s,
-  env-tunable). On success → advance `committed_through` and record `status`/`last_run`.
+  `.result` (process exit 0 + `.is_error == false`) within `SS_DREAM_TURN_TIMEOUT` (default `900`s,
+  env-tunable; a dream act over a *windowed* batch is bounded, but a busy unit's batch can still be
+  large, so the dream budget is more generous than the scribe turn). On success → advance `committed_through` and record `status`/`last_run`.
 - **On non-zero exit / timeout / absent sentinel (SUSPECT):** the dispatch is **retried once
   (fresh)**; if `DREAM_RESULT: wrote|noop` is still absent the cycle is **ABORTED** — the watermark is
   left **unchanged**, the unit stays dirty and is **re-dispatched next cycle**

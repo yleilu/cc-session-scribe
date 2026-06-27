@@ -67,11 +67,13 @@ your store writes are unconfined anyway. Two locations matter:
 
 ## Steps
 
-1. **Read the notes.** Glob `<store>/<project>/**/doc-updater.md`
-   and read the matched files. Window to bullets dated at or after `since_epoch:N`
-   where you can tell; it is fine to consider the whole accumulated file — you key
-   your output by date, so re-runs stay clean. If there are no files or no
-   doc-relevant bullets, there is nothing to propose — write nothing and finish.
+1. **Read the notes — windowed to `since_epoch`.** Glob `<store>/<project>/**/doc-updater.md`,
+   but **read only notes new at or after `since_epoch:N`** — skip note files from sessions/dates
+   older than the watermark (a prior successful dream already processed them; re-reading the whole
+   accumulated history every cycle is wasted work that can blow the turn budget on a doc-heavy
+   project). Within the in-window files, window to bullets dated at or after `since_epoch:N`; you
+   key your output by date, so re-runs stay clean. If there are no new files or no doc-relevant
+   bullets in the window, there is nothing to propose — write nothing and finish.
 
 2. **Discover the project's docs.** The project dir is `<cwd>` (your default
    grant — the `cwd:` token from the header). Read ONLY the doc files the notes

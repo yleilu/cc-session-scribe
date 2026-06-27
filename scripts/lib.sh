@@ -262,11 +262,13 @@ SS_SCRIBE_TURN_TIMEOUT="${SS_SCRIBE_TURN_TIMEOUT:-240}"
 # allow-bash doc-updater reading several docs, rendering proposed copies, and diffing them)
 # can legitimately run long; if it's killed mid-turn the framework records TIMEOUT, does NOT
 # advance the watermark, and re-dispatches the (idempotent) unit every cycle forever.
-# Measured (decision: raise default): doc-updater's dream front-loads ~150s of research then
-# needs ~90-150s to write, so the old 240 killed it before it wrote ANYTHING. Default 480 (8m)
-# gives heavy dreams headroom; a light dream still finishes early (it goes quiescent the moment
-# it's idle, well under the cap), so the larger budget never slows the light path.
-SS_DREAM_TURN_TIMEOUT="${SS_DREAM_TURN_TIMEOUT:-480}"
+# Measured (decision: raise default): doc-updater's dream front-loads research then writes; an
+# under-budget cap kills it before it writes ANYTHING (240 -> 480 -> 900). 480 still timed out on a
+# doc-heavy unit whose worker re-read its WHOLE note history (3ST-9); the real fix is strict
+# since_epoch windowing in the dream contract (read only the new window), and 900s (15m) is
+# generous headroom for a heavy-but-windowed batch. A light dream still finishes early (goes
+# quiescent the moment it's idle, well under the cap), so the larger budget never slows it.
+SS_DREAM_TURN_TIMEOUT="${SS_DREAM_TURN_TIMEOUT:-900}"
 # Scribe diff byte cap: the per-dispatch transcript slice handed to a worker is capped at
 # this many bytes; an over-cap slice is truncated WITH a visible marker (ss_extract_diff),
 # so a contract can tell it received a prefix rather than the full window.
