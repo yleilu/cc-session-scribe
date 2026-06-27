@@ -147,7 +147,7 @@ BSD-safe forms, `mkdir`-based locks (proven M1 forms — preserved, not reinvent
 |---|---|---|
 | `lib.sh` | (shared) | plugin-root discovery; path/state constants; TSV-state + `mkdir`-lock helpers |
 | `hook.sh` | **trigger + gate** | fast Stop front-end; self-exclusion; discover the registered jobs; per due `(session, job)`: apply the cadence gate, cut the diff slice, advance the cursor **at dispatch**, and fork one backgrounded dispatcher with that slice |
-| `hook-dispatcher.sh` | **dispatch + persist** | per forked `(session, job)`: drive the turn via **`ss_run_worker`** — run the scribe worker **headless** (`claude -p "<dispatch>" --agent <job> --output-format json`, **warm via `--resume <worker-session-id>`**; the first turn mints the id with `--session-id <uuid>`), watchdog-bound, then **parse the bare `SCRIBE_RESULT: wrote\|noop` sentinel** from the JSON `.result` (exit 0 + `.is_error==false` — the contract's completion signal); touch the `units` ledger on a `wrote`, and persist/reuse the worker-session-id. No `send-keys`, no nonce, no window to kill |
+| `hook-dispatcher.sh` | **dispatch + persist** | per forked `(session, job)`: drive the turn via **`ss_run_worker`** — run the scribe worker **headless** (`claude -p "<dispatch>" --agent <job> --output-format stream-json --verbose --include-partial-messages`, **warm via `--resume <worker-session-id>`**; the first turn mints the id with `--session-id <uuid>`), **idle + hard-cap watchdog-bound**, then **parse the bare `SCRIBE_RESULT: wrote\|noop` sentinel** from the final `type:result` event's `.result` (exit 0 + `.is_error==false` — the contract's completion signal); touch the `units` ledger on a `wrote`, and persist/reuse the worker-session-id. No `send-keys`, no nonce, no window to kill |
 | `dream-trigger.sh` | **trigger (dream)** | platform-agnostic dream cycle (due-check → window → drive → watermark); drives the **cold** dream worker via the same **`ss_run_worker`** primitive (`claude -p --agent <job>`, **no `--resume`**); launchd-fired on macOS, run directly on Linux/VM |
 | `recycle.sh` | **persist (hygiene)** | prune stale `cursors` and `units` rows (old, fully-consumed); `watermarks` is never GC'd (the crash-safe ledger must survive); sweep locks/temp. **No worker-window GC** — there are no windows (the headless worker is a child process the dispatcher owns) |
 
@@ -190,10 +190,14 @@ three irreducible progress markers (`cursors`, `watermarks`, `units`) plus the w
 ## Driving a turn
 
 Both pipelines share **one** drive primitive, **`ss_run_worker`**. It runs the worker
-**headless** — `claude -p "<dispatch>" --agent <job> --output-format json` — bounds the turn with
-a **portable bash-watchdog timeout** (no GNU `timeout` dependency; kill the child on expiry), then
-reads the worker's **final message** from the JSON `.result` and **parses the bare sentinel off its
-last line**. The two phases differ only in warmth:
+**headless** — `claude -p "<dispatch>" --agent <job> --output-format stream-json --verbose
+--include-partial-messages` — bounds the turn with **two** portable bash-watchdog conditions (no GNU
+`timeout` dependency; kill the child on expiry) — an **IDLE watchdog** (cancel on no-progress >
+`SS_*_IDLE_TIMEOUT`) **and a HARD CAP** (`SS_*_TURN_TIMEOUT`, demoted to the absolute ceiling) — then
+reads the worker's **final message** from the final `type:result` event's `.result` and **parses the
+bare sentinel off its last line**. The **progress signal** is the stream: any token-level delta is
+progress, and an `api_retry` / `rate_limit_event` event counts as **alive** (so a slow-but-working
+turn is never killed; only a stalled one). The two phases differ only in warmth:
 
 - **Scribe runs warm** via `--resume <worker-session-id>` (one persistent Claude session per
   `(observed-session, job)`, resumed each turn so it receives only the new transcript delta and
@@ -213,9 +217,22 @@ write-scope*).
 the contract's own `SCRIBE_RESULT: wrote|noop` (scribe) / `DREAM_RESULT: wrote|noop` (dream — see
 [[cc-session-scribe/docs/specs/dream|dream]]) — **bare, no nonce** — on the **last line of
 `.result`**. There is no start-gate and no pane-activity phase: the framework reads a value the
-**job** prints, not Claude's chrome. A **non-zero exit, a timeout, or a missing sentinel** ⇒ SUSPECT
-→ the framework **retries once (fresh)** → on a second miss the dispatch is **ABORTED** and progress
-state is **left untouched**.
+**job** prints, not Claude's chrome. The enforcement-envelope re-pass (3ST-8 Gate-2) is **UNCHANGED**
+and `--include-partial-messages` joins the **CONSTANT** flag set (byte-identical-prefix cache
+discipline; see [[cc-session-scribe/docs/specs/scribe|scribe]] → *Caching*).
+
+**Outcome classification (`class=`).** Every turn ends in exactly one **outcome class** —
+`success | genuine-error | transient-api | hang | over-budget` — logged as `class=<…>` with a
+secondary `reason=<…>` on the `run:` line. `success` = clean exit + `.is_error == false` + the bare
+sentinel; `hang` = the idle watchdog fired; `over-budget` = the hard cap fired; `transient-api` = the
+CLI exhausted its own internal API retries; `genuine-error` = a real failure (non-zero exit,
+`.is_error`, or an absent sentinel on a clean exit). The framework then does **class-gated retry**,
+**layered ABOVE the CLI's own internal retry** (it does **not** duplicate the CLI's transient
+backoff): a **`hang`** retries **fresh-mint**; a **CLI-exhausted `transient-api`** retries **fresh,
+bounded**; **`over-budget`** and **`genuine-error`** **abort** with no retry. The existing
+**resume-fallback-to-cold-mint** (a `--resume` against a missing/pruned session degrades to one
+cold-mint retry) is **preserved**. On a final miss the dispatch is **ABORTED** and progress state is
+**left untouched**.
 
 > **No nonce.** Earlier the sentinel echoed a per-turn nonce so a polled *shared pane* couldn't be
 > tricked by a dispatch echoing the literal token, a stale prior-turn line, or mid-turn narration.
@@ -226,7 +243,8 @@ state is **left untouched**.
 Because the sentinels are mandatory and gating:
 
 - **`SCRIBE_RESULT: wrote|noop` / `DREAM_RESULT: wrote|noop` are the primary completion signals.**
-  Each MUST be the worker's **last** line, read from `.result`. The scribe `cursor` was already
+  Each MUST be the worker's **last** line, read from `.result`; a miss feeds the outcome class and
+  the class-gated retry above. The scribe `cursor` was already
   advanced **at dispatch** (lossy by design), so an ABORTED scribe turn simply drops that diff
   slice. The dream **watermark gates on `DREAM_RESULT`**: it advances **only when the sentinel is
   detected** (success); an ABORTED dream turn leaves `committed_through` untouched, so the
@@ -242,6 +260,31 @@ Because the sentinels are mandatory and gating:
 The sentinel is a **control-plane** line in the process's stdout / `.result` — the framework owns
 that process — **never** the job's output file, so promoting it to the primary completion signal
 keeps output-opacity intact (see [[cc-session-scribe/docs/principles|the principles]]).
+
+### The `run:` log line & timeout env vars
+
+Each driven turn emits one **`run:`** line to `~/.cc-session-scribe/log` summarizing the outcome.
+Besides the existing diagnostic fields (process exit, `.is_error`, the per-spawn `claude` version,
+session-id prefix) it now carries the **outcome class**:
+
+| field | meaning |
+|---|---|
+| `class=<…>` | the turn's **outcome class** — one of `success`, `genuine-error`, `transient-api`, `hang`, `over-budget` |
+| `reason=<…>` | a secondary free-form reason (e.g. which watchdog fired, the transient subtype) |
+
+The drive timeouts are env-tunable. The turn is bounded by an **idle watchdog** *and* a **hard cap**
+(both portable bash-watchdogs, no GNU `timeout`):
+
+| env | role | default |
+|---|---|---|
+| `SS_SCRIBE_IDLE_TIMEOUT` | scribe **idle watchdog** — cancel on no-progress beyond this many seconds | **provisional ~90 s** (starting point; tuned on the VM in a later phase — not final) |
+| `SS_DREAM_IDLE_TIMEOUT` | dream **idle watchdog** — cancel on no-progress beyond this many seconds | **provisional ~300 s** (starting point; tuned on the VM in a later phase — not final) |
+| `SS_SCRIBE_TURN_TIMEOUT` | scribe **HARD CAP** (**demoted** from "the turn budget" to the absolute ceiling) | `240` (existing default, retained) |
+| `SS_DREAM_TURN_TIMEOUT` | dream **HARD CAP** (**demoted** to the absolute ceiling) | `900` (existing default, retained) |
+
+The progress signal that resets the idle watchdog is the stream itself — any token-level delta from
+`--include-partial-messages`, including an `api_retry` / `rate_limit_event` event (which counts as
+**alive**). The hard cap is the upper bound a forever-progressing turn is allowed (→ `over-budget`).
 
 ## Open questions
 

@@ -103,16 +103,25 @@ scribe uses (defined in [[cc-session-scribe/docs/specs/scribe|scribe]]).
 
 - Per due `(unit, job)`: spawn the dream worker as a **cold headless `claude -p --agent <job>`**
   (no `--resume` — dream cycles are hours apart, always past the 1-hour cache TTL, so there is
-  nothing to reuse), `--disallowed-tools "Bash"`, the marker env, `--output-format json` — all per
+  nothing to reuse), `--disallowed-tools "Bash"`, the marker env,
+  `--output-format stream-json --verbose --include-partial-messages` — all per
   the job-agent spawn mechanism — passing the **dream dispatch** (the header — **no nonce** — plus the
   watermark) as the **positional `-p` prompt**, and **driving the turn with the shared
   `ss_run_worker` primitive** (defined in [[cc-session-scribe/docs/specs/scribe|scribe]]): run the
-  worker, capture its JSON stdout, and read the **bare** `DREAM_RESULT: wrote|noop` completion
-  sentinel as the **last line of `.result`** (the worker's final message), bounded by a **portable
-  bash-watchdog timeout** (`SS_DREAM_TURN_TIMEOUT`; no GNU `timeout` dependency). Completion is
-  **process exit 0 AND `.is_error == false` AND the sentinel present** — there is no shared pane, no
-  start-gate, no pane-quiescence phase, and no nonce (the headless transport reads the stdout of a
-  process the framework owns, so the entire shared-pane false-match class disappears). Any
+  worker, capture its stream, and read the **bare** `DREAM_RESULT: wrote|noop` completion
+  sentinel as the **last line of `.result`** (the worker's final message, from the final `type:result`
+  event of `--output-format stream-json --verbose --include-partial-messages`), bounded by an **IDLE
+  watchdog** (cancel on no-progress > `SS_DREAM_IDLE_TIMEOUT`) **and a HARD CAP**
+  (`SS_DREAM_TURN_TIMEOUT`, demoted to the absolute ceiling) — a portable bash-watchdog with no GNU
+  `timeout` dependency. The **progress signal** is the stream: any token-level delta is progress, and
+  an `api_retry` / `rate_limit_event` event counts as **alive** (the CLI is handling a transient
+  error). A slow-but-working dream act (e.g. a long sub-agent gap) therefore runs to completion; only a
+  stalled turn is killed. Completion is **process exit 0 AND `.is_error == false` AND the sentinel
+  present** — there is no shared pane, no start-gate, no pane-quiescence phase, and no nonce (the
+  headless transport reads the stdout of a process the framework owns, so the entire shared-pane
+  false-match class disappears). The enforcement-envelope re-pass (3ST-8 Gate-2) is **UNCHANGED** and
+  `--include-partial-messages` joins the **CONSTANT** flag set (byte-identical-prefix cache discipline;
+  see [[cc-session-scribe/docs/specs/scribe|scribe]] → *Caching*). Any
   off-script permission prompt is denied by the worker's own `--permission-mode` /
   `--disallowed-tools` envelope, not a pane driver. The worker is spawned with **`--add-dir` over the full
   allowlist AT SPAWN**, and NOTHING broader — the **`<store>/<project>` subtree** (formed from
@@ -154,23 +163,41 @@ scribe uses (defined in [[cc-session-scribe/docs/specs/scribe|scribe]]).
   worker just writes the files; the user reviews them with their own git (`git diff` →
   commit/revert), post-hoc. The framework does not stage, branch, or merge.
 - **Success** = the framework reads the bare `DREAM_RESULT: wrote|noop` sentinel from the worker's
-  `.result` (process exit 0 + `.is_error == false`) within `SS_DREAM_TURN_TIMEOUT` (default `900`s,
-  env-tunable; a dream act over a *windowed* batch is bounded, but a busy unit's batch can still be
-  large, so the dream budget is more generous than the scribe turn). On success → advance `committed_through` and record `status`/`last_run`.
-- **On non-zero exit / timeout / absent sentinel (SUSPECT):** the dispatch is **retried once
-  (fresh)**; if `DREAM_RESULT: wrote|noop` is still absent the cycle is **ABORTED** — the watermark is
-  left **unchanged**, the unit stays dirty and is **re-dispatched next cycle**
-  (advance-only-on-success). The bash-watchdog timeout is a framework-imposed deadline, not only an
-  external crash.
+  `.result` (process exit 0 + `.is_error == false`) before the **IDLE watchdog** or the **HARD CAP**
+  fires. The hard cap is `SS_DREAM_TURN_TIMEOUT` (default `900`s, env-tunable; **demoted** to the
+  absolute ceiling) and the idle window is `SS_DREAM_IDLE_TIMEOUT`; a dream act over a *windowed*
+  batch is bounded, but a busy unit's batch can still be large (and a sub-agent gap can be silent for
+  a while), so the dream budgets are more generous than scribe's. On success → advance
+  `committed_through` and record `status`/`last_run`.
+- **Outcome classification (`class=`):** every dream turn ends in exactly one **outcome class** —
+  `success | genuine-error | transient-api | hang | over-budget` — logged as `class=<…>` with a
+  secondary `reason=<…>`. `success` = clean exit + `.is_error == false` + the bare sentinel;
+  `hang` = the idle watchdog fired (no progress past the idle timeout); `over-budget` = the hard cap
+  fired (progress never stopped, but the turn never finished within the ceiling); `transient-api` =
+  the CLI exhausted its own internal API retries (a `result` error after `api_retry` activity, or the
+  retry window outlasted the budget); `genuine-error` = a real failure (non-zero exit, `.is_error`
+  with no transient signal, or an absent sentinel on a clean exit).
+- **Class-gated retry (layered ABOVE the CLI's own internal retry):** the framework does **not**
+  duplicate the CLI's transient backoff — that is the CLI's job and an `api_retry` counts as alive.
+  Above it, the dispatcher retries by class: a **`hang`** retries with a **fresh mint**; a
+  **CLI-exhausted `transient-api`** retries **fresh, bounded** (a small attempt cap + a total-time
+  guard); **`over-budget`** and **`genuine-error`** **abort** with no retry (dream is always cold, so
+  every retry is fresh anyway). The existing **resume-fallback-to-cold-mint** is **preserved** (it is
+  a no-op for dream, which never resumes, but the shared `ss_run_worker` primitive keeps the branch).
+  On a final miss the cycle is **ABORTED** — the watermark is left **unchanged**, the unit stays
+  dirty and is **re-dispatched next cycle** (advance-only-on-success). The watchdog cancel is a
+  framework-imposed deadline, not only an external crash.
 - **Bare `DREAM_RESULT: wrote|noop` sentinel — the primary, watermark-gating completion
   signal:** a dream worker emits as its **last line** the bare `DREAM_RESULT: wrote|noop` token (a
   dream-phase contract convention, symmetric to scribe's `SCRIBE_RESULT: wrote|noop`). There is
   **no nonce** — the headless transport reads the stdout of a process the framework owns, so the
   shared-pane false-match class the nonce defended against no longer exists. The framework reads
-  the sentinel from the worker's final message (`--output-format json` → `.result`, last line) to
+  the sentinel from the worker's final message (`--output-format stream-json` → the final
+  `type:result` event's `.result`, last line) to
   **drive the turn**, and the **watermark advances ONLY when `DREAM_RESULT: wrote|noop` is detected
-  (success)**; if it is absent / the process exits non-zero / the watchdog fires ⇒ SUSPECT ⇒ retry
-  once ⇒ ABORT ⇒ watermark **not** advanced ⇒ unit re-dispatched next cycle. This **gates** the
+  (success)**; if it is absent / the process exits non-zero / the watchdog fires ⇒ SUSPECT ⇒
+  class-gated retry (above) ⇒ ABORT ⇒ watermark **not** advanced ⇒ unit re-dispatched next cycle.
+  This **gates** the
   watermark — it is no longer logging-only. Because a crashed worker emits no sentinel (and a
   non-zero exit is itself a failure signal), an unprocessed window can **never** false-advance the
   watermark: crash-safety and advance-only-on-success are strictly better than the old quiescence

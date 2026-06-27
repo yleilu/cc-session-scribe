@@ -48,14 +48,14 @@ its turn with a final line carrying its phase's **completion sentinel**, **bare 
 `SCRIBE_RESULT: wrote|noop` for the scribe phase, `DREAM_RESULT: wrote|noop` for the dream phase —
 and it MUST be the worker's **LAST line**. This sentinel **IS completion**: the framework drives a
 turn by running the worker **headless** (`claude -p`, see *Spawn mechanism*) with the dispatch as
-the positional prompt, then reading the worker's **final message** from `--output-format json`
-(`.result`) — the sentinel is the **last line of `.result`**. Completion is **process exit 0 AND
+the positional prompt, then reading the worker's **final message** from the final `type:result`
+event of `--output-format stream-json` (`.result`) — the sentinel is the **last line of `.result`**. Completion is **process exit 0 AND
 `.is_error == false` AND the sentinel present**. There is no other completion signal — the framework
 reads this control-plane line from the **stdout of a process it owns**, so it is dispatch
 **protocol**, not the job's output files, and does not touch output-opacity (the framework still
-never reads what a job wrote). A **non-zero exit, a timeout, or a missing sentinel** means the turn
-did not complete → the framework **retries once** → if still absent, the turn is **ABORTED**
-and the relevant progress state is **NOT advanced**.
+never reads what a job wrote). A **non-zero exit, a watchdog cancel (`hang`/`over-budget`), or a missing sentinel** means the turn
+did not complete → the framework applies **class-gated retry** (see scribe → *Class-gated retry*) →
+if it still does not complete, the turn is **ABORTED** and the relevant progress state is **NOT advanced**.
 
 > **No nonce.** Earlier the sentinel echoed a per-turn nonce from the dispatch header, to defeat
 > shared-pane false-matches (the pasted diff echoing a literal `SCRIBE_RESULT` token, a stale
@@ -63,9 +63,9 @@ and the relevant progress state is **NOT advanced**.
 > the framework owns — there is **no shared pane and no echo surface** — so that entire false-match
 > class disappears and the nonce is **removed entirely**. The sentinel is the **bare** token.
 
-- **Scribe** (`SCRIBE_RESULT: wrote|noop`): a non-zero exit / timeout / absent sentinel is SUSPECT →
-  retry once → ABORTED leaves the **units registry untouched** (so that observation's dream never
-  fires).
+- **Scribe** (`SCRIBE_RESULT: wrote|noop`): a non-zero exit / watchdog cancel / absent sentinel is
+  SUSPECT → class-gated retry → ABORTED leaves the **units registry untouched** (so that observation's
+  dream never fires).
 - **Dream** (`DREAM_RESULT: wrote|noop`): a dream-worker **MUST** emit it, because it now **gates the
   dream watermark** — the watermark advances **only** when `DREAM_RESULT: wrote|noop` is detected
   (success). A non-zero exit / timeout / absent sentinel → ABORTED → the watermark is **NOT
@@ -455,7 +455,7 @@ for the fixtures' acts and locations.)
   the cache (see [[cc-session-scribe/docs/specs/scribe|scribe]] → the re-pass-every-turn discipline).
 
 **Spawn mechanism — DECIDED (headless `claude -p`, VM-gate-verified 2026-06-23):**
-Entry workers launch **headless** — `claude -p "<dispatch>" --agent <worker> --output-format json`.
+Entry workers launch **headless** — `claude -p "<dispatch>" --agent <worker> --output-format stream-json --verbose --include-partial-messages` (the framework reads the final `type:result` event; see scribe → *Turn liveness*).
 **Scribe** runs **warm via `--resume <worker-session-id>`** (one persistent Claude session per
 `(observed-session, job)`, resumed each turn so it receives only the new transcript delta and reuses
 the 1-hour prompt cache); the first turn mints the id with `--session-id <uuid>`. **Dream** runs

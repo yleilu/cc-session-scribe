@@ -87,7 +87,7 @@ drive primitive, and the output (the framework imposes no file layout — see Ou
   [[cc-session-scribe/docs/specs/job-agent|job-agent]] → *Output & write-scope* and the fixtures
   — not here.
 - **Spawn (headless, warm via `--resume`):** every qualifying signal drives the pair's worker as a
-  **headless `claude -p "<dispatch>" --agent <worker> --output-format json`** process the framework
+  **headless `claude -p "<dispatch>" --agent <worker> --output-format stream-json --verbose --include-partial-messages`** process the framework
   owns — **resumed warm** via `--resume <worker-session-id>`, or, on the **first** turn for the
   pair, minted with `--session-id <uuid>` (we generate the id; `.session_id` from the JSON is a
   cross-check). It is granted the **full allowlist via `--add-dir` at spawn** and **nothing
@@ -126,9 +126,10 @@ drive primitive, and the output (the framework imposes no file layout — see Ou
   builds the **dispatch** — the existing header (date, cursor bounds, the COMPONENT SET, phase)
   **minus the `nonce:` field**, plus the transcript diff — and passes it as the **positional `-p`
   prompt** (the user-turn **tail**, after the cached prefix). It then **runs the worker headless**
-  (`claude -p`, resumed via `--resume <worker-session-id>` or minted on the first turn), bounded by
-  a **portable bash-watchdog timeout** (no GNU `timeout` dependency), captures the process's
-  `--output-format json` stdout, and reads the outcome from `.result` — the worker's final message.
+  (`claude -p`, resumed via `--resume <worker-session-id>` or minted on the first turn) with
+  **`--output-format stream-json --verbose --include-partial-messages`** (token-level deltas, so a
+  long-but-working answer is never silent), captures the stream, and reads the outcome from the
+  final `type:result` event's `.result` — the worker's final message.
   **Completion = process exit 0 AND `.is_error == false` AND the bare sentinel
   `SCRIBE_RESULT: wrote|noop` as the LAST line of `.result`** (dream reads `DREAM_RESULT: wrote|noop`
   the same way). **The sentinel IS completion:** there is **no start-gate**, **no quiescence /
@@ -138,8 +139,8 @@ drive primitive, and the output (the framework imposes no file layout — see Ou
   cc-session-scribe session) **cannot false-complete the turn** — the framework never reads a pane,
   only `.result` of its own child. The entire false-match class is gone, so the per-turn nonce is
   **removed entirely**. A clean exit + `.is_error==false` + the sentinel ends the turn (success);
-  anything else (non-zero exit, `.is_error==true`, timeout, or a missing sentinel) means the turn
-  failed (see *Turn timeout & failure paths*). The full allowlist was granted via `--add-dir`
+  anything else (non-zero exit, `.is_error==true`, a watchdog cancel (`hang`/`over-budget`), or a missing sentinel) means the turn
+  failed (see *Turn liveness — idle watchdog + hard cap*). The full allowlist was granted via `--add-dir`
   **at spawn**, so in-scope writes auto-approve under `acceptEdits` (no prompt); an **out-of-scope**
   write does not stall the headless worker (no interactive prompt to hang on) and is refused — the
   structural `acceptEdits` denial is a code-phase gate still to force-test (V5) — so there is **no**
@@ -163,32 +164,61 @@ drive primitive, and the output (the framework imposes no file layout — see Ou
   line** — both the **primary completion signal** the framework reads from `.result` *and* its
   self-report of whether it actually produced output this turn. Emitting it is **mandatory**: it is
   what tells the framework the turn is done (there is no other completion signal). The framework
-  reads the last line of `.result` (the worker's final message in the captured `--output-format json`
-  stdout) and matches the bare token leniently — `SCRIBE_RESULT[: =]+(wrote|noop)`. **No nonce is
+  reads the last line of `.result` (the worker's final message, from the final `type:result` event of the `--output-format stream-json` output) and matches the bare token leniently — `SCRIBE_RESULT[: =]+(wrote|noop)`. **No nonce is
   needed:** the framework reads the stdout of a process it owns, never a shared pane, so the diff
   echoing a literal `SCRIBE_RESULT` (e.g. observing a cc-session-scribe dev session) cannot
   false-complete the turn — the whole false-match class is gone. The dispatcher touches the `units`
   ledger **only on `wrote`** (a turn that wrote nothing leaves the `(unit, job)` clean — no dream
-  wake-up). A **non-zero exit, `.is_error == true`, a timeout, or an absent sentinel** means the
-  turn never completed on script — it is treated as **suspect**, not `wrote`. The dispatcher
-  **retries the turn once** (a fresh run, re-passing the same dispatch — and, on a missing-session
-  fallback, a cold mint — recovers an intermittent failure), and if the turn is *still* not clean it
-  **ABORTS** the dispatch: it does **NOT** touch `units` (touching would manufacture phantom
-  dirtiness for output that never existed) — it logs the aborted observation instead. This is the
-  framework's sole dirtiness input; it reads the sentinel, never the output the worker wrote.
-- **Turn timeout & failure paths:** the headless run is bounded by a **portable bash-watchdog
-  timeout**, `SS_SCRIBE_TURN_TIMEOUT` (default **240s**, env-tunable; no GNU `timeout` dependency).
-  On **timeout** (the worker process has not exited within the budget, including after the one retry)
-  the dispatcher **kills the child process** and **ABORTS** the turn **without touching `units`**.
-  The honest cost: any output the worker writes **after** the budget elapses loses its dirtiness
-  signal until a **later** `wrote` on the same `(unit, job)` re-touches `units` — a permanent loss
-  only if that timed-out turn held the unit's **final** write (no later turn ever re-dirties it).
-  Other failure paths: if the dispatcher cannot take the `units` lock within its own short timeout it
-  **drops** the `units` touch (the same final-write residual applies); and a **spawn/run failure**
-  (the `claude -p` process exits non-zero, or `.is_error == true`) is logged and the dispatch is
-  abandoned — the cursor, advanced at dispatch, still moves forward, so that `(session, job)` is
-  observed on the next qualifying signal (resumed if its session survives, else minted cold). None of
-  these touch `units`, so none manufacture phantom dirtiness.
+  wake-up). A **non-zero exit, `.is_error == true`, a watchdog cancel (`hang`/`over-budget`), or an
+  absent sentinel** means the turn never completed on script — it is treated as **suspect**, not
+  `wrote`, and assigned its outcome **class** (above). The dispatcher then does **class-gated retry**
+  (above) — fresh-mint on `hang`, bounded fresh on a CLI-exhausted `transient-api`, abort on
+  `over-budget`/`genuine-error` — preserving the missing-session **resume-fallback-to-cold-mint**;
+  on a final miss it **ABORTS** the dispatch: it does **NOT** touch `units` (touching would
+  manufacture phantom dirtiness for output that never existed) — it logs the aborted observation
+  instead. This is the framework's sole dirtiness input; it reads the sentinel, never the output the
+  worker wrote.
+- **Turn liveness — idle watchdog + hard cap (not a fixed wall-clock budget):** the headless run is
+  bounded by **two** portable bash-watchdog conditions (no GNU `timeout` dependency), not a single
+  fixed elapsed budget:
+  1. an **IDLE watchdog** — the turn is cancelled when there has been **no progress for longer than
+     `SS_SCRIBE_IDLE_TIMEOUT`**. The **progress signal** is the stream itself: any token-level delta
+     from `--output-format stream-json --verbose --include-partial-messages` is progress, and an
+     `api_retry` / `rate_limit_event` event also counts as **alive** (the CLI is handling a transient
+     error, not hung). A slow-but-working turn that keeps streaming therefore runs to completion; only
+     a genuinely stalled turn is killed.
+  2. a **HARD CAP** — `SS_SCRIBE_TURN_TIMEOUT` (default **240s**, env-tunable), **demoted** from "the
+     turn budget" to the **absolute ceiling**: the turn is cancelled when total elapsed exceeds the
+     cap regardless of streaming, so a worker that progresses forever (continuous output, no sentinel)
+     still terminates.
+  The **3ST-8 enforcement-envelope re-pass is UNCHANGED** — `--permission-mode` and the
+  `--add-dir` / `--disallowed-tools` clamp ride **every** turn (mint AND resume); the new
+  `--include-partial-messages` joins the **CONSTANT** flag set, so the byte-identical-prefix cache
+  discipline (below) is preserved.
+- **Outcome classification (`class=`):** every turn ends in exactly one **outcome class** —
+  `success | genuine-error | transient-api | hang | over-budget` — logged as `class=<…>` with a
+  secondary `reason=<…>`. `success` = clean exit + `.is_error == false` + the bare sentinel;
+  `hang` = the idle watchdog fired (no progress past the idle timeout); `over-budget` = the hard cap
+  fired (progress never stopped, but the turn never finished within the ceiling); `transient-api` =
+  the CLI exhausted its own internal API retries (a `result` error after `api_retry` activity, or the
+  retry window outlasted the budget); `genuine-error` = a real failure (non-zero exit, `.is_error`
+  with no transient signal, or an absent sentinel on a clean exit).
+- **Class-gated retry (layered ABOVE the CLI's own internal retry):** the framework does **not**
+  duplicate the CLI's transient backoff — that is the CLI's job and an `api_retry` counts as alive.
+  Above it, the dispatcher retries by class: a **`hang`** retries with a **fresh mint** (the stalled
+  session is abandoned); a **CLI-exhausted `transient-api`** retries **fresh, bounded** (a small
+  attempt cap + a total-time guard); **`over-budget`** and **`genuine-error`** **abort** with no
+  retry. The existing **resume-fallback-to-cold-mint** is **preserved**: a `--resume` against a
+  missing/pruned session degrades to one cold-mint retry exactly as before. An ABORTED scribe turn
+  **does not touch `units`** (touching would manufacture phantom dirtiness); the cursor, advanced at
+  dispatch, still moves forward, so that `(session, job)` is observed on the next qualifying signal
+  (resumed if its session survives, else minted cold).
+- **Honest cost of cancellation:** any output the worker writes **after** a cancel/abort loses its
+  dirtiness signal until a **later** `wrote` on the same `(unit, job)` re-touches `units` — a
+  permanent loss only if that turn held the unit's **final** write (no later turn ever re-dirties it).
+  Likewise, if the dispatcher cannot take the `units` lock within its own short timeout it **drops**
+  the `units` touch (the same final-write residual applies). None of these touch `units`, so none
+  manufacture phantom dirtiness.
 - **Lifecycle:** workers are **warm and resumable** — each dispatch resumes the pair's own Claude
   session (`--resume <worker-session-id>`) for a single exchange, then the headless process exits.
   There are **no tmux windows to kill or garbage-collect** — the framework owns no long-lived
@@ -240,10 +270,12 @@ processes only the new diff. The discipline that keeps it firing:
   `cache_read > 0`, `input_tokens ~= 2`.
 - **Byte-identical-prefix discipline.** The cached prefix — the system prompt, the agent definition,
   the prior conversation, and the re-passed (identical) spawn flags — must not change turn-to-turn.
-  **All volatile content** (the date, the cursor bounds, the diff) lives in the **user-turn tail**
-  (the positional `-p` dispatch, *after* the cached prefix); with the nonce gone there is nothing else
-  volatile to leak into the prefix. A drifted prefix only costs **one cold write** (1.0×) that turn —
-  degradation, never breakage.
+  The stream flags `--output-format stream-json --verbose --include-partial-messages` are part of
+  that **CONSTANT** re-passed flag set — passed identically on mint AND resume — so they do not
+  perturb the cached prefix. **All volatile content** (the date, the cursor bounds, the diff) lives
+  in the **user-turn tail** (the positional `-p` dispatch, *after* the cached prefix); with the nonce
+  gone there is nothing else volatile to leak into the prefix. A drifted prefix only costs **one cold
+  write** (1.0×) that turn — degradation, never breakage.
 - **Refresh-on-use** keeps the entry warm for free as long as consecutive scribe turns are **< 1h
   apart** (1h is the ceiling — Anthropic offers only 5-min and 1-hour ephemeral tiers). Scribe turns
   are minutes apart, so they stay inside the window → cheap delta turns. (The cache is **server-side,
@@ -263,11 +295,11 @@ processes only the new diff. The discipline that keeps it firing:
   pane-driving subsystem the M1 scribe relied on: the `cc-session-scribe` tmux session, `send-keys`,
   pane capture/polling, the `(-- INSERT --|❯ )` ready pattern, the trust-dialog false-match handling,
   the M1 cksum / quiescence pane-watch, and the per-turn nonce. The framework runs `claude -p` and
-  reads the process's `--output-format json` stdout — there is no chrome to recognize and no shared
+  reads the process's `--output-format stream-json` stdout (the final `type:result` event) — there is no chrome to recognize and no shared
   surface to misread.
 - **`spawn-worker.sh` is removed.** The new headless drive primitive is **`ss_run_worker`** (run
-  `claude -p` resumed/minted, bound by the bash-watchdog timeout, capture the JSON, parse the bare
-  sentinel from `.result`, mint/reuse + persist the worker-session-id). It is **shared with the dream
+  `claude -p` resumed/minted, bound by the **idle + hard-cap watchdog**, capture the stream-json output, parse the bare
+  sentinel from the final `type:result` event's `.result`, mint/reuse + persist the worker-session-id). It is **shared with the dream
   phase** (dream calls it cold; see [[cc-session-scribe/docs/specs/dream|dream]]).
 - **Version handling** — driving is **version-INDEPENDENT**: completion is process exit + a control
   line in `.result` (a string the **job** prints), not Claude's TUI chrome, so there is **no
