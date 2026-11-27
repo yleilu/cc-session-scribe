@@ -32,6 +32,10 @@ by short name: `overview`, `core`, `environments`, `events`, `memory`, `multiage
 | project | One git repository, identified by its main repository root, or one worktree under `worktrees: separate` (section 2.4). `~/.claude` is also a project |
 | job | One unit of work that the user defines, for example `daily-journal` |
 | job dir | `<repo>/.claude/agents/<job>/`: all files of one job (section 2.2) |
+| framework key | A key in the frontmatter of the lead `agent.md` that only the framework reads, for example `scribe-cadence` (section 4). The export removes each framework key before `ant apply` |
+| export | The copy of the job files to a temporary directory before each apply. It writes the project ID, removes the framework keys and adds the skills and the services (section 3.4) |
+| service | A third-party service that a job declares in `services`, for example Linear (section 3.12) |
+| vault | The Managed Agents vault of a job pair. It holds the credentials of the services of the job |
 | global job | A job of the `~/.claude` project. It observes the Claude Code sessions of all projects |
 | job pair | One (project × job) combination. Each job pair has its own cloud pieces |
 | job session | The one always-on Managed Agents session of a job pair |
@@ -93,6 +97,7 @@ Each piece below has one responsibility and one reason that it cannot go.
   scripts/send                             # the sender
   scripts/wait                             # the waiter
   scripts/apply                            # the apply program
+  scripts/credential                       # cc-session-scribe credential set <job> <service>
   commands/run.md                          # /cc-session-scribe:run <job> scribe|dream [note]
   skills/job-author/                       # authoring + job-verify, with the 3 templates
 
@@ -114,7 +119,8 @@ Each piece below has one responsibility and one reason that it cannot go.
 | `hook.sh` | Runs the apply gate, applies a count-form `scribe-cadence` and forks the sender | The `Stop` hook is the only event that sees a Claude Code turn and a job file change |
 | `send` | Runs the lazy housekeeping and the checks, uploads the changes, sends one message and forks the waiter | One send path serves the hook, the schedule entries and the on-demand command |
 | `wait` | Waits for `session.status_idle`, then collects | Output files and cost exist only in the cloud until a local process reads them |
-| `apply` | Exports the job files, runs `ant apply`, installs the schedule entries and reports orphans | `ant apply` is the only path that creates or changes a cloud piece |
+| `apply` | Exports the job files, recovers the cloud pieces after a lost lock file, runs `ant apply`, installs the schedule entries and reports orphans | `ant apply` is the only path that creates or changes a cloud piece |
+| `credential` | Reads one secret from the Keychain or stdin and adds it to the vault of the job pair | A credential must never go into a file, and `ant apply` never manages a credential (`cli`) |
 | `/cc-session-scribe:run` | Starts one of the two pipelines early, for one job | The user needs a way to start a phase outside its schedule |
 | `job-author` skill | Helps the user write a job and runs `job-verify` | Principle provision 3 |
 | schedule entries | Run `send` on the time-form `scribe-cadence` and on `dream-schedule` of one job pair | A time trigger needs a process that the OS starts when no Claude Code session runs |
@@ -134,7 +140,7 @@ The `jobs` TSV has one row for each job of the project (D22):
 | `job` | The job name |
 | `job-hash` | The hash of the job files at the last apply or ask |
 | `skill-hash` | The hash of the declared skills at the last apply |
-| `state` | `applied`, or `asked` when the gate asked the user and no apply followed |
+| `state` | `applied`. `asked` when the gate asked the user and no apply followed. `needs-credential` when the apply succeeded and a declared credential is not set (section 3.12) |
 | `session-id` | The live job session. Empty means "create a new session at the next send" |
 | `last-cost` | The session-level `usage.list_cost` at the last collect |
 | `last-dream` | The send time of the last dream message that went idle |
@@ -154,9 +160,10 @@ The locks (D23):
 The hook writes a `dispatch` file with an atomic rename, so it needs no lock. Proposal for Lei: one
 file for each row, so that two hooks of different Claude Code sessions never write the same file.
 
-The manifest belongs to one job pair, because the sender lock belongs to one job pair. Proposal for
-Lei: confirm this scope. The consequence is that two jobs of one project upload the same transcript
-two times (section 8.3, question 2).
+Each job pair keeps its own manifest and uploads its own copy of each file (D43). No upload is
+shared between the jobs of a project. So two jobs of one project upload the same transcript two
+times. An upload costs no tokens, because tokens count only when the agent reads a file. Revisit
+this choice when the uploads prove slow.
 
 ### 2.2 Per-job tree
 
@@ -166,8 +173,8 @@ two times (section 8.3, question 2).
   agents/
     disabled-jobs                          # optional: one global job name per line
     <job>/
-      job.yaml                             # the job config (section 4)
-      agent.md                             # the lead: routing prompt and multiagent roster
+      agent.md                             # the lead: framework keys (section 4), cloud fields,
+                                           # multiagent roster and routing prompt
       environment.yaml                     # the cloud environment of the job pair
       memory_store.yaml                    # the memory store of the job pair
       <helper>/agent.md                    # one dir for each helper, for example
@@ -176,25 +183,29 @@ two times (section 8.3, question 2).
 
 | Piece | Responsibility | Why it cannot go |
 |---|---|---|
-| `job.yaml` | Holds the framework keys of the job | The framework needs the cadence, the schedule, the sync, the write-back, the budgets and the skills |
-| `agent.md` (lead) | Maps the scribe message and the dream message to the helpers, in the order that the job wants | The framework knows only the two entry points (D14) |
-| `<helper>/agent.md` | Holds the prompt, the model and the tools of one role | Each role has its own prompt and its own model (D9) |
+| `agent.md` (lead) | Holds the framework keys in its frontmatter, next to its cloud fields. Maps the scribe message and the dream message to the helpers, in the order that the job wants | The framework needs the cadence, the schedule, the sync, the write-back, the budgets, the skills and the services (D45). The framework knows only the two entry points (D14) |
+| `<helper>/agent.md` | Holds the prompt, the model and the tools of one role. Its frontmatter holds only cloud fields | Each role has its own prompt and its own model (D9) |
 | `environment.yaml` | Sets the cloud container and its networking | A session needs an environment |
 | `memory_store.yaml` | Defines the store that holds the agent state across sessions | The state must survive a session rotation (D4) |
 | `disabled-jobs` | Lists each global job that this project does not want | A project needs a way to turn off a global job for itself (D27) |
 
 Rules for the job dir (D27):
 
-- A job is a job dir whose `job.yaml` holds the `cc-session-scribe` key. A job dir with no lead
-  `agent.md` is skipped. The framework writes the reason to the log, and `job-verify` reports it.
+- A job is a job dir whose lead `agent.md` holds the `cc-session-scribe` key in its frontmatter
+  (D45). The framework ignores each other directory. `job-verify` reports a directory that holds
+  cloud job files, for example `environment.yaml`, but no lead `agent.md` with that key.
 - No cloud `agent.md` has a `description` field. Claude Code registers a file in `.claude/agents/`
-  only when it has `name` and `description`, so it skips each cloud file (TV-35).
+  only when it has `name` and `description`, so it skips each cloud file, also a lead with
+  framework keys (TV-35).
+- The export removes each framework key from the lead before `ant apply`, so the API never sees a
+  framework key (D45).
 - The lead prompt names which helper handles which message: scribe → the scribe helper, dream → the
   dream helper, and in insight-observer each dream proposal → the reviewer.
 - The framework never passes a directory to `ant apply`, because `.claude/agents/` also holds the
   own agents of the user. It names each job file.
 - A global job lives at `~/.claude/agents/<job>/`, in the `~/.claude` repository.
-- A job dir holds no skill. `job.yaml` names each declared skill (section 3.4).
+- A job dir holds no skill. The `skills` key of the lead names each declared skill (section 3.4.1).
+- A job dir holds no `vault.yaml` and no credential. The export writes `vault.yaml` (section 3.12).
 - What a user writes in a job file, and whether the user publishes it, is the business of the user
   (D32).
 
@@ -211,8 +222,8 @@ fails, the template lead becomes Claude Sonnet 5.5 (D9).
 
 ### 2.3 Cloud pieces
 
-Each job pair has its own cloud pieces. `ant apply` creates the first five pieces from the job
-files. The sender creates the session.
+Each job pair has its own cloud pieces. `ant apply` creates the first six pieces from the exported
+job files. The vault exists only when the job declares a service. The sender creates the session.
 
 | Piece | Responsibility | Why it cannot go |
 |---|---|---|
@@ -221,6 +232,7 @@ files. The sender creates the session.
 | Environment | Sets a cloud container with `limited` networking | A session needs one |
 | Memory store | Holds the pending notes, the cursor and the dream summary of the agent, mounted at `/mnt/memory/<store>/` | The state must survive a session rotation with no download and no upload again |
 | Custom skills | Carry the declared skills to the helpers | A cloud agent cannot read the local skills |
+| Vault | Holds the credentials of the services of the job, one vault for each job pair (D46) | A credential must never go into a file, a prompt or a message, and the sandbox must never see it |
 | Job session | Runs the lead and the helper threads, and queues the messages | One context for each job pair, and the server queue replaces the local queue |
 | Uploaded files | Give the agent the repository bundle, the transcripts and the declared sync paths, read-only under `/mnt/session/uploads/` | The agent has no other path to the local data |
 | Output files | Carry each result that must land locally: a journal, a patch, a branch bundle, under `/mnt/session/outputs/` | The write-back has no other source |
@@ -281,10 +293,19 @@ session. Its results and its state belong to the `~/.claude` project. A job for 
 project, for example daily-journal, belongs in that project. A job that observes all projects, for
 example insight-observer, belongs in `~/.claude`.
 
-Each cloud `agent.md` and `memory_store.yaml` holds a project-ID placeholder in its `name` and its
-`metadata`. The export of each apply writes the project ID of the job pair in place of the
-placeholder (D41). So one set of job files gives a correct name in the main repository, in each
-worktree and in `~/.claude`.
+Each cloud `agent.md`, `environment.yaml` and `memory_store.yaml` holds a project-ID placeholder in
+its `name` and its `metadata`. The export of each apply writes the project ID of the job pair in
+place of the placeholder (D41). So one set of job files gives a correct name in the main
+repository, in each worktree and in `~/.claude`.
+
+Each cloud piece that the framework creates carries the project ID and the job name (D44):
+
+- The name form is `cc-session-scribe/<project-id>/<job>` for the lead, the environment and the
+  memory store, and `cc-session-scribe/<project-id>/<job>/<helper>` for a helper. The builder fixes
+  the exact form.
+- A vault file accepts no `name`, only `display_name` and `metadata` (`onboarding §4`). The export
+  writes the same form into the `display_name` and the `metadata` of `vault.yaml`.
+- The recovery after a lost lock file finds the pieces by this name (section 3.4.2).
 
 ## 3. Flows
 
@@ -454,8 +475,8 @@ On each turn, the hook runs these steps for each job of the job set:
 | `git` source, `applied` row, and a hash differs | Fork a background apply |
 | `disk` source, `applied` row, and only `skill-hash` differs | Fork a background apply |
 | No row, or `disk` source with a changed `job-hash` | Ask the user. The hook returns a message, so that Claude shows the apply plan and asks. On a yes, Claude runs `apply <job>`. The hook writes the row with the state `asked` |
-| `claude-lock.json` is missing for a job with an `applied` row | Ask the user. An apply with no lock file creates duplicates of each cloud piece, the memory store included (`cli`) |
-| The job dir has no lead `agent.md` | Skip the job, and write the reason to the log. Never ask |
+| `claude-lock.json` is missing for a job with an `applied` row | Ask the user. An apply with no lock file creates duplicates of each cloud piece, the memory store included (`cli`). The apply plan shows which pieces the recovery finds and which pieces are new (section 3.4.2) |
+| The row is `needs-credential` | Ask the user, with a reminder to run `cc-session-scribe credential set <job> <service>` for each credential that is not set (section 3.12) |
 
 The ask path has three rules:
 
@@ -469,25 +490,30 @@ The background apply runs under the apply lock:
 
 1. Export each job file to a temporary directory: `git show HEAD:<path>` for the `git` source, a
    copy for the `disk` source.
-2. Write the project ID in place of the placeholder in each exported `agent.md` and
-   `memory_store.yaml`.
-3. Export each declared skill (section 3.4.1).
-4. Run `ant apply --yes --lock-file ~/.cc-session-scribe/<project-id>/claude-lock.json` on each
+2. Write the project ID in place of the placeholder in each exported `agent.md`,
+   `environment.yaml` and `memory_store.yaml`.
+3. Read the framework keys from the exported lead. Then remove each framework key from the
+   exported lead (D45). The user file stays unchanged.
+4. Export each declared skill (section 3.4.1).
+5. Add the services of the job to the exported files, and write `vault.yaml` (section 3.12).
+6. Run `ant apply --yes --lock-file ~/.cc-session-scribe/<project-id>/claude-lock.json` on each
    exported file by name (TV-2, TV-18).
-5. Write the new hashes and the state `applied` to the `jobs` row.
-6. When the lock file shows a new version of the lead or of a helper, clear `session-id` (section
+7. Write the new hashes to the `jobs` row. List the credentials of the vault. When each declared
+   credential is set, write the state `applied`. Otherwise write `needs-credential` (section 3.12).
+8. When the lock file shows a new version of the lead or of a helper, clear `session-id` (section
    3.6).
-7. Install, update or remove the schedule entries of the job pair from `scribe-cadence` and
+9. Install, update or remove the schedule entries of the job pair from `scribe-cadence` and
    `dream-schedule` (section 3.10).
-8. Remove the lock.
+10. Remove the lock.
 
 A failed background apply keeps the old row. The log holds the `ant apply` output. The next `Stop`
 hook tries again, and the old session stays in use (D39). When `ant apply` refuses after a Console
 edit, the framework writes it to the log and reports it. It never adds `--force` (`cli`).
 
-The `apply <job>` program does steps 1 to 3, then runs `ant apply --dry-run` on each exported file by
-name and reports the plan. After the yes of the user, it runs again with `--yes` and does steps 5
-to 8. Then it runs the orphan report:
+The `apply <job>` program does steps 1 to 5. When `claude-lock.json` is missing, it runs the
+recovery (section 3.4.2). Then it runs `ant apply --dry-run` on each exported file by name and
+reports the plan. After the yes of the user, it runs again with `--yes` and does steps 7 to 10.
+Then it runs the orphan report:
 
 - List the agents with `ant beta:agents list`, and match the `metadata` keys of the job pair.
 - Report each agent, memory store and custom skill of the job pair whose ID the lock file does not
@@ -499,16 +525,19 @@ removes its schedule entries and its `jobs` row. Its cloud pieces stay in place.
 
 #### 3.4.1 Declared skills
 
-A job declares each skill by name in `job.yaml` (D16):
+A job declares each skill by name in the `skills` key of the lead frontmatter (D16, D45):
 
 ```yaml
 skills:
   - {name: asd-ste100-skill, helpers: [dream]}
   - {name: asd-ste100-patches, helpers: [dream]}
+  - linear-workflow                # a bare name: an entry with no helpers
 ```
 
 - `helpers` names the helpers that get the skill. An entry with no `helpers` goes to each helper.
   The lead gets no declared skill.
+- In the lead, `skills` is a framework key, and the export removes it. A helper file holds no
+  `skills` field. The export writes it (step 2 below).
 - Lookup order: `<project-root>/.claude/skills/<name>/`, then `~/.claude/skills/<name>/`. The first
   match wins.
 - A plugin skill is `<plugin>:<skill>`. Its source is the installed plugin copy in the plugin cache
@@ -527,6 +556,37 @@ The export:
 `job-verify` reports a warning for each declared skill with a known companion that the job does not
 declare, for example `asd-ste100-skill` with no `asd-ste100-patches`.
 
+#### 3.4.2 Recovery after a lost lock file
+
+A lost lock file already takes the ask path (section 3.4). Before it creates any piece, the `apply`
+program searches for the existing pieces of the job pair (D44):
+
+1. List the agents, the environments, the memory stores and the vaults with `ant` list commands
+   (TV-38).
+2. Match each piece by its name form `cc-session-scribe/<project-id>/<job>` (section 2.4). For a
+   vault, match the `display_name` and the `metadata`.
+3. For each piece that it finds, write the ID into a new lock file in the temporary directory.
+4. For each piece that it does not find, write nothing. The apply creates that piece.
+5. Run the dry run with the new lock file. The plan reports each recovered piece and each new piece.
+6. After the yes of the user, move the new lock file to
+   `~/.cc-session-scribe/<project-id>/claude-lock.json`, and continue the apply.
+
+A recovered memory store keeps its data, so the agent continues from its cursor and its pending
+notes. A recovered vault keeps its credentials.
+
+`ant apply` cannot adopt a piece that it did not create (`cli`). So the framework queries the pieces
+with other `ant` commands and writes the lock file itself. TV-38 checks that the lock-file format
+accepts IDs that the framework writes.
+
+The fallback, when TV-38 fails:
+
+- Recover only the memory store, because it holds the data.
+- Create the agents, the environment and the vault again. A new vault needs each credential again
+  (section 3.12).
+- The export leaves `memory_store.yaml` out of `ant apply`, and the session create attaches the
+  found store ID. The builder picks where the framework records that ID.
+- The orphan report lists the old agents, the old environment and the old vault.
+
 ### 3.5 Collect and write-back
 
 The waiter is bash plus `ant`. It is never a `claude` process.
@@ -537,7 +597,8 @@ The waiter is bash plus `ant`. It is never a `claude` process.
    (`multiagent`). The templates use `always_allow`, so this step is a safety net (TV-16).
 3. Wait for `session.status_idle`. Before the collect, read the event list. When a `user.message`
    has no `processed_at`, wait again (TV-9).
-4. Write the raw session status and the `stop_reason` to the log.
+4. Write the raw session status, the `stop_reason` and each `session.error` event to the log. An
+   invalid vault credential does not stop the session. It gives a `session.error` event (`tools`).
 5. Collect, under the sender lock:
    1. Read the session-level `usage.list_cost`. Add its growth since `last-cost` to the ledger row
       of the job pair and the month. Write the new value to `last-cost` (TV-29).
@@ -589,7 +650,9 @@ write-back:
    the lead agent ID and the environment ID from the lock file. It sets the budget from
    `session-budget-usd`, in cents (`"2000"` is $20.00). It attaches the memory store and the
    uploads, and sets the title `<project-id>/<job>`. The roster comes from the lead, so the create
-   call needs nothing for the helpers (`multiagent`).
+   call needs nothing for the helpers (`multiagent`). When the job declares a service, the create
+   call also sets `vault_ids` to the vault of the job pair. `vault_ids` attaches only at session
+   create (`tools`, `cli`).
 2. **Reuse.** Each later message goes to the same session.
 3. **Rotate.** Clear `session-id` and `last-cost`. The next send creates a new session. The
    framework rotates in these cases:
@@ -598,6 +661,8 @@ write-back:
    - The resource count nears 999. Each part file counts as one resource (`environments`, TV-28).
    - The child thread count nears 25 (`multiagent`). The framework never archives a thread.
    - The session is `terminated`.
+   - A credential of the vault changed, and TV-37 shows that the change does not reach a running
+     session.
 4. **Keep.** A rotated session stays in the Console as a debug record. A cleanup command runs only on
    an explicit request of the user.
 
@@ -610,8 +675,8 @@ Three budget layers (D25):
 
 | Layer | Key | Default | Scope |
 |---|---|---|---|
-| Session budget | `session-budget-usd` in `job.yaml` | $20 | One session. It guards against a runaway session |
-| Job monthly budget | `monthly-budget-usd` in `job.yaml` | none | The month total of one job pair, from the ledger |
+| Session budget | `session-budget-usd` in the lead frontmatter | $20 | One session. It guards against a runaway session |
+| Job monthly budget | `monthly-budget-usd` in the lead frontmatter | none | The month total of one job pair, from the ledger |
 | Total monthly cap | `monthly-cap-usd` in `~/.cc-session-scribe/config` | $150 | The sum of all ledger rows of the month |
 
 The check of the sender (section 3.1, step 7):
@@ -686,14 +751,76 @@ is TV-36.
 | The manifest is lost | Each file counts as new. Each transcript goes up as a new base. The agent uses only the newest base |
 | A download fails | The manifest has no `down` line, so the next collect downloads the file again |
 | A dream fails | The pending notes stay in the store. The next trigger processes them |
-| The lock file is lost | The gate asks. After a yes, the apply creates new pieces, a new empty memory store included, and the orphan report lists the old pieces (section 8.3, question 3) |
+| The lock file is lost | The gate asks. The recovery finds the existing pieces by name and writes their IDs into a new lock file. After a yes, the apply creates only the pieces that the recovery did not find. The memory store data survives (section 3.4.2) |
+| A declared credential is not set | The row is `needs-credential`. The sender skips the job, and the gate asks with a reminder (section 3.12) |
+| A vault credential is invalid | The session runs. The waiter writes the `session.error` event to the log (section 3.5) |
 | A job file changed and the user did not commit it | Nothing applies under the `git` source |
 | The user says no to the apply question | The row stays `asked`. The user can run `apply <job>` later |
 | The container is recycled | The agent clones the bundle again and joins the transcript parts again. The memory store stays (TV-4) |
 
+### 3.12 Services and the vault
+
+A job declares each third-party service in the `services` key of the lead frontmatter (D46):
+
+```yaml
+services:
+  - name: linear
+    mcp: https://mcp.linear.app/mcp      # optional: an MCP server
+    credential: env:LINEAR_API_KEY       # the credential kind and its name
+    hosts: [api.linear.app]              # the credential goes only to these hosts
+skills: [linear-workflow]                # extra skills for the service (section 3.4.1)
+```
+
+The `credential` value has one of three forms:
+
+| Form | Vault credential (`tools`) |
+|---|---|
+| `env:<NAME>` | `environment_variable` with `secret_name: <NAME>`. The sandbox sees an opaque placeholder. The real secret replaces it at egress, only on requests to `hosts` |
+| `mcp_oauth` | An MCP OAuth credential for the `mcp` URL. Anthropic refreshes the token |
+| `static_bearer` | An MCP bearer credential for the `mcp` URL |
+
+A hosted MCP server usually needs an OAuth token, not the REST API key of the service (`tools`).
+
+Proposal for Lei: an optional `helpers` field on a service entry names the helpers that get the MCP
+server, with the same rule as a skill entry. An entry with no `helpers` goes to each helper.
+
+At apply, the export does these steps (section 3.4, step 5):
+
+1. Write `vault.yaml` with `type: vault`, the `display_name` and the `metadata` (section 2.4). The
+   file holds no secret. One vault serves one job pair.
+2. Add `hosts` to the `allowed_hosts` of the exported `environment.yaml`, under `limited`
+   networking. Also add the host of each `mcp` URL. Without it, the session create fails with a 400
+   (`environments`).
+3. For each service with `mcp`, add the server to `mcp_servers` and one `mcp_toolset` with
+   `permission_policy: always_allow` to each helper that gets it (D47).
+
+A host in `allowed_hosts` is also open to the sandbox and to the web tools (`environments`).
+
+Credentials never go into a file. The `credential` script sets them:
+
+1. The user runs `cc-session-scribe credential set <job> <service>`.
+2. The script reads the secret from the Keychain or from stdin.
+3. It runs `ant beta:vaults:credentials create` on the vault of the job pair. For an `env:` form,
+   the credential gets `hosts` as its own `allowed_hosts`.
+4. When each declared credential of the job is set, it writes the state `applied` to the `jobs` row.
+
+`ant apply` manages the vault as a container only. It never reads or diffs a credential (`cli`).
+The vault returns only metadata, because a secret is write-only (`tools`).
+
+A declared credential that is not set gives the state `needs-credential` (section 3.4, step 7). The
+sender skips the job. The gate asks, with a reminder to run the `credential` command.
+
+The session create sets `vault_ids` (section 3.6). TV-37 checks whether a credential that the user
+adds or rotates reaches a running session. When it does not, a credential change rotates the
+session.
+
+Each job pair has its own vault, so the user sets the same key one time for each job that uses it
+(D46).
+
 ## 4. Config keys
 
-`job.yaml` (one file in each job dir):
+The framework keys live in the frontmatter of the lead `agent.md`, next to its cloud fields (D45).
+The export removes each of them before `ant apply`:
 
 | Key | Meaning |
 |---|---|
@@ -705,6 +832,7 @@ is TV-36.
 | `sync-uncommitted` | `true` uploads a patch of the uncommitted changes. Default `false` |
 | `write-back` | A list of `{from, to, method}` entries (section 3.5) |
 | `skills` | The declared skills, by name, and the helpers that get each one (section 3.4.1) |
+| `services` | The third-party services: name, optional MCP server, credential kind and name, hosts (section 3.12) |
 | `compact-after-dream` | `true` compacts the dream thread after each dream |
 | `compact-at` | The context fill that causes a compaction, for example `50%` |
 | `session-budget-usd` | The budget of each job session. Default 20 |
@@ -717,17 +845,26 @@ The old keys `allow-bash`, `dirs` and `scope` are gone. The cloud sandbox replac
 
 `~/.cc-session-scribe/config`: `monthly-cap-usd`, default 150.
 
-Cloud `agent.md` frontmatter holds only Managed Agents fields: `name`, `model`, `tools`, `metadata`
-and, in the lead, `multiagent`. It holds no `description` and no `skills` field. The export writes
-the `skills` field. A helper `agent.md` never holds `multiagent`, because a roster agent with its own
-`multiagent` fails the create (`multiagent`).
+Cloud fields in the `agent.md` frontmatter:
+
+- The lead holds the framework keys and the Managed Agents fields `name`, `model`, `tools`,
+  `metadata` and `multiagent`. After the export, it holds only the Managed Agents fields.
+- A helper holds only the Managed Agents fields `name`, `model`, `tools` and `metadata`. The export
+  writes its `skills` field and its MCP servers.
+- No cloud `agent.md` holds a `description`.
+- A helper `agent.md` never holds `multiagent`, because a roster agent with its own `multiagent`
+  fails the create (`multiagent`).
+
+An earlier claim of the coordinator said that the API rejects unknown frontmatter keys. Nobody
+verified it. The export removes each framework key, so the claim does not matter (D45).
 
 Tools in the templates (D30): the agent toolset `agent_toolset_20260401` with
 `permission_policy: always_allow`, and `web_search` and `web_fetch` off. A job turns the web tools
-on in the `tools` field. `job-verify` flags that opt-in.
+on in the `tools` field. `job-verify` flags that opt-in. The `mcp_toolset` of each service also uses
+`always_allow` (D47).
 
 `environment.yaml`: `config: {type: cloud, networking: {type: limited}}` with no `allowed_hosts`,
-unless the job opts in.
+unless the job opts in. The export adds the hosts of each service (section 3.12).
 
 The `multiagent` block of the lead. This example is the roster of insight-observer:
 
@@ -762,11 +899,16 @@ a helper sees none of the conversation of the lead (`multiagent`).
 | `--add-dir` write scope | The cloud writes only in its container and its memory store. The waiter writes only to declared paths |
 | `--permission-mode acceptEdits` | `permission_policy: always_allow` in the templates. The waiter denies each ask that a different policy causes |
 | No network rule | `limited` networking with no `allowed_hosts`. Web tools off by default |
-| `allow-bash` opt-in | Opt-ins: an `allowed_hosts` entry, web tools on, a `sync` path, a `write-back` target |
+| `allow-bash` opt-in | Opt-ins: an `allowed_hosts` entry, web tools on, a `sync` path, a `write-back` target, a `services` entry |
 | No upload rule | The deny list and the redaction. No job can lift either |
+| No third-party credential rule | One vault for each job pair. No credential goes into a file. An `env:` credential reaches only its `hosts` |
 
 `always_allow` is safe enough here, because the container is isolated and the write-back is the only
 step that affects the Mac (D30).
+
+The accepted risk of the services (D47): each `mcp_toolset` also uses `always_allow`. So a wrong
+decision of the agent acts on the external service, for example it creates issues, and nothing
+blocks it.
 
 **The deny list** (D31) applies before each upload. The base list is `.env*`, `*.pem`, `*.key`,
 `credentials*`, `id_rsa*` and `*.p12`. A job can add patterns with `deny`. It cannot remove one.
@@ -811,7 +953,7 @@ Anthropic (Lei's decision, section 7.1 item 5).
 |---|---|---|
 | Where the worker runs | Local `claude -p --resume` child process | Managed Agents session in the cloud |
 | Billing | Claude subscription | API credit: tokens plus active hours |
-| Job location | `~/.claude/agents/<job>.md` or `<job>/main.md` plus role files | One job dir `<repo>/.claude/agents/<job>/` with `job.yaml`, a lead, helpers, an environment and a memory store |
+| Job location | `~/.claude/agents/<job>.md` or `<job>/main.md` plus role files | One job dir `<repo>/.claude/agents/<job>/` with a lead that holds the framework keys, helpers, an environment and a memory store |
 | Install scope | User scope | Project scope. `~/.claude` is a project, and its jobs are global jobs |
 | Agent config | The worker reads the agent file at each spawn | The apply gate runs `ant apply` from committed files. A new job asks the user |
 | Roles | A main agent and its role files | A lead router with a roster that the job defines |
@@ -828,6 +970,8 @@ Anthropic (Lei's decision, section 7.1 item 5).
 | On-demand | None | `/cc-session-scribe:run <job> scribe\|dream [note]` |
 | Skills | The local Claude Code skills | Declared by name, uploaded at each apply |
 | Safety envelope | `--add-dir`, `--disallowed-tools`, `--permission-mode`, `allow-bash` | Container, `always_allow`, web tools off, `limited` networking, deny list, redaction, declared write-back |
+| Third-party services | None | Declared in `services`. One vault for each job pair. Credentials set by a command, never in a file |
+| Lost lock file | Not applicable | The recovery finds the pieces by name, so the memory store data survives |
 | Cost control | `scribe-cadence` and the hard caps | Model for each role, session budget, job monthly budget, total monthly cap |
 | Concurrency | Local turn lock and `DROPPED` sends | The server queues the messages |
 
@@ -845,10 +989,11 @@ principle wording.
    The on-demand command only starts the two pipelines early, so it is not a third pipeline. The
    dream gate moves into the job: the lead checks the pending notes. The framework persists less:
    no cursor, no watermark and no units ledger.
-3. **The four provisions.** "2. Frontmatter API — the knobs a job declares". The job config moves
-   from frontmatter to `job.yaml`. The scripts add a sender, a waiter, an `apply` program, the
-   apply gate, the skill export, the redaction, the ledger, the schedule entries and a plugin
-   command. Proposal for Lei: rename provision 2, and decide whether the scripts fit provision 4.
+3. **The four provisions.** "2. Frontmatter API — the knobs a job declares". Kept. The job config
+   stays in the frontmatter of the lead `agent.md` (D45). The scripts add a sender, a waiter, an
+   `apply` program, the apply gate, the skill export, the recovery, the `credential` command, the
+   redaction, the ledger, the schedule entries and a plugin command. Proposal for Lei: decide
+   whether the scripts fit provision 4.
 4. **The test: user-ownable detail.** The deny list and the redaction are framework detail. They are
    safety rules. The old `pending/` convention and the fixed progress format are gone.
 5. **The test: permission or read scope.** "grants the framework broader permission or read scope
@@ -865,8 +1010,8 @@ principle wording.
    an API object that the files define.
 8. **Safety principle.** "a user may lift it only by an explicit, declarative,
    `job-verify`-flagged opt-in (e.g. `allow-bash`)". The structure holds. The example `allow-bash`
-   no longer applies. Proposal for Lei: replace the example with the new opt-ins, and add "a job
-   can never lift the deny list or the redaction".
+   no longer applies. Proposal for Lei: replace the example with the new opt-ins, a `services`
+   entry included, and add "a job can never lift the deny list or the redaction".
 9. **Output-opacity principle.** "It never knows, reads, parses, or dictates where or what scribe
    and dream write". Kept unchanged (Lei's decision). Under the reading of Lei, the framework can
    move output bytes to the locations that the job declares and make no judgment on them. The old
@@ -896,9 +1041,11 @@ the current specs.
   mode, the write targets and the registration rule).
 - `distribution.md` intent 5: the install moves to project scope.
 - `fixtures.md` intent 7: `scope: global` and `dirs` go away.
-- New items with no spec text yet: the job dir, `job.yaml`, the memory store, the roster, the apply
-  gate with its `disk` source, the schedule entries, the three budget layers and the ledger, the
-  redaction, the template drift reminder, compaction and the plugin command.
+- New items with no spec text yet: the job dir, the framework keys in the lead frontmatter and
+  their removal at export, the memory store, the roster, the apply gate with its `disk` source, the
+  recovery after a lost lock file, the services and the vault of each job pair, the `credential`
+  command, the schedule entries, the three budget layers and the ledger, the redaction, the
+  template drift reminder, compaction and the plugin command.
 
 ### 7.3 Approved spec change: `dream.md` intent 16
 
@@ -952,8 +1099,10 @@ a dedicated branch, and the framework never merges it.
 | TV-32 | A lead on Claude Haiku 5.5 routes each scribe message and each dream message to the correct helpers in the correct order, and ends an empty dream with no helper call |
 | TV-33 | A session can stay `running` with no events past the waiter bound. When it can, add an interrupt rule |
 | TV-34 | The cost of a dream turn with no pending notes |
-| TV-35 | Claude Code registers no agent from a cloud `agent.md` with no `description` in `.claude/agents/<job>/`, reads no `job.yaml`, and reports no error |
+| TV-35 | Claude Code registers no agent from a cloud `agent.md` with no `description` in `.claude/agents/<job>/`, also a lead whose frontmatter holds the framework keys, and reports no error |
 | TV-36 | A launchd entry runs a missed slot after a wake. The cron form or the systemd timer form on the VM |
+| TV-37 | A credential that the user adds to a vault, or rotates in it, reaches a session that is already running with that vault. The docs say only that an `injection_location` update takes effect on the next operation of a running session (`tools`) |
+| TV-38 | The `ant` list commands of agents, environments, memory stores and vaults return the name or the `display_name` and the `metadata` of each piece. `ant apply` accepts a lock file that the framework writes with found IDs, and then updates those pieces and creates no duplicate |
 
 ### 8.2 Verification spike (before any build phase)
 
@@ -978,12 +1127,6 @@ The spike spend counts against the test budget (section 9.2).
 1. **VM credential and workspace.** The mechanism is decided: the credential step reads a file
    outside the repository or an environment variable on the VM (D35). Still open: which API
    credential and which workspace the VM test sessions use. Lei answers at test-setup time.
-2. **Manifest scope.** The sender lock belongs to one job pair (D23), but the earlier design shared
-   one upload among the jobs of a project. This plan keeps one manifest for each job pair. The cost
-   is a second upload of each shared file for each further job.
-3. **Lost lock file.** An apply with no lock file creates a new, empty memory store. The agent loses
-   its cursor and its pending notes. The orphan report lists the old store, but the design has no
-   step that attaches it again.
 
 ## 9. Builder notes and acceptance tests
 
@@ -1007,9 +1150,20 @@ The builder decides these items inside the design. Each choice must agree with s
 - How a new session gets the files of the manifest: attach each existing file ID, or upload a
   transcript whole one time (TV-28).
 - The form of the project-ID placeholder, for example `{{project-id}}`.
+- The exact name form of each cloud piece (section 2.4), and the `metadata` keys of the vault.
+- The YAML parse of the lead frontmatter, and the removal of the framework keys at export. The
+  removal keeps each cloud field and the prompt body unchanged.
+- The input form of the `credential` command for each credential kind. An `mcp_oauth` credential
+  needs an access token and, for a refresh, a refresh token, a client ID and a token endpoint
+  (`tools`).
+- How the `jobs` row records that the gate already reminded the user of a missing credential, so
+  that the reminder comes one time for each `job-hash`.
+- Under the recovery fallback, where the framework records the found memory store ID (section
+  3.4.2).
 - The resource count below 999 and the thread count below 25 that cause a rotation.
 - The scheduler units behind the scheduling command.
-- The rewrite of the three templates into the job dir form, with the default models, `always_allow`,
+- The rewrite of the three templates into the job dir form, with the framework keys in the lead
+  frontmatter, the default models, `always_allow`,
   no web tools and a version number. daily-journal declares `asd-ste100-skill` and
   `asd-ste100-patches`. Each helper prompt keeps its state in the memory store and writes a summary
   for the compaction fallback.
@@ -1017,7 +1171,10 @@ The builder decides these items inside the design. Each choice must agree with s
   included.
 - The `job-verify` rules: the keys, the opt-ins, the deny list, the redaction, the template drift,
   the roster (at most 20 entries, no `multiagent` in a helper), the skills (each name resolves, the
-  companion warning) and the job dir (a lead `agent.md`, no `description` field).
+  companion warning), the job dir (a lead `agent.md` with the `cc-session-scribe` key, no
+  `description` field, a report of a directory with cloud job files and no such lead) and the
+  services (each `credential` form, a `mcp` URL for `mcp_oauth` and `static_bearer`, at least one
+  host for an `env:` form, and a loud flag for each service).
 - The cleanup command for rotated sessions, which runs only on an explicit request of the user.
 
 The builder does not decide the open questions or the principle changes.
@@ -1079,8 +1236,10 @@ Run each test on the VM. Each test is pass or fail.
     from `session-budget-usd`.
 11. A failed dream keeps the pending notes. Interrupt a dream turn. The memory list still holds the
     pending notes, and the next dream trigger processes them.
-12. A removed lock file gives orphan entries: the orphan report prints the agent IDs and the memory
-    store ID that the old lock file held.
+12. A removed lock file recovers the pieces. Apply a job, copy its lock file, remove the lock file,
+    and run `apply <job>`. The plan reports each piece as recovered and none as new. After the yes,
+    the new lock file holds the same agent IDs, environment ID, memory store ID and vault ID as the
+    copy. `ant beta:agents list` shows no new agent of the job pair, and the orphan report is empty.
 13. Only the apply gate and the `apply` program run `ant apply`. Change `job-hash` in `jobs` by hand,
     and run one scheduled scribe send and one scheduled dream send with no `Stop` hook. The lock
     file is unchanged (`shasum`), and the log holds no `ant apply` line.
@@ -1127,8 +1286,9 @@ Run each test on the VM. Each test is pass or fail.
     `asd-ste100-patches` gets a warning that names `asd-ste100-patches`.
 30. `job-verify` enforces the roster limits. A lead with 21 entries fails. A helper file with a
     `multiagent` block fails.
-31. A job dir with no lead `agent.md` is skipped. Run one `Stop` hook. The hook returns no message,
-    `jobs` holds no row for the job, and the log holds the skip reason.
+31. A directory with no lead `agent.md` is not a job. Create `.claude/agents/<name>/` with an
+    `environment.yaml` and no `agent.md`, and run one `Stop` hook. The hook returns no message, and
+    `jobs` holds no row for it. `job-verify` reports the directory.
 32. A transcript append uploads only the new bytes. Record the size `S`, append one line of `N`
     bytes, and run one scribe send. The last `up` line of the transcript ends in `.part-<S>` with
     the size `N`.
@@ -1189,6 +1349,24 @@ Run each test on the VM. Each test is pass or fail.
     outputs.
 53. The housekeeping runs at a send. Leave a stale lock and a `dispatch` file of an ended session,
     and run one send. Both are gone.
+54. The export removes the framework keys. Run the dry run of `apply <job>`. The exported lead holds
+    no framework key of section 4, and its other frontmatter fields and its body are the same as
+    the committed file. The committed lead still holds the framework keys.
+55. A recovery with no match creates new pieces. Remove the lock file of a job pair whose pieces
+    have different names, and run `apply <job>`. The plan reports each piece as new.
+56. A declared credential that is not set takes the ask path. Apply a job with one `env:` service
+    and no credential. `jobs` holds `needs-credential`, a scribe send adds no `up` line, and the
+    next hook output holds the reminder with `cc-session-scribe credential set <job> <service>`.
+    After that command, `jobs` holds `applied`.
+57. No secret goes into a file. After test 56, `grep -r` for the test secret in the job dir, in the
+    temporary export directory and in `~/.cc-session-scribe/` prints nothing. The exported
+    `vault.yaml` holds only `type`, `display_name` and `metadata`.
+58. Each job pair gets its own vault. Apply two jobs of one project that declare the same service.
+    The lock files hold two different vault IDs. `ant beta:sessions retrieve` of each job session
+    shows only the vault ID of its own job pair in `vault_ids`.
+59. The export adds the service hosts and the MCP toolset. The exported `environment.yaml` holds
+    each `hosts` entry and the host of the `mcp` URL in `allowed_hosts`. The exported helper holds
+    the MCP server and an `mcp_toolset` with `permission_policy: always_allow`.
 
 ## Appendix A. Decision log
 
@@ -1222,7 +1400,7 @@ Run each test on the VM. Each test is pass or fail.
 | D24 | Dream context | A new thread for each dream. One persistent dream thread with compaction | Persistent thread. `compact-after-dream: true` and `compact-at: 50%`. Native compaction when a client can trigger it, else a summary in the memory store and a new thread that starts from it | Lei | The dream helper must keep its understanding of the repository to read the notes. A new thread each time loses it |
 | D25 | Budgets | A session budget only. A monthly cap only. Both | Three layers: `session-budget-usd` (default $20), `monthly-budget-usd` (no default), total `monthly-cap-usd` (default $150). A reached budget pauses the job until next month. The reset raises the session budget at the first send of the month | Lei | A runaway session and the month total need separate guards |
 | D26 | Untracked job files | Option A: read the files on the disk, and each change takes the ask path. The other options of the review are not recorded here | A | Lei | Without git, the framework cannot tell a finished edit from a half edit |
-| D27 | Job location | A local subagent `.claude/agents/<job>.md` plus a cloud job dir `.claude/cc-session-scribe/agents/<job>/`. One job dir `.claude/agents/<job>/` | One job dir with `job.yaml`. No `cc-session-scribe` dir in `.claude`. Disabled global jobs: the plain file `.claude/agents/disabled-jobs` | Lei. The `disabled-jobs` location: coordinator | One place for each job. Claude Code registers only `.md` files with `name` and `description`, so it ignores `job.yaml`, `disabled-jobs` and each cloud `agent.md` |
+| D27 | Job location | A local subagent `.claude/agents/<job>.md` plus a cloud job dir `.claude/cc-session-scribe/agents/<job>/`. One job dir `.claude/agents/<job>/` | One job dir. D45 replaces its `job.yaml` with the frontmatter of the lead. No `cc-session-scribe` dir in `.claude`. Disabled global jobs: the plain file `.claude/agents/disabled-jobs` | Lei. The `disabled-jobs` location: coordinator | One place for each job. Claude Code registers only `.md` files with `name` and `description`, so it ignores `disabled-jobs` and each cloud `agent.md` |
 | D28 | On-demand | A local subagent that runs `cc-session-scribe send`. One plugin command for all jobs. A free-form request path | `/cc-session-scribe:run <job> scribe\|dream [note]` | Lei | The local subagent is gone. A free-form path would be a third pipeline |
 | D29 | Transcript upload form and the 999-file limit | A. Part files plus rotation. B. One archive for each sync. C. Decide after the spike | C. Part files stay as the provisional design. The rewrite check is a coordinator's call | Lei | TV-28 measures the file rate first |
 | D30 | Tool policy | Not recorded | `always_allow`, web tools off by default | Lei | The container is isolated, and the write-back is the only step that affects the Mac |
@@ -1238,3 +1416,8 @@ Run each test on the VM. Each test is pass or fail.
 | D40 | Lock file location | In the repository. Outside | `~/.cc-session-scribe/<project-id>/claude-lock.json` | Lei | The framework repository is public |
 | D41 | Project ID in the cloud files | Written in the job files. A placeholder that the export fills | Placeholder | Lei | One set of job files serves the main repository, each worktree and `~/.claude` |
 | D42 | `workflows` and `inline_agents` | On (the default). Off | Off | Lei | The reason for D9 is cost, and a workflow run starts many agents |
+| D43 | Manifest scope | A. One manifest for each job pair, and each job uploads its own copy. B. One upload that the jobs of a project share | A. Revisit when the uploads prove slow | Lei | An upload costs no tokens, because tokens count only when the agent reads. So the second copy costs little, and independent jobs are simpler |
+| D44 | Recovery after a lost lock file | Not recorded | At apply, write the project ID and the job name into the name or the metadata of each cloud piece. On a lost lock file, find the pieces by that name before the apply creates any piece, and write their IDs into a new lock file. The ask-path plan shows the recovered pieces and the new pieces. Fallback when TV-38 fails: recover only the memory store, create the agents, the environment and the vault again, and list the old pieces in the orphan report | Lei (accepted) | The memory store data survives a lost lock file |
+| D45 | Job config location | A. Framework keys in the frontmatter of the lead `agent.md`. `job.yaml` | A. The export removes each framework key before `ant apply`. Replaces the `job.yaml` part of D27. Consequence: a directory is a job only when its lead `agent.md` holds the `cc-session-scribe` key | Lei | Principle provision 2 "Frontmatter API" stays true. The earlier claim that the API rejects unknown keys was not verified, and the removal makes it irrelevant |
+| D46 | Third-party credentials | A. One vault for each job pair. B. One vault that the jobs share by name | A. Credentials only through the `credential` command, never in a file. A credential that is not set takes the ask path | Lei | Isolation: with B, a leak affects all jobs. Accepted cost: the user sets the same key one time for each job |
+| D47 | Permission of the service tools | A. `always_allow` on each `mcp_toolset`. B. An allow list for each service | A | Lei | The same policy as the agent toolset (D30). Accepted risk: a wrong decision of the agent acts on the external service, and nothing blocks it |
