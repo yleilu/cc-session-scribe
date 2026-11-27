@@ -12,21 +12,51 @@ related:
   - "[[cc-session-scribe/docs/specs/job-agent]]"
 ---
 
-# Spec — Scribe
+# cc-session-scribe Spec — Scribe
 
-> Status: design = headless `claude -p --resume` (3ST-7, LOCKED + VM-gate-verified 2026-06-23);
-> this spec is the normative design. The framework **code** still uses the tmux transport — the
-> code migration to the headless `ss_run_worker` primitive is the 3ST-7 code follow-up (a separate
-> proposal; see *Porting & migration*).
->
-> This doc specifies the **scribe-phase mechanism**. The job-agent contract (identification,
-> layouts, frontmatter, spawn clamps, write-scope, safety) lives in
-> [[cc-session-scribe/docs/specs/job-agent|job-agent]]; the flow in
-> [[cc-session-scribe/docs/core|core]]; the governing principles in
-> [[cc-session-scribe/docs/principles|the principles]]. This doc does **not** restate
-> them — only what's unique to the scribe phase.
+## Requirements
 
-## Summary
+### Purpose
+
+This spec defines the mechanism of the scribe phase. On each Stop hook of an observed session, the
+framework gives each due job the new transcript content and runs the warm worker of that job. The
+job-agent contract, the flow and the principles are in other documents, and this spec does not
+repeat them.
+
+### Intent
+
+1. *(proposed)* The Stop hook must return in less than 100 ms and must do the scribe work in a background process.
+2. *(proposed)* The framework must never observe a session that the framework itself started.
+3. *(proposed)* The gate must skip a job until its session reaches the `scribe-cadence` of that job. A skip must start no worker.
+4. *(proposed)* Each due job must get only the transcript content after its own `(session, job)` cursor, up to `SS_DIFF_CAP` bytes. A cut slice must carry a visible mark.
+5. *(proposed)* The scribe phase must keep exactly one worker for each `(observed session, job)` pair, and must never mix two sessions in one worker.
+6. *(proposed)* A scribe worker must continue its own conversation from turn to turn and must get only the new delta. A missing worker session must cause one cold turn, never a failure.
+7. *(proposed)* The framework must limit the scope of a scribe worker to its store subtree, its project cwd and its declared `dirs`, on each turn.
+8. *(proposed)* The framework must never set, read or parse the location or the format of the scribe output, and must never scan the store.
+9. *(proposed)* The framework must end a scribe turn only on exit 0 of its own child process, a false `.is_error` and the `SCRIBE_RESULT` sentinel as the last line of `.result`. Text in the observed transcript must never end a turn.
+10. *(proposed)* The framework must mark a `(unit, job)` as dirty only when a turn completes with `SCRIBE_RESULT: wrote`.
+11. *(proposed)* The scribe cursor must advance at dispatch, so that a failed or dropped turn never blocks the observation of later turns.
+12. *(proposed)* Two dispatchers must never drive one `(session, job)` pair at the same time. A new dispatch must never interrupt a running turn.
+13. *(proposed)* A scribe turn that makes progress must run to its end. A stalled turn must stop after the idle timeout. Each turn must stop at the hard cap.
+14. *(proposed)* Each scribe turn must end in exactly one outcome class, and the framework must write that class to the log.
+15. *(proposed)* The framework must retry a failed scribe turn only as its outcome class permits, and must never repeat the transient retry of the CLI.
+16. *(proposed)* The scribe drive must never depend on the Claude Code version. The framework must write the version to the log on each spawn.
+17. *(proposed)* The cached prompt prefix must stay byte-identical from turn to turn, and all volatile content must go in the user-turn tail.
+18. *(proposed)* The recycle step must remove the scribe state of dead sessions, and stale locks, temp files and TSV lines.
+19. *(proposed)* The framework must own no worker process between two scribe turns.
+
+## Design
+
+### Summary
+
+Serves intents 5, 6, 8 and 9.
+
+This doc specifies the **scribe-phase mechanism**. The job-agent contract (identification,
+layouts, frontmatter, spawn clamps, write-scope, safety) lives in
+[[cc-session-scribe/docs/specs/job-agent|job-agent]]; the flow in
+[[cc-session-scribe/docs/core|core]]; the governing principles in
+[[cc-session-scribe/docs/principles|the principles]]. This doc does **not** restate
+them — only what's unique to the scribe phase.
 
 `hook → gate → per-job warm headless worker → store`. On each Stop hook of an observed
 Claude Code session, a fast bash front-end computes the transcript **diff**, applies the
@@ -38,16 +68,20 @@ genuine continuity **and** 1-hour prompt-cache reuse. Spawn flags + clamps are p
 spawn mechanism; this spec adds the front-end, diff/gate, the warm-resume lifecycle, the headless
 drive primitive, and the output (the framework imposes no file layout — see Output).
 
-## Trigger & front-end
+### Trigger & front-end
+
+Serves intents 1 and 2.
 
 - Stop hook → `hook.sh` — fast (<100 ms), returns immediately, hands off to a backgrounded
-  `hook-dispatcher.sh` (ported from the proven M1 scribe).
+  `hook-dispatcher.sh`.
 - **Self-exclusion (first line):** workers are spawned with `CC_SESSION_SCRIBE_WORKER=1`;
   `hook.sh` exits early if that marker is set, so the framework's own sessions aren't
   observed (no feedback loop). Confirmed safe because Task subagents fire `SubagentStop`,
   not `Stop` (see job-agent V-notes / the M6 spike).
 
-## Diff & gate
+### Diff & gate
+
+Serves intents 3, 4 and 11.
 
 - **Cursor:** the `cursors` file holds a per-`(session, job)` transcript cursor. The cursor unit
   is a **JSONL line offset** (`awk NR`); each dispatch reads the new content since the cursor
@@ -60,7 +94,9 @@ drive primitive, and the output (the framework imposes no file layout — see Ou
   **once per dispatch** (jobs never re-read the file); each **due** job is then handed the
   slice since **its own** `(session, job)` cursor, and only that job's cursor advances.
 
-## Per-(session × job) warm workers
+### Per-(session × job) warm workers
+
+Serves intents 5, 6, 7, 9, 10, 11, 12, 13, 14, 15, 18 and 19.
 
 - **Keying:** one **warm, resumable** worker per **(observed-session, job)** — scribe is **always
   per-session** (no cross-session bleed in observation). Each dispatch resumes that pair's own
@@ -102,8 +138,7 @@ drive primitive, and the output (the framework imposes no file layout — see Ou
   **nothing to kill** and no worker→window map (the per-`(session, job)` handle is the
   **worker-session-id**, below — not a derived name).
 - **Worker-session-id (this doc owns it):** the per-`(session, job)` handle is a **worker session
-  UUID**, persisted alongside the `cursors`/`watermarks` TSV state (see *State*). It **replaces** the
-  old deterministic tmux window name. Lifecycle: **mint** a fresh UUID on the first turn and pass
+  UUID**, persisted alongside the `cursors`/`watermarks` TSV state (see *State*). Lifecycle: **mint** a fresh UUID on the first turn and pass
   `--session-id <uuid>`; **reuse** it via `--resume <uuid>` on every subsequent turn; **fall back**
   to a cold turn (no `--resume`) and mint a new id if the session is missing or pruned — graceful
   degrade, never a break (the worst case is one cold delta turn). The id is opaque and matched
@@ -142,8 +177,7 @@ drive primitive, and the output (the framework imposes no file layout — see Ou
   anything else (non-zero exit, `.is_error==true`, a watchdog cancel (`hang`/`over-budget`), or a missing sentinel) means the turn
   failed (see *Turn liveness — idle watchdog + hard cap*). The full allowlist was granted via `--add-dir`
   **at spawn**, so in-scope writes auto-approve under `acceptEdits` (no prompt); an **out-of-scope**
-  write does not stall the headless worker (no interactive prompt to hang on) and is refused — the
-  structural `acceptEdits` denial is a code-phase gate still to force-test (V5) — so there is **no**
+  write does not stall the headless worker (no interactive prompt to hang on) and is refused — so there is **no**
   runtime prompt to resolve, **no** path parsing, **no** runtime `/add-dir`, **no** runtime
   allowlist-membership logic (job-agent → *Granting*). Because
   each turn is a single resumed exchange, scribe is **lossy by design** (a sampling per-turn
@@ -234,7 +268,9 @@ drive primitive, and the output (the framework imposes no file layout — see Ou
   locks / TSV** lines. Dream idempotency (keyed entries overwrite) is the backstop against any replay
   duplicate.
 
-## Output (feeds the dream phase)
+### Output (feeds the dream phase)
+
+Serves intents 8 and 10.
 
 The worker writes/append its file(s) per its scribe workflow, into its granted scope (the
 `<store>/<project>` subtree — or `<store>/_global` — ∪ the project cwd ∪ the contract's declared
@@ -254,7 +290,9 @@ framework only tracks the `committed_through` watermark (advanced to the consume
 frontier on success) and hands it to the dream-worker, which windows by the job's own layout
 (see [[cc-session-scribe/docs/specs/dream|dream]]).
 
-## Caching (1-hour, deterministic — scribe-only)
+### Caching (1-hour, deterministic — scribe-only)
+
+Serves intents 7 and 17.
 
 Warm resume gives the scribe phase **1-hour prompt-cache reuse**: each delta turn re-reads the
 prior conversation (system prompt + agent definition + prior turns) from cache at ~0.1× and
@@ -269,9 +307,7 @@ processes only the new diff. The discipline that keeps it firing:
   session**: a bare `--resume` reverts to the no-deny default and an out-of-scope write SUCCEEDS, so
   the `--add-dir` write boundary (the **safety principle**) must be re-asserted every turn. Re-passing
   the **identical** flags restores the boundary *and* keeps the cache — they do not change the cached
-  prompt prefix (the prompt content is already in the resumed session). **VM-verified (3ST-8):** a
-  bare-resume out-of-scope write succeeded; re-passing the flags denied it on resume with
-  `cache_read > 0`, `input_tokens ~= 2`.
+  prompt prefix (the prompt content is already in the resumed session).
 - **Byte-identical-prefix discipline.** The cached prefix — the system prompt, the agent definition,
   the prior conversation, and the re-passed (identical) spawn flags — must not change turn-to-turn.
   The stream flags `--output-format stream-json --verbose --include-partial-messages` are part of
@@ -288,20 +324,17 @@ processes only the new diff. The discipline that keeps it firing:
   tmux. **Dream** runs **cold**, always past the TTL — no `--resume`, no cache reliance — see
   [[cc-session-scribe/docs/specs/dream|dream]].)
 
-## Porting & migration
+### Headless transport
 
-> **Status:** this spec is the **design** (truth priority: spec > code). The framework **code** still
-> uses the interactive-tmux transport; migrating it to the headless `ss_run_worker` primitive is the
-> **3ST-7 code follow-up** (a separate proposal). The notes below describe the target headless
-> design, not the current code.
+Serves intents 7, 9, 16 and 19.
 
-- **No ready-detection, no tmux, no panes.** The headless transport **deletes** the entire
-  pane-driving subsystem the M1 scribe relied on: the `cc-session-scribe` tmux session, `send-keys`,
-  pane capture/polling, the `(-- INSERT --|❯ )` ready pattern, the trust-dialog false-match handling,
-  the M1 cksum / quiescence pane-watch, and the per-turn nonce. The framework runs `claude -p` and
+- **No ready-detection, no tmux, no panes.** The headless transport has no pane-driving subsystem:
+  no `cc-session-scribe` tmux session, no `send-keys`, no pane capture/polling, no
+  `(-- INSERT --|❯ )` ready pattern, no trust-dialog false-match handling, no cksum / quiescence
+  pane-watch, and no per-turn nonce. The framework runs `claude -p` and
   reads the process's `--output-format stream-json` stdout (the final `type:result` event) — there is no chrome to recognize and no shared
   surface to misread.
-- **`spawn-worker.sh` is removed.** The new headless drive primitive is **`ss_run_worker`** (run
+- **The headless drive primitive is `ss_run_worker`** (run
   `claude -p` resumed/minted, bound by the **idle + hard-cap watchdog**, capture the stream-json output, parse the bare
   sentinel from the final `type:result` event's `.result`, mint/reuse + persist the worker-session-id). It is **shared with the dream
   phase** (dream calls it cold; see [[cc-session-scribe/docs/specs/dream|dream]]).
@@ -311,7 +344,31 @@ processes only the new diff. The discipline that keeps it firing:
   diagnostics — it never gates a dispatch on the claude version.
 - **Permission handling needs no driver code.** With the full allowlist granted via `--add-dir`
   **at spawn**, in-scope writes auto-approve under `acceptEdits` and an out-of-scope write **does not
-  stall** the headless worker and is refused (the structural `acceptEdits` denial is a code-phase gate
-  still to force-test — V5). There is **no**
-  `/add-dir` relay and **no** off-script-prompt to deny at runtime — the deny-on-prompt driver of the
-  interactive transport is gone.
+  stall** the headless worker and is refused. There is **no**
+  `/add-dir` relay and **no** off-script-prompt to deny at runtime.
+
+## Acceptance criteria
+
+- [ ] `hook.sh` returns in less than 100 ms and starts `hook-dispatcher.sh` in the background — intent 1.
+- [ ] With `CC_SESSION_SCRIBE_WORKER=1` in the environment, `hook.sh` exits before it starts a dispatcher — intent 2.
+- [ ] A job with `scribe-cadence: 5msg` gets no worker until its session has 5 new user turns after its cursor — intent 3.
+- [ ] A slice of more than `SS_DIFF_CAP` bytes reaches the worker cut to the cap, with the `[diff truncated …]` marker at its end — intent 4.
+- [ ] When two jobs are due in one dispatch, each job gets the slice after its own cursor, and only the cursor of a due job advances — intent 4.
+- [ ] When one job observes two sessions, `~/.cc-session-scribe/worker-sessions` holds two different worker-session-ids for that job — intent 5.
+- [ ] The second turn of a pair runs with `--resume <worker-session-id>` — intent 6.
+- [ ] After the removal of the worker session of a pair, the next turn mints a new id and ends with `class=success` — intent 6.
+- [ ] A worker write outside its store subtree, its project cwd and its declared `dirs` fails, on a mint turn and on a resume turn — intent 7.
+- [ ] No framework script reads, lists or stats a file under `<store>` — intent 8.
+- [ ] A diff that holds a literal `SCRIBE_RESULT: wrote` line does not end the turn — intent 9.
+- [ ] A turn that exits 0 with no sentinel as the last line of `.result` gets a class other than `success` — intent 9.
+- [ ] A turn that ends with `SCRIBE_RESULT: noop`, or that aborts, leaves `~/.cc-session-scribe/units` unchanged — intent 10.
+- [ ] After a failed turn, the `cursors` line of the pair holds the transcript line count at dispatch — intent 11.
+- [ ] A second dispatch for a pair with a live turn lock writes `DROPPED` to the log, exits 0 and starts no worker — intent 12.
+- [ ] A worker that streams no event for longer than `SS_SCRIBE_IDLE_TIMEOUT` stops with `class=hang` — intent 13.
+- [ ] A worker that streams for longer than `SS_SCRIBE_TURN_TIMEOUT` stops with `class=over-budget` — intent 13.
+- [ ] Each turn writes exactly one `class=` value to the log: `success`, `genuine-error`, `transient-api`, `hang` or `over-budget` — intent 14.
+- [ ] A `hang` turn retries with a fresh mint. An `over-budget` turn or a `genuine-error` turn does not retry — intent 15.
+- [ ] Each spawn writes the Claude Code version to the log, and no dispatch stops because of the version — intent 16.
+- [ ] A resume turn within 1 hour of the previous turn shows `cache_read` greater than 0 in the usage of its `type:result` event — intent 17.
+- [ ] After `recycle.sh` runs, no `cursors` line and no `worker-sessions` line remains for a session whose transcript is gone or idle for 7 days or more — intent 18.
+- [ ] After a turn ends, no `claude` process of that turn is alive — intent 19.
