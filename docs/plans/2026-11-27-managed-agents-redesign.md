@@ -26,8 +26,9 @@ Marks in this document:
 Each Managed Agents fact cites one of these source files of the `claude-api` skill:
 `managed-agents-overview.md`, `managed-agents-core.md`, `managed-agents-environments.md`,
 `managed-agents-events.md`, `managed-agents-memory.md`, `managed-agents-multiagent.md`,
-`anthropic-cli.md`, `managed-agents-onboarding-from-url.md` §4. The citations use the short names
-`overview`, `core`, `environments`, `events`, `memory`, `multiagent`, `cli` and `onboarding §4`.
+`managed-agents-tools.md`, `anthropic-cli.md`, `managed-agents-onboarding-from-url.md` §4. The
+citations use the short names `overview`, `core`, `environments`, `events`, `memory`, `multiagent`,
+`tools`, `cli` and `onboarding §4`.
 
 ## Terms
 
@@ -39,13 +40,15 @@ Each Managed Agents fact cites one of these source files of the `claude-api` ski
 | job pair | One (project × job) combination |
 | job session | The one always-on Managed Agents session of a job pair |
 | cloud agent | The Managed Agents agent objects of a job pair: one lead agent and its helper agents |
-| lead agent | The agent that the job session runs. It is a thin router, and it does no job work itself |
-| helper agent | An agent in the roster of the lead agent. The scribe helper and the dream helper are the two required helpers |
+| lead agent | The agent that the job session runs. It is a router: its prompt sets which helper gets each task, in which order. It does no job work itself |
+| helper agent | An agent in the roster of the lead agent. The job sets which helpers exist (section 4.13). The templates use a scribe helper and a dream helper. insight-observer adds a reviewer helper (section 4.14) |
 | helper thread | The session thread in which one helper agent runs |
+| entry point | One of the two message kinds that the framework sends to the lead: a scribe message or a dream message. The framework knows no other entry point (section 4.13) |
+| declared skill | A skill that the local job file names in its `skills` key. The framework uploads it with the cloud agent at each apply (section 4.15) |
 | local job file | `<repo>/.claude/agents/<job>.md`: a local Claude Code subagent plus the job config |
 | cloud job dir | `<repo>/.claude/cc-session-scribe/agents/<job>/`: the cloud agent files in `ant apply` format |
-| managed-asset list | `~/.cc-session-scribe/<project-id>/assets`: one line for each job, with its agent ID, its version, the hash of its applied cloud files and its state (section 5.17) |
-| apply gate | The check in the `Stop` hook that compares the committed cloud files of each job with the managed-asset list (section 5.17) |
+| managed-asset list | `~/.cc-session-scribe/<project-id>/assets`: one line for each job, with its agent ID, its version, the hash of its applied cloud files and declared skills, and its state (section 5.17) |
+| apply gate | The check in the `Stop` hook that compares the committed cloud files and the current declared skills of each job with the managed-asset list (section 5.17) |
 | verification spike | The VM test run that checks the load-bearing TV items before any build phase (section 9.1) |
 | sender | The background bash process that uploads files and sends one message |
 | waiter | The background bash process that waits for the job session to go idle and collects the result |
@@ -85,12 +88,15 @@ each project gets its own copy of each job from a template.
 8. `~/.claude` is a project like each other project. A job in `~/.claude` is a global job
    (Lei's decision, section 5.4).
 9. A session budget caps the spend of each session (Lei's decision).
-10. The scribe phase and the dream phase each run on their own helper agent, with their own prompt
-    and their own model (Lei's decision, option B, section 4.8).
+10. Each role of a job runs on its own helper agent, with its own prompt and its own model
+    (Lei's decision, option B, section 4.8). A job defines any number of helpers. The framework
+    knows only the two entry points (Lei's decision, section 4.13).
 11. The new system starts from zero, with no dual run and no migration (Lei's decision,
-    section 4.9).
+    section 4.9). The old system was cleared on 2026-11-27 (section 9.4).
 12. The glue runs on macOS and on Linux, through one scheduling command and one credential step
     (Lei's decision, section 9.3).
+13. A job declares the skills that it needs by name. Each apply uploads the current skill files
+    with the cloud agent (Lei's decision, option B, section 4.15).
 
 ### Non-goals
 
@@ -100,7 +106,8 @@ each project gets its own copy of each job from a template.
 - A migration of the old system: no old store, no old state files and no registered
   `~/.claude/agents/` jobs move into the new system (Lei's decision, section 4.9). The first session
   of a job pair holds only the current repository and transcripts.
-- The removal of the old artifacts. It needs an explicit request of Lei (Lei's decision).
+- A framework step that removes old artifacts. The old system was cleared on 2026-11-27, outside
+  the framework (Lei's decision, section 9.4).
 - A change to the analysis of any job. The example templates keep their workflows.
 
 ### Anti-goals
@@ -159,6 +166,11 @@ The design must never do these things:
 | A session budget is one shared cap across all threads. The session-level `usage.list_cost` is the total. The thread figures do not add up to it | multiagent |
 | A helper call that waits for a confirmation is cross-posted to the primary thread. The answer names only the `tool_use_id` | multiagent |
 | A roster agent stays at its listed version until an update of the lead sends the list again | multiagent |
+| An agent attaches skills in its `skills` array. A custom skill entry has a `skill_id` and an optional `version`, which defaults to `latest` | tools |
+| A session holds at most 500 skills, counted one time across all its agents | tools |
+| `ant apply` manages a skill as a directory with `SKILL.md` at its root. An agent names it by a path relative to the agent file, for example `skills: [../skills/<name>]` | cli |
+| `ant apply` also applies each file that a named file references, and fills in the IDs | cli |
+| A changed agent file gets a new agent version, and `ant apply` updates each resource that references a changed resource in the same run. Whether a skill change alone gives each referencing agent a new version is TV-29 | cli |
 
 ### 3.2 Local constraints
 
@@ -200,8 +212,8 @@ Section 8.1 holds this as an open question.
 | One session for each Claude Code session × job | The current scribe grain | Many cold sessions. A dream turn has no scribe context. More uploads |
 
 Picked: one session for each job pair (Lei's decision, "reading 2"). Scribe turns and dream turns are
-messages to the same session. Under option B of section 4.8, the two phases run in two different
-helper threads of that session. They share the container and the filesystem, but not the
+messages to the same session. Under option B of section 4.8, each role runs in its own helper
+thread of that session. They share the container and the filesystem, but not the
 conversation (`multiagent`). The session still belongs to one job (Lei's decision).
 
 ### 4.4 Pending notes: memory store or outputs dir
@@ -259,11 +271,12 @@ Picked: B as the main path, with C as a safety net (Lei's decision).
 Picked: B (Lei's decision). Reason: scribe runs often and dream runs rarely, so each phase uses a
 model that fits its cost. The session still belongs to one job.
 
-- The lead agent is a thin router. It reads the phase in the message header and sends the task to
-  the matching helper with `send_to_agent` (`multiagent`). It does no job work itself.
-- The scribe helper and the dream helper each have their own `model`, `system` and `tools`.
+- The lead agent is a router. It reads the phase in the message header and sends each task to the
+  helper that its prompt names, with `send_to_agent` (`multiagent`). It does no job work itself.
+- Each helper has its own `model`, `system` and `tools`.
 - The model of each role is in its own `agent.md`. The template default models are open
   (section 8.1, question 13).
+- Section 4.13 extends option B from two fixed helpers to a roster that the job defines.
 
 ### 4.9 Cutover
 
@@ -272,10 +285,10 @@ model that fits its cost. The session still belongs to one job.
   the new system.
 - **Start over.** The new system starts from zero.
 
-Picked: start over (Lei's decision). Reason: the old system is paused, and it stopped a long time
+Picked: start over (Lei's decision). Reason: the old system was paused, and it stopped a long time
 ago. No dual run occurs. The old store, the old state and the registered `~/.claude/agents/` jobs do
-not move into the new system. The removal of the old artifacts is out of scope, and it needs an
-explicit request of Lei.
+not move into the new system. The old system was cleared on 2026-11-27, so no old artifact sits
+next to the new system (Lei's decision, section 9.4).
 
 ### 4.10 Who runs `ant apply`
 
@@ -311,6 +324,62 @@ Picked: a job config key, `worktrees: merge | separate`, with the default `merge
 Reason: repositories use worktrees in different ways. A feature branch is part of the same
 project. In dot-claude, each worktree is the config of a different project.
 
+### 4.13 Helpers: a fixed pair or a roster that the job defines
+
+- **Fixed pair.** Each job has exactly one scribe helper and one dream helper. The framework knows
+  both.
+- **Job-defined roster.** A job defines any number of helpers in the roster of the lead. Scribe,
+  dream, reviewer and each other role are all helpers.
+
+Picked: job-defined roster (Lei's decision).
+
+- The framework knows only the two entry points: when to send a scribe message, and when to send a
+  dream message. It sends each message to the lead.
+- Which helpers exist, which helper calls which, in what order and with which model is the design
+  of the job. The prompt of the lead holds it.
+- The framework requires no helper name. The templates use `scribe` and `dream` by convention.
+
+The limits come from `multiagent` (section 3.1):
+
+1. Only one level of delegation exists. A helper cannot call a helper. Each chain goes through the
+   lead.
+2. A roster holds at most 20 entries.
+3. A session holds at most 25 child threads. The count is already a rotation trigger (section 5.6).
+
+Template mapping (Lei's decision):
+
+| Template | Roster of the lead |
+|---|---|
+| daily-journal | scribe, dream |
+| doc-updater | scribe, dream |
+| insight-observer | scribe, dream, reviewer |
+
+### 4.14 insight-observer reviewer: where the review runs
+
+- **A. The reviewer is a helper in the roster of the lead.** The dream helper returns its proposals
+  to the lead. The lead sends each proposal to the reviewer. Only the kept proposals are staged.
+- **B. A Managed Agents outcomes grader.** The grader is designed for one deliverable for each
+  session. Its fit with an always-on session is not verified.
+- **C. The dream helper reviews its own proposals.** This review is not independent.
+
+Picked: A (Lei's decision). Section 5.9 gives the flow.
+
+### 4.15 Skills: copy into the job or reference by name
+
+- **A. Copy.** The job holds its own copy of each skill. The copy is frozen, and it does not follow
+  updates of the skill.
+- **B. Reference by name.** The job declares each skill by name in its config. At each apply, the
+  framework reads the current skill directory and uploads it with the cloud agent.
+
+Picked: B (Lei's decision). Reason: a global skill update reaches the cloud agent with no edit of
+the job. The apply gate includes the skill files in its hash, so a skill update applies the agent
+again automatically (section 5.17).
+
+Risk: a companion `*-patches` skill must be declared too. Without it, the cloud agent uses the
+unpatched skill. Example: daily-journal declares `asd-ste100-skill` and its companion
+`asd-ste100-patches` for the journal writing. `job-verify` reports a warning when a declared skill
+has a known companion that the job does not declare (coordinator's call).
+
 ## 5. The design
 
 ### 5.1 Overview
@@ -324,8 +393,8 @@ Claude Code session (project P, any worktree)
                  sender ─► upload changed files ─► add resources ─► send user.message ─► fork waiter
                                                                          │
                                        Managed Agents job session (P × job) queues and runs
-                                         lead agent (router) ─► scribe helper thread
-                                                             └► dream helper thread
+                                         lead agent (router) ─► the helper threads of the job
+                                                                (for example scribe, dream, reviewer)
                                                                          │
                  waiter ─► wait for idle ─► read sentinel ─► download outputs ─► write-back ─► progress
 scheduler (dream schedule) ─► dream-trigger.sh ─► send dream user.message to the same job session
@@ -348,12 +417,14 @@ Project repository (committed, so the user owns and reviews it):
     disabled-jobs                       # optional: one global job name per line (section 5.4)
     agents/
       <job>/
-        agent.md                        # lead agent: the thin router, with the multiagent roster
+        agent.md                        # lead agent: the router, with the multiagent roster
         environment.yaml                # cloud environment of this job pair
-        scribe/agent.md                 # scribe helper: own model, prompt and tools
-        dream/agent.md                  # dream helper: own model, prompt and tools
-        <helper>/agent.md               # optional extra helper of the job (section 8.1, question 14)
+        <helper>/agent.md               # one dir for each helper of the job (section 4.13),
+                                        # for example scribe/, dream/, reviewer/
 ```
+
+The cloud job dir holds no skill. The local job file names each declared skill, and the apply
+reads the skill from its current directory (section 5.18).
 
 Each `agent.md` holds its frontmatter config and, in its body, its system prompt. The lead lists
 each helper by relative path in `multiagent.subagents.predefined_agents` (`onboarding §4`). A
@@ -375,9 +446,10 @@ Template mapping (each current example to the new files):
 | `doc-updater/scribe.md`, `doc-updater/dream.md` | none | `scribe/agent.md`, `dream/agent.md` |
 | `insight-observer/main.md` | the job config | lead `agent.md` |
 | `insight-observer/scribe.md`, `insight-observer/dream.md` | none | `scribe/agent.md`, `dream/agent.md` |
-| `insight-observer/reviewer.md` | none | open: section 8.1, question 14 |
+| `insight-observer/reviewer.md` | none | `reviewer/agent.md`, a helper in the roster of the lead (Lei's decision, section 4.14) |
 
-The examples live under `skills/job-author/examples/`.
+The examples live under `skills/job-author/examples/`. Section 4.13 gives the roster of each
+template.
 
 Claude Code scans `.claude/agents/` recursively and registers each file that has `name` and
 `description`. It does not scan `.claude/cc-session-scribe/`. The cloud file stays out of
@@ -402,7 +474,7 @@ Local state (never committed):
   locks/
   projects                              # TSV: project-id  main-root  last-seen
   <project-id>/
-    claude-lock.json                    # ant apply --lock-file: agent and environment IDs
+    claude-lock.json                    # ant apply --lock-file: agent, environment and skill IDs
     assets                              # TSV: job  agent-id  version  hash  state  (section 5.17)
     sessions                            # TSV: job  session-id  agent-versions  created  state  resources  threads
     uploads                             # TSV: session-id  local-path  hash  mount-path  file-id
@@ -464,6 +536,10 @@ Lei):
 - **`~/.claude` is a project** (Lei's decision). `~/.claude` is a git repository (dot-claude).
   A job installed in `~/.claude` is a job of the `~/.claude` project. It has one agent, one
   session and one lock file, with the same rules as each other project.
+  - Where to install a job (Lei's decision). A job for the work of one project, for example
+    daily-journal, is not recommended in the global `~/.claude`. Install it in that project. A job
+    that must observe all projects, for example insight-observer, belongs in the global
+    `~/.claude`, as a job of the `~/.claude` project.
   - The plugin hook at user scope fires for each Claude Code session. So a global job sees the
     sessions of all projects.
   - The results of a global job belong to the `~/.claude` project. Its write-back targets and its
@@ -503,6 +579,7 @@ Local job file frontmatter (`<repo>/.claude/agents/<job>.md`):
 | `compact-after-dream` | new | `true` compacts after each successful dream turn |
 | `compact-at` | new | Context fill that causes a compaction, for example `50%` |
 | `session-budget-usd` | new | The budget of each job session, in US dollars |
+| `skills` | new | The declared skills, by name, and the helpers that get each skill (section 5.18) |
 | `allow-bash` | removed | The cloud sandbox has its own `bash`. Section 5.14 gives the new opt-ins |
 | `dirs` | removed | `sync` and `write-back` replace it |
 | `worktrees` | new | `merge` (default) or `separate` (section 5.3) |
@@ -515,22 +592,30 @@ Cloud `agent.md` frontmatter holds only Managed Agents fields: `name`, `descript
 `tools` (`agent_toolset_20260401` with its `permission_policy`, and `web_search` and `web_fetch`
 off) and `metadata`. The lead `agent.md` also holds the `multiagent` block. A helper `agent.md`
 never holds `multiagent`, because a roster agent with its own `multiagent` fails the create
-(`multiagent`). The environment file holds `config: {type: cloud, networking: {type: limited}}`
-with no `allowed_hosts`, unless the job opts in (section 5.14).
+(`multiagent`). The user file holds no `skills` field. The framework writes it into the exported
+copy of each helper that gets a declared skill (section 5.18).
+
+The environment file holds `config: {type: cloud, networking: {type: limited}}` with no
+`allowed_hosts`, unless the job opts in (section 5.14).
 
 The `multiagent` block of the lead (Lei's decision for the roster, `multiagent` for the field
-names):
+names). This example is the roster of insight-observer:
 
 ```yaml
 multiagent:
   type: multiagent_20261001
   subagents:
     type: enabled
-    predefined_agents: [./scribe/agent.md, ./dream/agent.md]   # relative paths, ant 1.40.0 or later
+    predefined_agents:                                          # relative paths, ant 1.40.0 or later
+      - ./scribe/agent.md
+      - ./dream/agent.md
+      - ./reviewer/agent.md
     inline_agents: {type: disabled}                             # only the listed helpers
   workflows: {type: disabled}                                   # proposal for Lei (cost)
 ```
 
+- `predefined_agents` lists one path for each helper of the job, at most 20 (`multiagent`). The
+  job defines the list (Lei's decision, section 4.13).
 - `inline_agents: {type: disabled}` keeps the lead to the listed helpers. Without it, the lead can
   define its own agents, and they run on the model of the lead (`multiagent`).
 - `workflows` is on by default (`multiagent`). The plan turns it off, because the reason for
@@ -539,12 +624,13 @@ multiagent:
 
 The bodies:
 
-- **Lead.** The routing rules only. Read the phase in the header. Send the scribe task to the
-  scribe helper, and the dream task to the dream helper. Send each follow-up to the helper thread of
-  the earlier turns, so that the session does not reach 25 child threads (TV-24). Put the task, the
-  mount paths and the output paths in each task, because a helper sees none of the conversation of
-  the lead (`multiagent`). End the final message with the sentinel line of the helper, unchanged.
-- **Scribe helper and dream helper.** The job workflow of that phase, with cloud paths.
+- **Lead.** The routing rules of the job only (Lei's decision, section 4.13). Read the phase in
+  the header. For each phase, the prompt names the helpers, the order of the calls and what passes
+  from one helper to the next. Send each follow-up to the helper thread of the earlier turns, so
+  that the session does not reach 25 child threads (TV-24). Put the task, the mount paths and the
+  output paths in each task, because a helper sees none of the conversation of the lead
+  (`multiagent`). End the final message with the sentinel line of the last helper call, unchanged.
+- **Each helper.** The job workflow of its role, with cloud paths.
 
 ### 5.6 Session lifecycle
 
@@ -565,7 +651,9 @@ The bodies:
      thread to make space (proposal for Lei).
    - An apply changes the version of the lead or of a helper (Lei's decision). A session keeps
      its pinned version (`overview`, `multiagent`), so a contract change reaches the work only
-     through a new session. How a helper change reaches the roster of the lead is TV-25.
+     through a new session. How a helper change reaches the roster of the lead is TV-25. A change
+     of a declared skill causes an apply too (section 5.17). Whether a pinned session keeps the old
+     skill version is TV-32.
    - The session is `terminated`.
 4. **Keep.** A rotated session stays in place as a debug record in the Console. The framework never
    archives or deletes it. A cleanup command runs only on an explicit request of the user.
@@ -630,8 +718,9 @@ Rules:
 9. The sender sends one `user.message`. Its header holds the phase `scribe`, the Claude Code session
    ID, the segment bounds, the new mount paths, the date and `now`. All volatile content stays in
    this message.
-10. The lead agent sends the task to the scribe helper thread. The scribe helper writes its notes,
-    and the lead ends its final message with the sentinel line of the helper (section 5.5).
+10. The lead agent sends the task to the helper that its prompt names for a scribe message. In the
+    templates, that is the scribe helper. The helper writes its notes, and the lead ends its final
+    message with the sentinel line of the helper (section 5.5).
 11. The sender runs a waiter for the job pair when no waiter for that pair runs, and exits.
 
 Several Claude Code sessions of one project send to the same job session. The server queues the
@@ -651,16 +740,33 @@ messages and processes them in order (`core`, `events`). No local lock blocks a 
 4. When the job session is new, the sender uploads the local pending notes of the job (section 5.12).
 5. The sender sends one dream `user.message`. Its header holds the phase `dream`, `since_epoch`
    (the watermark) and the list of pending note paths.
-6. The lead agent sends the task to the dream helper thread, and relays the sentinel line.
+6. The lead agent runs the dream chain that its prompt sets, and relays the sentinel line of the
+   last helper call. In daily-journal and doc-updater, the chain is the dream helper only.
+   insight-observer adds the reviewer (see below).
 7. The waiter collects the result. On a `DREAM_RESULT` success, it runs the write-back, advances
    `committed_through` and handles the pending notes (section 5.12).
 8. When `compact-after-dream: true`, the waiter runs the compaction step (section 5.13).
 
 The dream turn runs in the same session and the same container as the scribe turns, but in a
-different helper thread. The dream helper does not see the conversation of the scribe helper
-(`multiagent`). It reads the scribe output from the shared filesystem, for example
+different helper thread. No helper sees the conversation of a different helper (`multiagent`). The
+dream helper reads the scribe output from the shared filesystem, for example
 `/mnt/session/outputs/pending/`. A scribe message that arrives during a dream turn waits in the
 server queue, not on the Mac.
+
+**The insight-observer dream chain** (Lei's decision, option A, section 4.14):
+
+1. The lead sends the dream task to the dream helper.
+2. The dream helper drafts its proposals, each with its rationale and its diff. It returns them to
+   the lead, and it stages nothing yet.
+3. The lead sends each proposal to the reviewer. The reviewer returns a keep or drop verdict. The
+   lead sends each later proposal to the same reviewer thread (TV-33).
+4. The lead sends the kept proposals and the verdicts back to the dream helper. The dream helper
+   stages only the kept proposals, writes its summary and ends with its `DREAM_RESULT` sentinel
+   (proposal for Lei: the dream helper stages, so that the lead writes no file).
+5. The lead relays that sentinel line.
+
+When the reviewer drops each proposal, the dream helper stages nothing and reports `noop`
+(proposal for Lei).
 
 ### 5.10 Waiter and sweep
 
@@ -808,14 +914,16 @@ Anthropic (Lei's decision). Section 7 lists this under the scope test.
   (`core`).
 - **Model for each role** (Lei's decision, option B). Scribe turns run often, so the scribe helper
   can use a smaller, cheaper model. Dream turns run rarely, so the dream helper can use a larger
-  model. The lead only routes, so it can use a small model. The exact template defaults are open
-  (section 8.1, question 13).
+  model. The lead only routes, so it can use a small model. Each other helper, for example the
+  reviewer, has its own model too. The exact template defaults are open (section 8.1,
+  question 13).
 - Each thread costs the rates of its own model (`multiagent`). The session budget is one shared cap
   across the lead and the helpers, not a cap for each thread. The session-level `usage.list_cost`
   is the total. The thread figures do not add up to it, because the session figure also holds the
   running time (`multiagent`).
-- The router adds tokens to each turn: the header, one `send_to_agent` call, the report of the
-  helper and the relayed sentinel. This overhead is the cost of option B.
+- The router adds tokens to each turn: the header, one `send_to_agent` call for each helper call,
+  the report of each helper and the relayed sentinel. This overhead is the cost of option B. A
+  longer chain, for example the insight-observer review, adds one helper call for each proposal.
 - `workflows` and `inline_agents` stay off (section 5.5), so no turn starts agents that the
   template does not list (proposal for Lei).
 - The budget amount in the API is in cents. A `max_list_cost.amount` of `"2000"` is $20.00
@@ -839,9 +947,12 @@ Anthropic (Lei's decision). Section 7 lists this under the scope test.
 | A committed cloud file of a known job changed | The apply gate applies it in the background, updates the managed-asset list and marks the session for rotation |
 | A cloud file changed, but the user did not commit it | Nothing applies. The apply gate reads only the committed version |
 | A new job, or a job with no committed version | The apply gate asks the user one time, and records `asked`. The job sends nothing until an apply |
+| A local job file with no cloud job dir | The framework skips the job and writes the reason to the log. `job-verify` reports it. The apply gate never asks about it (proposal for Lei, section 9.4) |
 | The user says no to the apply question | The line stays `asked`. The gate does not ask again for the same hash. The user can run `cc-session-scribe apply <job>` later |
 | A background apply fails | The line keeps its old hash and version. The log holds the `ant apply` output. The next `Stop` hook tries again (proposal for Lei). The old session stays in use |
 | The session nears 25 child threads | The framework rotates the session (section 5.6) |
+| A declared skill changed in its current directory | The apply gate applies the job in the background, as for a committed edit, and marks the session for rotation (Lei's decision, section 5.17) |
+| A declared skill is in no lookup directory | The apply gate does no apply for the job. The log holds the missing name, and the job keeps its applied version (proposal for Lei) |
 | `ant apply` refuses after a Console edit | The framework writes it to the log and reports it. It never adds `--force` (`cli`) |
 
 ### 5.17 Agent config with `ant apply`
@@ -862,25 +973,30 @@ job (Lei's decision):
 | `job` | The job name |
 | `agent-id` | The ID of the lead agent |
 | `version` | The applied version of the lead agent |
-| `hash` | One hash over the committed content of each cloud file of the job: the lead `agent.md`, each helper `agent.md` and `environment.yaml` |
+| `hash` | One hash over the committed content of each cloud file of the job (the lead `agent.md`, each helper `agent.md` and `environment.yaml`), plus the current content of each file of each declared skill (section 5.18) |
 | `state` | `applied`, or `asked` when the gate asked the user and no apply followed |
 
-The lock file keeps the IDs and the versions of the helpers and of the environment.
+The lock file keeps the IDs and the versions of the helpers, of the environment and of the declared
+skills.
 
 **The apply gate.** On each turn, the `Stop` hook runs a cheap bash check for each job of the
 effective job set (Lei's decision):
 
 1. Find the cloud files of the job in the authoritative copy (section 5.3).
 2. Hash the committed version of each file, with `git show HEAD:<path>` in the repository that
-   tracks the file. Never hash the working tree. A file with no committed version makes the job
-   a new job.
-3. Compare the hash with the line of the job in the managed-asset list. Then take one of three
+   tracks the file. Never hash the working tree of a cloud file. A file with no committed version
+   makes the job a new job.
+3. Find each declared skill in the lookup order of section 5.18. Add the current content of each
+   of its files to the hash. A skill is not job content: its current directory is the source, not
+   a commit (Lei's decision, "the current skill directories"). A global skill is not always in git.
+   For example, `asd-ste100-skill` is an APM deploy that `~/.claude/skills/.gitignore` excludes.
+4. Compare the hash with the line of the job in the managed-asset list. Then take one of three
    paths:
 
 | Case | Path |
 |---|---|
 | All hashes equal | No action. The hook does its normal work. The check stays inside the 100 ms budget of the hook (TV-28) |
-| The hash differs for a job with an `applied` line (an edit of an existing job) | The hook forks a background apply and continues. The apply runs `ant apply --yes`, updates the line and marks the session of the job pair for rotation (section 5.6) |
+| The hash differs for a job with an `applied` line (an edit of an existing job, or a change of a declared skill) | The hook forks a background apply and continues. The apply runs `ant apply --yes`, updates the line and marks the session of the job pair for rotation (section 5.6) |
 | The job has no line, or no committed version (the first use in the project, or a new job) | The hook asks the user. It returns a message, so that Claude shows the apply plan and asks. On the yes of the user, Claude runs `cc-session-scribe apply <job>`. The hook records `asked` in the list |
 
 The ask path has three rules (Lei's decision):
@@ -897,13 +1013,14 @@ The exact output that makes Claude show the message and ask, for example
 **The background apply** does these steps under the `mkdir` apply lock of the job pair:
 
 1. Export the committed version of each cloud file to a temporary directory, with
-   `git show HEAD:<path>`. So the apply never reads the working tree.
-2. Run `ant apply --yes` on each cloud file by name, with the lock file of the project (TV-2).
-3. Read the agent IDs and the versions from the lock file. Write the new hash, the lead ID and the
+   `git show HEAD:<path>`. So the apply never reads the working tree of a cloud file.
+2. Export each declared skill, as section 5.18 says.
+3. Run `ant apply --yes` on each cloud file by name, with the lock file of the project (TV-2).
+4. Read the agent IDs and the versions from the lock file. Write the new hash, the lead ID and the
    lead version to the managed-asset list, with the state `applied`.
-4. When a version of the lead or of a helper changed, mark the live session of the job pair for
+5. When a version of the lead or of a helper changed, mark the live session of the job pair for
    rotation (section 5.6).
-5. Remove the lock. A sender that waits on the lock then sends to the new session.
+6. Remove the lock. A sender that waits on the lock then sends to the new session.
 
 When the lock file of the project is missing for a job with an `applied` line, the gate does no
 background apply. It takes the ask path, because an apply with no lock file creates duplicate
@@ -911,22 +1028,73 @@ agents (`cli`, proposal for Lei).
 
 **`cc-session-scribe apply <job>`** does these steps:
 
-1. Export the committed version of each cloud file of the authoritative copy (section 5.3), as in
-   the background apply.
+1. Export the committed version of each cloud file of the authoritative copy (section 5.3), and
+   each declared skill, as in the background apply.
 2. Run a dry run on each cloud file by name, with the lock file of the project (TV-2). The lead
    names its helpers by relative path, and `ant apply` applies what a file references (`onboarding
-   §4`). Whether the lead file alone is enough is TV-23.
+   §4`, `cli`). Whether the lead file alone is enough is TV-23. A helper names its skills by
+   relative path in the same way (TV-29).
    ```bash
    ant apply --dry-run --lock-file ~/.cc-session-scribe/<project-id>/claude-lock.json \
-     <src>/agent.md <src>/scribe/agent.md <src>/dream/agent.md <src>/environment.yaml
+     <src>/agent.md <src>/<helper>/agent.md ... <src>/environment.yaml
    ```
-   `<src>` is the temporary directory of step 1.
+   `<src>` is the temporary directory of step 1. The command names the `agent.md` of each helper of
+   the job.
 3. Report the plan. In the ask path, Claude shows the plan to the user and asks.
 4. Run again with `--yes` only after the user says yes (`cli`).
-5. Do steps 3 to 5 of the background apply.
+5. Do steps 4 to 6 of the background apply.
 6. **Orphan report.** List the agents with `ant beta:agents list`, and match the `metadata` keys of
    the job pair. The report covers the lead and each helper. Report each agent of the job pair
-   whose ID the lock file does not hold. The orphan report never archives an agent.
+   whose ID the lock file does not hold. The report also lists each custom skill of the job pair
+   that the lock file does not hold (TV-30). The orphan report never archives an agent or a skill.
+
+### 5.18 Declared skills
+
+Lei's decision, option B (section 4.15). A job declares each skill by name in the `skills` key of
+its local job file. The framework uploads the current skill files with the cloud agent at each
+apply.
+
+```yaml
+skills:
+  - {name: asd-ste100-skill, helpers: [dream]}
+  - {name: asd-ste100-patches, helpers: [dream]}
+```
+
+- `helpers` names the helpers that get the skill. An entry with no `helpers` goes to each helper
+  of the job (proposal for Lei).
+- The lead gets no declared skill, because it does no job work (proposal for Lei).
+- A session holds at most 500 skills, counted one time across all its agents (`tools`).
+
+**Lookup order** (Lei's decision). The framework finds each name in this order, which matches the
+inheritance of Claude Code:
+
+1. `<project-root>/.claude/skills/<name>/`, for the project of the job (section 5.3).
+2. `~/.claude/skills/<name>/`.
+
+The first match wins. For a global job, the project is `~/.claude`, so both steps name the same
+directory.
+
+**Plugin skills.** A job can declare a plugin skill as `<plugin>:<skill>` (proposal for Lei). The
+source is the installed plugin copy in the plugin cache, for example
+`~/.claude/plugins/cache/<marketplace>/<plugin>/<version>/skills/<skill>/`. That path and its
+version choice are to verify (TV-31).
+
+**The export.** For each apply, the framework does these steps:
+
+1. Copy each declared skill directory to `<src>/skills/<name>/` in the temporary directory of the
+   apply. A plugin skill gets a directory name with no `:` (to verify, TV-31).
+2. Leave out each path that matches the deny list (section 5.7, proposal for Lei).
+3. In the exported `agent.md` of each helper that gets the skill, write the `skills` field with a
+   relative path, for example `skills: [../skills/asd-ste100-skill]` (`cli`). The user file stays
+   unchanged.
+4. `ant apply` applies each skill directory that an agent file references (`cli`). Whether it
+   uploads the skill as a custom skill of the workspace, and how two projects that declare the same
+   name share the workspace, is TV-30.
+
+**Companion skills.** A `*-patches` skill corrects its base skill. When the job declares the base
+skill and not the companion, the cloud agent uses the unpatched skill. `job-verify` reports a
+warning for each declared skill with a known companion that the job does not declare
+(coordinator's call).
 
 ## 6. Comparison: current design and new design
 
@@ -935,9 +1103,11 @@ agents (`cli`, proposal for Lei).
 | Transport | Local `claude -p --resume`, stream-json on stdout | Managed Agents API through `ant`: send, stream, list, download |
 | Where the worker runs | Local child process on the Mac | Anthropic orchestration plus a cloud container |
 | Billing | Claude subscription | API tokens plus $0.08 for each active hour, from the monthly credit |
-| Job definition location and format | `~/.claude/agents/<job>.md` or `<job>/main.md` plus role files, Claude Code agent format | Local job file in `<repo>/.claude/agents/`, plus a cloud job dir in `ant apply` format: a lead router, a scribe helper and a dream helper |
+| Job definition location and format | `~/.claude/agents/<job>.md` or `<job>/main.md` plus role files, Claude Code agent format | Local job file in `<repo>/.claude/agents/`, plus a cloud job dir in `ant apply` format: a lead router and the helpers that the job defines (the templates: scribe and dream, plus a reviewer in insight-observer) |
 | Install scope | User scope, one job set for all projects | Project scope. `~/.claude` is also a project, and its jobs are global jobs, with project-wins rules |
-| Agent config | None. The worker reads the agent file at each spawn | The apply gate of the `Stop` hook compares the committed cloud files with the managed-asset list. A known job applies in the background. A new job asks the user |
+| Agent config | None. The worker reads the agent file at each spawn | The apply gate of the `Stop` hook compares the committed cloud files and the current declared skills with the managed-asset list. A known job applies in the background. A new job asks the user |
+| Skills | The local worker uses the skills of the local Claude Code config | The job declares each skill by name. Each apply uploads the current skill files with the cloud agent |
+| Roles | A main agent and its role files, in the agent format of Claude Code | A lead router with a roster that the job defines. The framework knows only the scribe entry point and the dream entry point |
 | Project identity | Resolved cwd. A worktree is a separate project (3ST-15) | Encoded project root. The job key `worktrees` picks the main repository root (`merge`, the default) or the worktree root (`separate`) |
 | Session lifetime | One warm session for each Claude Code session × job. Dream is cold | One always-on session for each job pair, rotated when needed |
 | Scribe input | A diff in the prompt, capped at `SS_DIFF_CAP` | Uploaded files (bundle, transcripts, memory, declared paths). The message names the segment |
@@ -958,7 +1128,8 @@ principle wording.
 
 1. **Prime directive.** "The framework provides and runs the pipeline. The work inside it — the
    workflow — and every detail are the user's." Kept. The job workflow stays in the files of the
-   user. The framework adds glue only.
+   user. The framework adds glue only. The helpers of a job, their call order and their models are
+   in the files of the user. The framework knows only the two entry points (section 4.13).
 
 2. **The two pipelines.** "Two pipelines. In both, the middle step ("user process") is the user's,
    expressed as a job-agent. The framework owns only the arrows: trigger, gate, dispatch, persist."
@@ -972,9 +1143,9 @@ principle wording.
    verification skill … 4. Hooks + scripts". The job structure now spans a local job file, a cloud
    job dir and a cloud agent object. The examples become templates that the install copies. The
    verification skill also reads the cloud files and runs the orphan report. The scripts add a
-   sender, a waiter, a sweep, a `send` command, an `apply` command, the apply gate in the hook and
-   a scheduling command. Proposal for Lei: decide whether these fit provisions 1, 3 and 4, or name
-   the growth.
+   sender, a waiter, a sweep, a `send` command, an `apply` command, the apply gate in the hook, the
+   skill export and a scheduling command. The frontmatter API adds the `skills` key. Proposal for
+   Lei: decide whether these fit provisions 1, 2, 3 and 4, or name the growth.
 
 4. **The test: user-ownable detail.** "puts user-ownable detail into the framework". The deny list
    and the `pending/` convention are framework detail. The deny list is a safety rule. The
@@ -983,7 +1154,8 @@ principle wording.
 5. **The test: permission or read scope.** "grants the framework broader permission or read scope
    than the work requires". The sync sends all branches, all transcripts and all memory of the
    project to the cloud, whatever the job reads. Proposal for Lei: accept the broad sync as the cost
-   of reason 1, or let each job narrow the sync.
+   of reason 1, or let each job narrow the sync. The skill upload is narrow: only the declared skills
+   go up.
 
 6. **The test: jobs stay independent.** "couples jobs to each other — jobs must stay independent".
    Kept. Each job pair has its own agent, environment, session and budget. A global job is one job
@@ -1027,7 +1199,8 @@ Spec impact, for the builder. Each change passes the requirements gate of its sp
 - `distribution.md` intent 5: the install moves to project scope.
 - `dream.md` intent 3 and the `scope` text of `scribe.md`: the `scope: global` key goes away. A
   global job is a job of the `~/.claude` project (section 5.4).
-- The new `worktrees` key and the apply gate have no spec text yet. The spec phase adds them.
+- The new `worktrees` key, the new `skills` key, the roster that the job defines and the apply
+  gate have no spec text yet. The spec phase adds them.
 
 ### 7.1 Approved spec change: `dream.md` intent 16
 
@@ -1073,15 +1246,9 @@ dream result into a dedicated branch, and the framework never merges it.
     Still open: which API credential and which workspace the VM test sessions use. Lei answers this
     at test-setup time. No key goes into the repository.
 13. **Template default models.** Which model does each role use in the three templates: the lead,
-    the scribe helper and the dream helper? Lei decided that each role has its own model
-    (section 4.8), but not which model.
-14. **Extra helpers of a job.** Only one level of delegation exists (`multiagent`). So the dream
-    helper cannot call a helper of its own, for example the insight-observer reviewer. Options:
-    - (a) The reviewer becomes a third roster entry of the lead, and the lead chains the dream
-      helper and the reviewer. The lead is then more than a thin router.
-    - (b) The dream helper does the review itself.
-    - (c) The reviewer runs as a separate dream step that the framework sends.
-15. **Proposals of this revision.** Lei can accept or reverse each one:
+    the scribe helper, the dream helper and the insight-observer reviewer? Lei decided that each
+    role has its own model (section 4.8), but not which model.
+14. **Proposals of this revision.** Lei can accept or reverse each one:
     - `workflows` and `inline_agents` are off on the lead (section 5.5).
     - The framework rotates a session near 25 child threads, and never archives a thread
       (section 5.6).
@@ -1092,16 +1259,23 @@ dream result into a dedicated branch, and the framework never merges it.
     - A lost lock file sends a known job to the ask path, not to a background apply (section 5.17).
     - A new committed hash of an `asked` job asks again (section 5.17).
     - A failed background apply tries again on the next `Stop` hook (section 5.16).
-16. **Old artifacts next to the new system.** The old system and the new system use the same state
-    root, `~/.cc-session-scribe/`, with the same names `log` and `locks/`. The old registered jobs
-    in `~/.claude/agents/` carry the `cc-session-scribe` key (section 9.4). Now `~/.claude` is a
-    project, so the new system could read each old registered job as a global job. Proposal for
-    Lei:
-    - Put the new state under a new subdirectory, for example `~/.cc-session-scribe/v2/`.
-    - Treat a global job as valid only when its cloud job dir exists under
-      `~/.claude/cc-session-scribe/agents/<job>/`. The framework skips each other local job file
-      of the `~/.claude` project and reports it. The apply gate never asks about it.
-17. **Agent name under `worktrees: separate`.** The install writes the project ID into the `name`
+    - A project disables a global job with a line in `.claude/cc-session-scribe/disabled-jobs`
+      (section 5.4, question 11).
+    - A fetch that is not a fast-forward goes into `scribe/<job>-<date>`, and the waiter never
+      forces a ref (section 5.11).
+    - After a dream success, the waiter moves each local note that existed at dream dispatch to
+      `pending/<job>/done/` (section 5.12).
+    - In the insight-observer chain, the dream helper stages the kept proposals, so that the lead
+      writes no file. When the reviewer drops each proposal, the dream helper reports `noop`
+      (section 5.9).
+    - A `skills` entry with no `helpers` goes to each helper of the job. The lead gets no declared
+      skill (section 5.18).
+    - A job can declare a plugin skill as `<plugin>:<skill>` (section 5.18).
+    - The skill export leaves out each path that matches the deny list (section 5.18).
+    - A declared skill that no lookup directory holds stops the apply of the job (section 5.16).
+    - A local job file with no cloud job dir is skipped and reported, in each project. The apply
+      gate never asks about it (section 9.4).
+15. **Agent name under `worktrees: separate`.** The install writes the project ID into the `name`
     and the `metadata` of each cloud `agent.md` (section 5.4). A worktree on the same branch
     history holds the same files, with the ID of the main repository. Under `separate`, each
     worktree is its own project with its own lock file, so `ant apply` creates a separate agent.
@@ -1139,14 +1313,19 @@ dream result into a dedicated branch, and the framework never merges it.
 | TV-25 | After a change of a helper file only, `ant apply` gives the lead a roster that points to the new helper version, or the lead needs a new version too |
 | TV-26 | The lead relays the sentinel line of the helper unchanged as the last line of its final `agent.message`. The fallback is the `agent.thread_message_received` event of the helper report on the primary stream |
 | TV-27 | The `Stop` hook output that makes Claude show the apply message and ask the user, for example `{"decision": "block", "reason": "..."}`. Also: `stop_hook_active` is true on the next `Stop` event, and the hook output with no message lets the session stop |
-| TV-28 | The apply gate fits inside the 100 ms budget of the hook: one `git show HEAD:<path>` and one hash for each cloud file of each job, for a project with three jobs and one global job. A faster form of the same content hash, for example `git rev-parse HEAD:<path>`, is a builder option |
+| TV-28 | The apply gate fits inside the 100 ms budget of the hook: one `git show HEAD:<path>` and one hash for each cloud file of each job, plus one hash over the files of each declared skill, for a project with three jobs and one global job. A faster form of the same content hash, for example `git rev-parse HEAD:<path>`, is a builder option |
+| TV-29 | `ant apply` resolves `skills: [../skills/<name>]` in an exported helper file in a temporary directory, with `--lock-file`. A change of the skill files alone gives each helper that references the skill a new agent version, and the roster of the lead follows (TV-25) |
+| TV-30 | `ant apply` uploads a skill directory as a custom skill of the workspace. Two projects that declare the same skill name get two separate skills, or collide. `ant` can list the custom skills for the orphan report |
+| TV-31 | The source path of a plugin skill in the plugin cache, for example `~/.claude/plugins/cache/<marketplace>/<plugin>/<version>/skills/<skill>/`, and which version directory the framework reads when the cache holds more than one |
+| TV-32 | A session that pins an agent version keeps the skill version of that agent version, or it resolves `latest` again. This sets whether a skill update needs a rotation |
+| TV-33 | The lead of insight-observer sends each proposal to the same reviewer thread, so that a dream turn adds one reviewer thread at most |
 
 ## 9. What is left to the builder
 
 The builder decides these items inside the design. Each choice must agree with sections 5 and 7.
 
-- The exact TSV columns of the new state files. No migration from the old files exists
-  (section 4.9).
+- The exact TSV columns of the new state files, directly under `~/.cc-session-scribe/`. No
+  migration from the old files exists, and no old file is left there (sections 4.9 and 9.4).
 - The names of the new scripts (sender, waiter, sweep, `send`, `apply`, the scheduling command)
   and the split of `lib.sh`.
 - The hash form of the apply gate, inside the limits of section 5.17: committed content only, and
@@ -1162,9 +1341,18 @@ The builder decides these items inside the design. Each choice must agree with s
 - The scheduler units for the dream trigger and the sweep, behind the scheduling command of
   section 9.3.
 - The rewrite of the three templates into the new form: a local job file, plus a cloud job dir with
-  a lead `agent.md`, `scribe/agent.md`, `dream/agent.md` and `environment.yaml` (section 5.2).
-- The routing prompt of the lead (section 5.5).
-- The `job-verify` rules for the new keys, the opt-ins, the deny list and the roster.
+  a lead `agent.md`, one `<helper>/agent.md` for each helper of the roster of section 4.13 and
+  `environment.yaml` (section 5.2). daily-journal declares `asd-ste100-skill` and
+  `asd-ste100-patches` for its journal writing (section 5.18).
+- The routing prompt of the lead in each template, the insight-observer dream chain included
+  (sections 5.5 and 5.9).
+- The skill export of section 5.18: the copy, the `skills` paths in the exported helper files and
+  the directory name of a plugin skill.
+- The `job-verify` rules for the new keys, the opt-ins, the deny list and the roster. The roster
+  rules: at most 20 entries, and no `multiagent` block in a helper file. The skill rules: each
+  declared name resolves in the lookup order, and a warning for a known companion that the job does
+  not declare (coordinator's call). How `job-verify` knows a companion is a builder choice, for
+  example the `<name>-patches` naming.
 - The cleanup command for rotated sessions, which runs only on an explicit request of the user.
 
 The builder does not decide the items of section 8.1 or the principle changes of section 7. On a
@@ -1223,18 +1411,31 @@ The dev Mac runs macOS. The test VM runs Linux. The glue must run on both.
 
 ### 9.4 Cutover
 
-Lei's decision: start over (section 4.9).
+Lei's decision: start over (section 4.9). The new system starts from zero. It reads no old store,
+no old state file and no registered `~/.claude/agents/` job of the old system.
 
-- The new system starts from zero. It reads no old store, no old state file and no registered
-  `~/.claude/agents/` job of the old system.
-- The new system never changes or removes an old artifact. The removal of the old artifacts needs
-  an explicit request of Lei.
-- The old state root is also `~/.cc-session-scribe/` (`cursors`, `watermarks`, `units`, `store/`,
-  `log`, `locks/`). The new layout of section 5.2 uses the same names in the same root. Section 8.1,
-  question 16, holds this.
-- The old registered jobs in `~/.claude/agents/` carry the `cc-session-scribe` key, which the new
-  local job file keeps. So the new system could read an old job as a global job. Section 8.1,
-  question 16, holds this.
+**Record, 2026-11-27: the old system is cleared** (Lei's decision). These steps are done:
+
+1. The old launchd dream job `io.tristone.cc-session-scribe-dream` was removed.
+2. The old plugin `cc-session-scribe@cc-session-scribe-dev` and its marketplace were uninstalled.
+3. `~/.cc-session-scribe/` and the old store data directory were deleted.
+4. The old user-scope job agents in `~/.claude/agents/` (daily-journal, doc-updater and
+   insight-observer) were removed in the dot-claude repository.
+
+The journal files that the old daily-journal wrote into project repositories belong to those
+projects. Nobody changed or removed them.
+
+Results for the design:
+
+- The new state uses `~/.cc-session-scribe/` directly (section 5.2). The plan drops the proposal of
+  a `~/.cc-session-scribe/v2/` subdirectory, because no old file can collide with a new file.
+- The guard "a global job counts only when its cloud job dir exists" loses its first reason, the
+  old registered jobs in `~/.claude/agents/`. The guard stays for a different reason, and it now
+  applies to each project, not only to `~/.claude`: a local job file with no cloud job dir has no
+  file to apply. An ask would show an empty apply plan. So the framework skips that job, writes the
+  reason to the log, and `job-verify` reports it. The apply gate never asks about it (proposal for
+  Lei). A cloud job dir with no commit still takes the ask path (section 5.17).
+- Open question 16 of the earlier revision is answered and removed from section 8.1.
 
 ### 9.5 Acceptance tests
 
@@ -1272,8 +1473,8 @@ Run each test on the VM. Each test is pass or fail.
     Then `shasum` of the lock file prints the same value as before, `assets` keeps the hand-set
     value, and `log` holds no `ant apply` line.
 14. Each role runs on its own model. The thread list of the session
-    (`GET /v1/sessions/{sid}/threads`) shows the scribe helper thread with the `model` of
-    `scribe/agent.md`, and the dream helper thread with the `model` of `dream/agent.md`.
+    (`GET /v1/sessions/{sid}/threads`) shows each helper thread with the `model` of its own
+    `<helper>/agent.md`. In a template, that is the scribe helper and the dream helper.
 15. The lead reuses the helper threads. After three scribe turns and one dream turn, the thread list
     holds one scribe helper thread and one dream helper thread.
 16. Under `worktrees: merge`, a worktree copy is never applied. After a committed change of
@@ -1305,3 +1506,21 @@ Run each test on the VM. Each test is pass or fail.
     `ant beta:agents list` shows no new agent of the job pair.
 25. The scheduling command picks the platform scheduler. On the VM, the command prints a cron entry
     or a systemd timer for the dream trigger and the sweep, and `launchctl` never runs.
+26. The insight-observer reviewer gates the staging. Seed a dream turn with two proposals, and make
+    the reviewer prompt drop one of them. Then the staged output under `proposals` holds only the
+    kept proposal, and the thread list holds one reviewer thread.
+27. A skill change applies the job again. On the VM, change one file of a declared skill in
+    `~/.claude/skills/<name>/`, with no commit, and run one `Stop` hook. Then the hook returns no
+    message, the `hash` in `assets` changes, and the lock file holds the new skill version.
+28. The project skill wins the lookup. Put a skill with the same name in
+    `<project-root>/.claude/skills/<name>/` and in `~/.claude/skills/<name>/`, with different
+    content. Then the exported copy `<src>/skills/<name>/SKILL.md` of the next apply has the content
+    of the project copy.
+29. `job-verify` warns about a missing companion. Declare `asd-ste100-skill` with no
+    `asd-ste100-patches`, and run `job-verify`. Then its output holds a warning that names
+    `asd-ste100-patches`.
+30. `job-verify` enforces the roster limits. A lead with 21 entries in `predefined_agents` fails
+    `job-verify`. A helper file with a `multiagent` block fails `job-verify`.
+31. A local job file with no cloud job dir is skipped. Add `<repo>/.claude/agents/<job>.md` with
+    the `cc-session-scribe` key and no cloud job dir, and run one `Stop` hook. Then the hook returns
+    no message, `assets` holds no line for the job, and `log` holds the skip reason.
