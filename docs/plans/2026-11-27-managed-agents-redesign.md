@@ -18,7 +18,6 @@ the spec requirements blocks.
 Marks in this document:
 
 - **Dn**: a decision in the decision log (appendix A). The log names who made it and why.
-- **Proposal for Lei**: the plan suggests it. Nobody decided it.
 - **TV-n**: a fact to verify on the VM (section 8).
 
 The Managed Agents facts come from the source files of the `claude-api` skill. The plan cites them
@@ -157,8 +156,9 @@ The locks (D23):
 - **The apply lock** of a job pair. The background apply and the `apply` program take it. A sender
   waits for it, so that it never sends to a session of an old version.
 
-The hook writes a `dispatch` file with an atomic rename, so it needs no lock. Proposal for Lei: one
-file for each row, so that two hooks of different Claude Code sessions never write the same file.
+The hook writes a `dispatch` file with an atomic rename, so it needs no lock. Each Claude Code
+session has its own `dispatch` file in the dir of each job, so two hooks of different Claude Code
+sessions never write the same file (D48).
 
 Each job pair keeps its own manifest and uploads its own copy of each file (D43). No upload is
 shared between the jobs of a project. So two jobs of one project upload the same transcript two
@@ -343,7 +343,7 @@ of the job pair (section 3.5). For the union form, the first trigger wins:
 it uploads the changes, so the second trigger finds no change and sends nothing.
 
 For a global job, a scheduled send syncs the transcript of each Claude Code session that has a
-`dispatch` file of the job. Proposal for Lei.
+`dispatch` file of the job (D49).
 
 Several Claude Code sessions of one project send to the same job session. The server queues the
 messages and processes them in order (`core`, `events`). The server can merge queued messages into
@@ -407,11 +407,13 @@ Trigger: the schedule entry of `dream-schedule`, or the on-demand command.
 3. The sender runs the checks of section 3.1, step 7.
 4. The sender uploads the changes (section 3.1.1).
 5. The sender sends one dream `user.message`. The header holds the phase `dream`, `last-dream` from
-   the `jobs` row, `compact: due` when a compaction is due (section 3.9), and the note of an
-   on-demand dream.
+   the `jobs` row and `compact: due` when a compaction is due (section 3.9). The header of an
+   on-demand dream also holds the trigger `on-demand` and the optional note (section 3.3).
 6. The sender forks a waiter.
 7. The lead (Haiku) checks whether the pending notes in the memory store are empty. When they are
-   empty, the lead ends the turn and calls no helper (D20). TV-34 measures the cost of such a turn.
+   empty on a scheduled dream, the lead ends the turn and calls no helper (D20). TV-34 measures the
+   cost of such a turn. On an on-demand dream, the template lead runs the dream helper also when
+   the pending notes are empty (section 3.3, D50).
 8. Otherwise the lead runs the dream chain of its prompt. The dream helper processes each pending
    note, then removes or marks it in the store. It writes each result that must land locally under
    `/mnt/session/outputs/`.
@@ -447,8 +449,9 @@ can run it when the user asks in plain words (TV-13).
 - The command skips only the time gate. Each other check applies.
 - The command accepts no other phase and no free-form request.
 
-Proposal for Lei: the template lead runs the dream helper on an on-demand dream also when the pending
-notes are empty, because the user asked for the turn.
+The template lead runs the dream helper on an on-demand dream also when the pending notes are
+empty, because the user asked for the turn (D50). This rule is prompt text of the template lead,
+not a framework mechanism. Each job can change it in the prompt of its lead.
 
 ### 3.4 Apply gate
 
@@ -781,8 +784,8 @@ The `credential` value has one of three forms:
 
 A hosted MCP server usually needs an OAuth token, not the REST API key of the service (`tools`).
 
-Proposal for Lei: an optional `helpers` field on a service entry names the helpers that get the MCP
-server, with the same rule as a skill entry. An entry with no `helpers` goes to each helper.
+The MCP server of each service entry goes to each helper. A service entry has no `helpers` field,
+because each helper already runs in the private sandbox of its job pair (D51).
 
 At apply, the export does these steps (section 3.4, step 5):
 
@@ -792,7 +795,7 @@ At apply, the export does these steps (section 3.4, step 5):
    networking. Also add the host of each `mcp` URL. Without it, the session create fails with a 400
    (`environments`).
 3. For each service with `mcp`, add the server to `mcp_servers` and one `mcp_toolset` with
-   `permission_policy: always_allow` to each helper that gets it (D47).
+   `permission_policy: always_allow` to each helper (D47, D51).
 
 A host in `allowed_hosts` is also open to the sandbox and to the web tools (`environments`).
 
@@ -929,7 +932,7 @@ A secret that reaches the memory store stays in its memory versions until someon
 deny-list pattern or turns the redaction off.
 
 The data leaves the Mac. The repository, all transcripts and the memory of the project go to
-Anthropic (Lei's decision, section 7.1 item 5).
+Anthropic (Lei's decision, section 7.1 item 5, D53).
 
 ### 5.2 Cost
 
@@ -979,8 +982,10 @@ Anthropic (Lei's decision, section 7.1 item 5).
 
 ### 7.1 Principle impact
 
-Each item quotes `docs/principles.md`. Each change is a proposal for Lei. The plan decides no
-principle wording.
+Each item quotes `docs/principles.md`. Lei decided each item (D52 to D56). Items 3, 5, 7 and 9
+keep the principle text, and the spec states the reading. Item 8 records the approved text of a
+principle edit. This plan does not edit `docs/principles.md`. That edit goes through the 3ST
+proposal process later.
 
 1. **Prime directive.** "The framework provides and runs the pipeline. The work inside it — the
    workflow — and every detail are the user's." Kept. The helpers, their order, their models, the
@@ -992,32 +997,48 @@ principle wording.
 3. **The four provisions.** "2. Frontmatter API — the knobs a job declares". Kept. The job config
    stays in the frontmatter of the lead `agent.md` (D45). The scripts add a sender, a waiter, an
    `apply` program, the apply gate, the skill export, the recovery, the `credential` command, the
-   redaction, the ledger, the schedule entries and a plugin command. Proposal for Lei: decide
-   whether the scripts fit provision 4.
+   redaction, the ledger, the schedule entries and a plugin command. Decided (D52): the deploy
+   scripts (`apply`, the skill export, the recovery and the `credential` command) count as
+   provision-4 glue, because no pipeline runs before the job is in place in the cloud. No principle
+   edit. The spec states this reading.
 4. **The test: user-ownable detail.** The deny list and the redaction are framework detail. They are
    safety rules. The old `pending/` convention and the fixed progress format are gone.
 5. **The test: permission or read scope.** "grants the framework broader permission or read scope
    than the work requires". The sync sends all branches and each file of the project directories
    under `~/.claude/projects/`, whatever the job reads. The bundle holds each file that a commit
-   ever held. Proposal for Lei: accept the broad sync as the cost of reason 1, or let each job
-   narrow it.
+   ever held. Decided (D53): Lei accepts the broad sync as the cost of full agent context. Two
+   conditions apply: the redaction removes each secret before the upload, and each job runs in its
+   own private sandbox. No principle edit. The spec states the reason. A per-job narrowing key can
+   come later, when a job needs it.
 6. **The test: jobs stay independent.** Kept. Each job pair has its own agents, environment, memory
    store, session, manifest and budget. All projects share the cloud pieces of a global job. The
    principle asks for independence between jobs, not between projects.
 7. **The test: user process.** "makes the user process anything other than a job-agent the user
    fully owns". The user owns the files. The running objects are versioned API objects whose IDs
-   live in a lock file outside the repository. Proposal for Lei: decide whether "fully owns" covers
-   an API object that the files define.
-8. **Safety principle.** "a user may lift it only by an explicit, declarative,
-   `job-verify`-flagged opt-in (e.g. `allow-bash`)". The structure holds. The example `allow-bash`
-   no longer applies. Proposal for Lei: replace the example with the new opt-ins, a `services`
-   entry included, and add "a job can never lift the deny list or the redaction".
+   live in a lock file outside the repository. Decided (D54): "fully owns" covers the API objects
+   that the files of the user define. The files are the source. The cloud objects are a copy of
+   them in the own account of the user. No principle edit. The spec states this reading.
+8. **Safety principle.** The structure holds. The example `allow-bash` no longer applies. Lei
+   approved this exact edit (D55). This plan does not edit `docs/principles.md`. The edit goes
+   through the 3ST proposal process later.
+
+   Old text:
+
+   > a user may lift it only by an **explicit, declarative, `job-verify`-flagged opt-in** (e.g.
+   > `allow-bash`), never by what a job's text says or does.
+
+   Approved new text:
+
+   > a user may lift it only by an **explicit, declarative, `job-verify`-flagged opt-in** (e.g. a
+   > `services` entry or enabled web tools), never by what a job's text says or does. No opt-in
+   > lifts the deny list or the secret redaction.
 9. **Output-opacity principle.** "It never knows, reads, parses, or dictates where or what scribe
    and dream write". Kept unchanged (Lei's decision). Under the reading of Lei, the framework can
    move output bytes to the locations that the job declares and make no judgment on them. The old
    violations are gone: the framework chooses no pending location and no progress format. One new
-   point: the advance check reads the `content_sha256` list of the memory store, not its content.
-   Proposal for Lei: accept or reject this reading.
+   point: the advance check reads only the paths and the `content_sha256` list of the memory store,
+   never its content. Decided (D56): Lei accepts this reading. No principle edit. The spec states
+   this reading.
 
 ### 7.2 Spec impact
 
@@ -1046,6 +1067,21 @@ the current specs.
   recovery after a lost lock file, the services and the vault of each job pair, the `credential`
   command, the schedule entries, the three budget layers and the ledger, the redaction, the
   template drift reminder, compaction and the plugin command.
+- Readings of the principles, with no principle edit. The spec revision states each reading in the
+  spec set:
+  - Provision 4 (section 7.1 item 3, D52): the deploy scripts (`apply`, the skill export, the
+    recovery and the `credential` command) are provision-4 glue, because no pipeline runs before
+    the job is in place in the cloud.
+  - Read scope (section 7.1 item 5, D53): the broad sync is the cost of full agent context. The
+    spec states this reason and the two conditions: the redaction of secrets before the upload, and
+    the private sandbox of each job.
+  - User process (section 7.1 item 7, D54): "fully owns" covers the API objects that the files of
+    the user define. The files are the source, and the cloud objects are a copy in the own account
+    of the user.
+  - Output opacity (section 7.1 item 9, D56): the advance check reads only the paths and the
+    `content_sha256` list of the memory store, never its content.
+- Principle edit (section 7.1 item 8, D55): the Safety principle gets the approved text through a
+  3ST proposal. The spec revision does not edit `docs/principles.md`.
 
 ### 7.3 Approved spec change: `dream.md` intent 16
 
@@ -1096,7 +1132,7 @@ a dedicated branch, and the framework never merges it.
 | TV-29 | The waiter can read the session-level `usage.list_cost` at each idle as a running total. A session retrieve shows the budget and the current cost, for the check of the sender |
 | TV-30 | A budget change on a session at `budget_reached` resumes the same session |
 | TV-31 | `ant apply` creates a memory store from `memory_store.yaml` and records it in the lock file. The store attaches at create next to file resources, mounts at `/mnt/memory/<store>/`, and keeps each agent write. A memory list through `ant` gives `content_sha256` for each memory |
-| TV-32 | A lead on Claude Haiku 5.5 routes each scribe message and each dream message to the correct helpers in the correct order, and ends an empty dream with no helper call |
+| TV-32 | A lead on Claude Haiku 5.5 routes each scribe message and each dream message to the correct helpers in the correct order, ends an empty scheduled dream with no helper call, and runs the dream helper on an empty on-demand dream |
 | TV-33 | A session can stay `running` with no events past the waiter bound. When it can, add an interrupt rule |
 | TV-34 | The cost of a dream turn with no pending notes |
 | TV-35 | Claude Code registers no agent from a cloud `agent.md` with no `description` in `.claude/agents/<job>/`, also a lead whose frontmatter holds the framework keys, and reports no error |
@@ -1339,8 +1375,9 @@ Run each test on the VM. Each test is pass or fail.
     `permission_policy: always_allow`, and none turns on `web_search` or `web_fetch`.
 49. A job monthly budget stops only that job. Set `monthly-budget-usd` of job A below its ledger
     total, and run one `Stop` hook. Job A gets no new `user.message`, and job B gets one.
-50. An empty dream calls no helper. With no pending notes, run one dream send. The thread list holds
-    no new dream thread, and the event list holds no `send_to_agent` call of the lead.
+50. An empty scheduled dream calls no helper. With no pending notes, run one scheduled dream send.
+    The thread list holds no new dream thread, and the event list holds no `send_to_agent` call of
+    the lead.
 51. The compaction fallback starts a new thread. With `compact-after-dream: true` and no native
     trigger, run two dream sends. The header of the second holds `compact: due`, and the thread list
     holds two dream threads.
@@ -1365,8 +1402,17 @@ Run each test on the VM. Each test is pass or fail.
     The lock files hold two different vault IDs. `ant beta:sessions retrieve` of each job session
     shows only the vault ID of its own job pair in `vault_ids`.
 59. The export adds the service hosts and the MCP toolset. The exported `environment.yaml` holds
-    each `hosts` entry and the host of the `mcp` URL in `allowed_hosts`. The exported helper holds
+    each `hosts` entry and the host of the `mcp` URL in `allowed_hosts`. Each exported helper holds
     the MCP server and an `mcp_toolset` with `permission_policy: always_allow`.
+60. An empty on-demand dream runs the dream helper of a template job. With no pending notes, run
+    `/cc-session-scribe:run <job> dream`. The header of the dream `user.message` holds `on-demand`,
+    and the event list holds one `send_to_agent` call of the lead to the dream helper.
+61. A scheduled send of a global job syncs each session of the job. Give the global job a
+    `dispatch` file of one Claude Code session in project P and one in project Q. Run the schedule
+    entry of the job. The manifest holds an `up` line for the transcript of each of the two sessions.
+62. Each Claude Code session writes its own `dispatch` file. Run one `Stop` hook in each of two
+    Claude Code sessions of one project. `ls ~/.cc-session-scribe/<project-id>/<job>/dispatch/`
+    prints the two session IDs, and each file holds one integer.
 
 ## Appendix A. Decision log
 
@@ -1421,3 +1467,12 @@ Run each test on the VM. Each test is pass or fail.
 | D45 | Job config location | A. Framework keys in the frontmatter of the lead `agent.md`. `job.yaml` | A. The export removes each framework key before `ant apply`. Replaces the `job.yaml` part of D27. Consequence: a directory is a job only when its lead `agent.md` holds the `cc-session-scribe` key | Lei | Principle provision 2 "Frontmatter API" stays true. The earlier claim that the API rejects unknown keys was not verified, and the removal makes it irrelevant |
 | D46 | Third-party credentials | A. One vault for each job pair. B. One vault that the jobs share by name | A. Credentials only through the `credential` command, never in a file. A credential that is not set takes the ask path | Lei | Isolation: with B, a leak affects all jobs. Accepted cost: the user sets the same key one time for each job |
 | D47 | Permission of the service tools | A. `always_allow` on each `mcp_toolset`. B. An allow list for each service | A | Lei | The same policy as the agent toolset (D30). Accepted risk: a wrong decision of the agent acts on the external service, and nothing blocks it |
+| D48 | `dispatch` file grain | Accept or reject the proposal: one `dispatch` file for each Claude Code session, written by atomic rename | Accepted. The hook needs no lock | Lei | Two hooks of different Claude Code sessions never write the same file |
+| D49 | Scheduled send of a global job | Accept or reject the proposal: the send syncs the transcript of each Claude Code session that has a `dispatch` file of the job | Accepted | Lei | Lei accepted the proposal of section 3.1. The `dispatch` files of the job name the Claude Code sessions that it observes |
+| D50 | On-demand dream with no pending notes | Accept or reject the proposal: the template lead runs the dream helper also when the pending notes are empty | Accepted. Prompt text of the template lead, not a framework mechanism. Each job can change it. D20 stays true for a scheduled dream | Lei | The user asked for the turn |
+| D51 | Service MCP servers and the helpers | A. An optional `helpers` field on a service entry. B. No field: each MCP server goes to each helper | B. The `helpers` field is rejected | Lei | Lei's words: "There is no need. They are already in a private sandbox." |
+| D52 | Deploy scripts and provision 4 | A. The deploy scripts count as provision-4 glue. B. They do not fit provision 4 | A: `apply`, the skill export, the recovery and the `credential` command. No principle edit. The spec states the reading | Lei | No pipeline runs before the job is in place in the cloud |
+| D53 | Read scope of the sync | A. Accept the broad sync. B. Each job narrows it | A. Conditions: the redaction of secrets before the upload, and a private sandbox for each job. No principle edit. The spec states the reason. A per-job narrowing key can come later, when a job needs it | Lei | The broad sync is the cost of full agent context |
+| D54 | "Fully owns" and the API objects | A. It covers the API objects that the files of the user define. B. It does not | A. No principle edit. The spec states the reading | Lei | The files are the source. The cloud objects are a copy of them in the own account of the user |
+| D55 | Safety principle wording | Keep the example `allow-bash`. Replace the example and add the deny-list rule | The approved text of section 7.1 item 8. `docs/principles.md` changes later through a 3ST proposal, not in this plan | Lei | `allow-bash` is gone. No opt-in lifts the deny list or the secret redaction |
+| D56 | Output opacity and the advance check | A. Accept the reading. B. Reject it | A: the advance check reads only the paths and the `content_sha256` list of the memory store, never content. No principle edit. The spec states the reading | Lei | The check reads no output content |
