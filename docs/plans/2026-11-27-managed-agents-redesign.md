@@ -60,6 +60,12 @@ citations use the short names `overview`, `core`, `environments`, `events`, `mem
 | manifest | `~/.cc-session-scribe/<project-id>/manifest`: one line for each file that the framework uploaded or downloaded, with its path, size, hash and cloud file ID (section 5.7) |
 | part file | An upload that holds only the new bytes of a transcript, from one byte offset to the end of the file (section 5.7) |
 | project-ID placeholder | The token in the `name` and the `metadata` of each cloud `agent.md` that the export step replaces with the project ID of the job pair (section 5.4) |
+| progress file | `/mnt/session/outputs/.cursor`: the record of the agent of how far it processed each transcript. The framework sets its format and never reads its content (section 5.19) |
+| dispatch mark | The local record of the hook of where it last dispatched a `(cc-session, job)` pair. The cadence gate uses it. It is not a processed cursor (section 5.8) |
+| monthly ledger | `~/.cc-session-scribe/ledger`: the estimated list cost of the current month, over all job sessions (section 5.15) |
+| monthly cap | The monthly spend limit in the global config, default $150. At the cap, the framework sends no new work (section 5.15) |
+| redaction | The replacement of secret-like strings in transcript text with `[REDACTED]` before an upload (section 5.7) |
+| template version | The version number that each template carries, and that each copied job records in its `template` key (section 5.4) |
 
 ## 1. Intent and why
 
@@ -104,6 +110,10 @@ each project gets its own copy of each job from a template.
 14. The sync moves only changes, in both directions. The sender uploads only new or changed local
     files, and the waiter downloads only new or changed cloud output (Lei's decision,
     sections 4.16 and 5.7).
+15. A monthly cap limits the estimated spend of all job sessions together (Lei's decision,
+    section 5.15).
+16. The agent keeps its own processed cursor in the cloud. A failed turn loses no content, because
+    the next turn continues from that cursor (Lei's decision, section 5.19).
 
 ### Non-goals
 
@@ -116,6 +126,12 @@ each project gets its own copy of each job from a template.
 - A framework step that removes old artifacts. The old system was cleared on 2026-11-27, outside
   the framework (Lei's decision, section 9.4).
 - A change to the analysis of any job. The example templates keep their workflows.
+- A free-form request path from the user to a job session. The on-demand command only starts one
+  of the two pipelines early (Lei's decision, section 7, item 2).
+- A check of the git history for deny-listed paths. The bundle uploads as it is (Lei's decision,
+  section 5.7).
+- A rule, a check or a README warning about the content of a job file, or about whether the user
+  publishes it (Lei's decision, section 5.2).
 
 ### Anti-goals
 
@@ -185,8 +201,9 @@ The design must never do these things:
 - The test VM runs Linux (Ubuntu 24.04, aarch64). The glue must also run there. Section 9 lists the
   platform items.
 - The `Stop` hook returns in less than 100 ms.
-- This repository is public. No document or committed file holds an agent ID, a session ID, a
-  workspace ID or a key.
+- This framework repository is public. No document or committed file of it holds an agent ID, a
+  session ID, a workspace ID or a key. This rule covers the framework repository only. It sets
+  nothing for the job files of a user project (section 5.2).
 - The API key has no workspace scope. Each `ant` call must send the workspace ID from the local
   config of the user (TV-13).
 
@@ -208,7 +225,12 @@ the queue block of reason 2.
 
 Picked: copy (Lei's decision, option A). Reason 3 asks for per-project requirements, and a copy lets
 each project change any part of the job. Cost: a fix to a template does not reach the copies.
-Section 8.1 holds this as an open question.
+
+Template drift (Lei's decision). Each template carries a version number. Each copied job records
+its source template and version, for example `template: daily-journal@v3`. `job-verify` compares
+that version with the current template version. When the template is newer, `job-verify` reminds
+the user and reports the changes of the template between the two versions. `job-verify` only
+reminds. It never merges a template change into a copy (section 5.4).
 
 ### 4.3 Session grain
 
@@ -281,8 +303,18 @@ model that fits its cost. The session still belongs to one job.
 - The lead agent is a router. It reads the phase in the message header and sends each task to the
   helper that its prompt names, with `send_to_agent` (`multiagent`). It does no job work itself.
 - Each helper has its own `model`, `system` and `tools`.
-- The model of each role is in its own `agent.md`. The template default models are open
-  (section 8.1, question 11).
+- The model of each role is in its own `agent.md`. The template default models (Lei's decision):
+
+  | Role | Template default model |
+  |---|---|
+  | lead | Claude Haiku 5.5, `claude-haiku-5-5` |
+  | scribe helper | Claude Sonnet 5.5, `claude-sonnet-5-5` |
+  | dream helper | Claude Opus 5.5, `claude-opus-5-5` |
+  | insight-observer reviewer | Claude Sonnet 5.5, `claude-sonnet-5-5` |
+
+  A user can change each model in the copy of the job. The verification spike checks that a Haiku
+  lead routes reliably (TV-38). When it does not, the template lead becomes Claude Sonnet 5.5
+  (Lei's decision).
 - Section 4.13 extends option B from two fixed helpers to a roster that the job defines.
 
 ### 4.9 Cutover
@@ -304,9 +336,11 @@ next to the new system (Lei's decision, section 9.4).
 | A. Only a manual command, `cc-session-scribe apply` | Each apply has a yes of the user | The user must remember to run it after each edit. Until then, the background processes skip the job |
 | B. An apply gate in the `Stop` hook | A committed edit of a known job applies with no user step. A new job asks the user one time | The hook does one more check on each turn. It must stay below 100 ms |
 
-Picked: B (Lei's decision). The gate reads only the committed job files, so an edit that the user
-did not commit never reaches the cloud. The declared skills are the one exception: the gate reads
-them from the disk (Lei's decision, section 5.17). Background processes other than the apply gate
+Picked: B (Lei's decision). When a repository tracks the job files, the gate reads only their
+committed version, so an edit that the user did not commit never reaches the cloud. The declared
+skills are an exception: the gate reads them from the disk (Lei's decision, section 5.17). When no
+repository tracks the job files, the gate reads them from the disk, and each change takes the ask
+path (Lei's decision, option A, section 5.17). Background processes other than the apply gate
 never run `ant apply` (coordinator's call, kept).
 
 ### 4.11 Global jobs: render copy or `~/.claude` as a project
@@ -412,19 +446,23 @@ Picked: A (Lei's decision). B is rejected:
 
 ```
 Claude Code session (project P, any worktree)
-  Stop hook ─► hook.sh: apply gate, cadence gate, cut segment, advance cursor, fork sender, exit
+  Stop hook ─► hook.sh: apply gate, cadence gate, set dispatch mark, fork sender, exit
                  apply gate ─► all hashes equal: no action
-                            ├► changed known job: fork background ant apply ─► update assets ─► mark rotation
-                            └► new job: return a message ─► Claude shows the plan ─► user yes ─► apply command
-                 sender ─► write sync list ─► upload changes (part files) ─► add resources ─► send user.message ─► fork waiter
+                            ├► changed known job, committed source: fork background ant apply ─► update assets ─► mark rotation
+                            └► new job, or a change with no tracking repo: return a message ─► Claude shows the plan ─► user yes ─► apply command
+                 sender ─► check cap and pause ─► write sync list ─► redact ─► upload changes (part files) ─► add resources
+                           ─► send user.message ("new files are synced. Continue from your cursor.") ─► fork waiter
                                                                          │
                                        Managed Agents job session (P × job) queues and runs
                                          lead agent (router) ─► the helper threads of the job
                                                                 (for example scribe, dream, reviewer)
+                                         the agent updates /mnt/session/outputs/.cursor
                                                                          │
-                 waiter ─► wait for idle ─► read sentinel ─► download new or changed outputs ─► write-back ─► progress
+                 waiter ─► wait for idle ─► read sentinel and progress report ─► add cost to ledger
+                           ─► download new or changed outputs ─► write-back
 scheduler (dream schedule) ─► dream-trigger.sh ─► send dream user.message to the same job session
-scheduler (every 10 min)   ─► sweep.sh ─► collect what no waiter collected
+scheduler (every 10 min)   ─► sweep.sh ─► collect what no waiter collected. On the 1st: reset paused budgets
+user or local subagent     ─► cc-session-scribe send <job> scribe|dream ["<note>"] ─► the same sender, early
 ```
 
 The scheduler is launchd on macOS, and cron or a systemd timer on the Linux VM. One framework
@@ -458,10 +496,20 @@ global job has the same files under `~/.claude/agents/<job>.md` and
 `~/.claude/cc-session-scribe/agents/<job>/`, committed in the `~/.claude` repository. The
 framework applies them as the job files of the `~/.claude` project (section 5.4).
 
-The job files must be committed. The apply gate reads only the committed version (section 5.17).
-In the setup of Lei, each `<repo>/.claude/` is a worktree of the dot-claude repository, for example
-on the branch `project/<name>`. Then the repository that tracks the job files of a project is that
-worktree, not `<repo>`.
+The apply gate finds the repository that tracks the job files with a `git` command in
+`<repo>/.claude/cc-session-scribe/` (Lei's decision, option A, section 5.17):
+
+- In the setup of Lei, each `<repo>/.claude/` is a worktree of the dot-claude repository, for
+  example on the branch `project/<name>`. Then the repository that tracks the job files of a
+  project is that worktree, not `<repo>`.
+- For other users, the repository that tracks the job files is usually the project repository.
+- When a repository tracks the job files, the apply gate reads only their committed version.
+- When no repository tracks the job files, the apply gate reads them from the disk, and each
+  change of them takes the ask path.
+
+What a user writes in a job file, and whether the user publishes it, is the business of the user
+(Lei's decision). The framework sets no rule, no check and no README warning for it. A job file can
+hold an ID, a key or a token. `job-verify` does not scan the job files for them.
 
 Template mapping (each current example to the new files):
 
@@ -498,20 +546,29 @@ Local state (never committed):
 ~/.cc-session-scribe/
   log
   locks/
+  config                                # global config, user-editable: monthly-cap-usd (default 150) (section 5.15)
+  ledger                                # TSV: month  total-list-cost  (section 5.15)
   projects                              # TSV: project-id  main-root  last-seen
   <project-id>/
     claude-lock.json                    # ant apply --lock-file: agent, environment and skill IDs
-    assets                              # TSV: job  agent-id  version  hash  state  (section 5.17)
-    sessions                            # TSV: job  session-id  agent-versions  created  state  resources  threads
+    assets                              # TSV: job  agent-id  version  hash  state  source  (section 5.17)
+    sessions                            # TSV: job  session-id  agent-versions  created  state  resources  threads  last-cost  last-progress
     sync-list                           # one line for each directory of the project under ~/.claude/projects/ (section 5.7)
     manifest                            # TSV: direction  path  size  hash  file-id  (section 5.7)
     resources                           # TSV: session-id  file-id  mount-path
-    cursors                             # TSV: cc-session  job  cursor  last-run
+    dispatch                            # TSV: cc-session  job  dispatch-mark  last-run  (the cadence gate only, section 5.8)
     units                               # TSV: job  last_wrote_ts
     watermarks                          # TSV: job  committed_through  last_run  status
     events                              # TSV: job  last-collected-event-id
+    progress/<job>/.cursor              # byte copy of the progress file of the job session (section 5.19)
     pending/<job>/                      # local mirror of pending notes
 ```
+
+The `state` column of `sessions` takes the values `live`, `paused` and `rotated`. `paused` marks a
+session at its budget (section 5.15).
+
+The framework keeps no processed cursor locally (Lei's decision, section 5.19). The `dispatch` file
+holds only the dispatch mark of the cadence gate.
 
 The lock file lives outside the repository because it holds the own agent IDs of the user, and
 this repository is public (Lei's decision). A lost lock file makes `ant apply` create duplicate
@@ -572,6 +629,14 @@ decision):
   So one set of job files gives a correct name in the main repository and in each worktree. Each
   job pair is its own cloud agent (Lei's decision), and the `metadata` match of the orphan report
   sees each job pair apart (section 5.17).
+- **Template version** (Lei's decision, section 4.2). Each template carries a version number and a
+  record of its changes for each version. The install writes the `template` key into the local job
+  file, for example `template: daily-journal@v3`. `job-verify` reads the `template` key and the
+  current template version:
+  1. When the versions are equal, `job-verify` reports nothing.
+  2. When the template is newer, `job-verify` reminds the user. The reminder holds the changes of
+     the template between the two versions.
+  3. `job-verify` never merges a template change into the copy.
 - **`~/.claude` is a project** (Lei's decision). `~/.claude` is a git repository (dot-claude).
   A job installed in `~/.claude` is a job of the `~/.claude` project. It has one agent, one
   session and one lock file, with the same rules as each other project.
@@ -596,10 +661,11 @@ decision):
   2. A project disables a global job with a line in `.claude/cc-session-scribe/disabled-jobs`
      (Lei's decision).
   3. `job-verify` reports a warning for each job name that both parts hold.
-- Dispatch must be idempotent (coordinator's call). A hook that runs two times sends each
-  (session segment, job) one time only. The cursor gives this property: the second hook finds the
-  cursor at the segment end and has nothing to send. A plugin that is enabled at two scopes likely
-  loads one time (TV-1).
+- Dispatch must be idempotent (coordinator's call). A hook that runs two times sends no second
+  message for the same content. The manifest gives this property: the second sender finds no new
+  or changed file and sends no message (section 5.8). A second message would also do no harm,
+  because the agent continues from its own progress file (section 5.19). A plugin that is enabled
+  at two scopes likely loads one time (TV-1).
 
 ### 5.5 Config keys
 
@@ -622,14 +688,38 @@ Local job file frontmatter (`<repo>/.claude/agents/<job>.md`):
 | `allow-bash` | removed | The cloud sandbox has its own `bash`. Section 5.14 gives the new opt-ins |
 | `dirs` | removed | `sync` and `write-back` replace it |
 | `worktrees` | new | `merge` (default) or `separate` (section 5.3) |
+| `template` | new | The source template and its version, for example `daily-journal@v3`. The install writes it (section 5.4) |
 | `scope` | removed | The project that holds the job file sets the scope. A job in `~/.claude` is a global job (section 5.4) |
 
 The local subagent body tells it to run one framework command and report the result:
-`cc-session-scribe send <job> "<request>"`. How the subagent finds that command is TV-16.
+`cc-session-scribe send <job> scribe|dream ["<note>"]`. The command only starts one of the two
+pipelines early (Lei's decision, option A, section 7, item 2). How the subagent finds that
+command is TV-16.
+
+**The on-demand command** (Lei's decision, option A):
+
+- `cc-session-scribe send <job> scribe` runs the scribe sender of section 5.8 at once.
+- `cc-session-scribe send <job> dream` runs the dream trigger of section 5.9 at once, for that
+  job only.
+- The optional note goes into the header of that message, as one field. The phase passes it to its
+  helpers as the lead prompt says.
+- The command skips only the time gate: `scribe-cadence` or `dream-schedule`. Each other check
+  applies: the managed-asset check, the monthly cap and the budget pause (sections 5.6 and 5.15).
+- Proposal for Lei: an on-demand dream also skips the check that the job pair is dirty
+  (section 5.9, step 2), because the user asks for the turn.
+- The command accepts no other phase and no free-form request (Lei's decision).
 
 Cloud `agent.md` frontmatter holds only Managed Agents fields: `name`, `description`, `model`,
-`tools` (`agent_toolset_20260401` with its `permission_policy`, and `web_search` and `web_fetch`
-off) and `metadata`. The `name` and the `metadata` hold the project-ID placeholder (section 5.4).
+`tools` and `metadata`. The `name` and the `metadata` hold the project-ID placeholder (section 5.4).
+
+**Tools and permission policy** (Lei's decision):
+
+- In the templates, the agent toolset `agent_toolset_20260401` has `permission_policy:
+  always_allow`.
+- `web_search` and `web_fetch` are off by default. A job turns them on by a declaration in the
+  `tools` field of its cloud `agent.md`. `job-verify` flags that opt-in (section 5.14).
+- Reason: the cloud container is isolated. The only step that affects the Mac is the write-back,
+  and the framework runs it as the job declares (section 5.11).
 The lead `agent.md` also holds the `multiagent` block. A helper `agent.md`
 never holds `multiagent`, because a roster agent with its own `multiagent` fails the create
 (`multiagent`). The user file holds no `skills` field. The framework writes it into the exported
@@ -670,20 +760,26 @@ The bodies:
   that the session does not reach 25 child threads (TV-24). Put the task, the mount paths and the
   output paths in each task, because a helper sees none of the conversation of the lead
   (`multiagent`). End the final message with the sentinel line of the last helper call, unchanged.
-- **Each helper.** The job workflow of its role, with cloud paths.
+- **Each helper.** The job workflow of its role, with cloud paths. The scribe helper of each
+  template also updates the progress file and reports its progress, as section 5.19 says.
 
 ### 5.6 Session lifecycle
 
 0. **Check.** Before each create and each send, the sender reads the managed-asset list. When an
    apply of the job pair runs, the sender waits for its lock (section 5.17). When the list has no
    `applied` line for the job, the sender skips the job and writes the reason to the log. The sender
-   never runs `ant apply` (coordinator's call).
+   never runs `ant apply` (coordinator's call). The sender also reads the monthly ledger and the
+   `state` of the session. At the monthly cap, or for a `paused` session, the sender uploads nothing
+   and sends nothing (section 5.15).
 1. **Create.** The sender creates the job session when the `sessions` file holds no live session
    for the job pair. The create call names the lead agent ID from the managed-asset list and the
    environment ID from the lock file. It also sets a budget from `session-budget-usd`, the
    resources of section 5.7 and the title `<project-id>/<job>`. The roster comes from the config
    of the lead, so the create call needs nothing for the helpers (`multiagent`).
-2. **Reuse.** Each later scribe message and dream message goes to the same session.
+   On a new session, the sender also uploads the local copy of the progress file (section 5.19).
+2. **Reuse.** Each later scribe message and dream message goes to the same session. A `paused`
+   session stays the session of the job pair. After the budget reset, the same session continues
+   (section 5.15).
 3. **Rotate.** The framework creates a new session and stops the use of the old one in these cases:
    - A compaction is due and no client trigger for compaction exists (section 5.13).
    - The resource count of the session nears 999. Each part file counts as one resource
@@ -714,7 +810,7 @@ The sender uploads these inputs (Lei's decision):
    uses the main repository root (Lei's decision).
 2. **The Claude Code data of the project**: each directory of the sync list, as a whole
    (Lei's decision). That is the transcripts, the memory and each other file of the directory,
-   minus the deny list.
+   minus the deny list. The transcript text goes up after the redaction (see below).
    - For a global job, the sync covers the transcript of each observed Claude Code session, from
      the project of that session (Lei's decision). The bundle is the bundle of `~/.claude`.
 3. **Each extra path in `sync`**, and nothing else.
@@ -735,7 +831,7 @@ for each file that the framework uploaded or downloaded. A part file gets its ow
 |---|---|
 | `direction` | `up` for an upload (local → cloud), `down` for a download (cloud → local) |
 | `path` | The local path of an upload, or the output path of a download. A part file has its offset in its name |
-| `size` | The byte count of the uploaded or downloaded file |
+| `size` | The byte count of the uploaded or downloaded file. For a transcript part, the byte count of the local byte range, before the redaction |
 | `hash` | The hash of the file. For a part file, the hash of the transcript from byte 0 to the end of the part, so that the sender can check the uploaded prefix |
 | `file-id` | The cloud file ID |
 
@@ -791,10 +887,28 @@ per the Safety principle). The base list is `.env*`, `*.pem`, `*.key`, `credenti
 and `*.p12`. A job can add patterns, but it cannot remove one.
 
 - For a file, the sender leaves out each path that matches.
-- For a bundle, a path filter is not possible. The sender lists each path in the reachable
-  history (`git log --all --name-only --format=`). When one path matches, the sender refuses the
-  bundle and writes the reason to the log. Section 8.1, question 5, holds this.
-- The deny list matches paths only. It does not find a secret inside a transcript line.
+- For a bundle, the framework does not check the git history (Lei's decision). The bundle uploads
+  as it is. Consequence: a sensitive file that a commit ever held goes to the cloud inside the
+  bundle.
+- The deny list matches paths only. The redaction below handles the text inside a transcript.
+
+**The redaction** (Lei's decision). Before an upload, the sender scans the transcript text with a
+fixed rule list. It replaces each secret-like string with `[REDACTED]`.
+
+- The rule list holds patterns such as these:
+  - the prefix `sk-ant-`
+  - the prefixes `ghp_` and `github_pat_`
+  - the prefix `AKIA`
+  - a `-----BEGIN ... PRIVATE KEY-----` block
+- The sender only redacts. It never refuses an upload because of a match.
+- The framework maintains the rule list. A job cannot turn the redaction off (Lei's decision, per
+  the Safety principle).
+- The scan covers the transcripts, the part files included. The other files of the sync list go
+  up as they are, minus the deny list.
+- Caveat: fixed rules miss some secrets, and they can redact normal text.
+- A redacted part can have a different size from the local byte range. The name of a part keeps
+  the local offset, and the manifest keeps the size and the hash of the local bytes. So the rewrite
+  check of the next sync stays correct.
 
 ### 5.8 Flow of a scribe turn
 
@@ -804,23 +918,31 @@ and `*.p12`. A job can add patterns, but it cannot remove one.
 3. `hook.sh` runs the apply gate for each job (section 5.17). When all hashes are equal, the gate
    does nothing more. A changed known job gets a background apply. A new job makes the hook return
    a message to Claude, and that job sends nothing on this turn.
-4. For each job, `hook.sh` applies the `scribe-cadence` gate on the `(cc-session, job)` cursor. A
-   skip runs nothing.
-5. For each due job, under the `mkdir` lock of the pair, `hook.sh` cuts the segment `[a, b]` and
-   advances the cursor to `b` at dispatch. The cursor stays lossy by design.
+4. For each job, `hook.sh` applies the `scribe-cadence` gate on the dispatch mark of the
+   `(cc-session, job)` pair in `dispatch`. A skip runs nothing.
+5. For each due job, under the `mkdir` lock of the pair, `hook.sh` sets the dispatch mark to the
+   current end of the transcript. The dispatch mark only counts the turns for the cadence gate. It
+   records no processed position (section 5.19).
 6. `hook.sh` forks one sender for each due job and exits 0. In the ask case of step 3, its output
    holds the apply message (TV-27).
-7. The sender checks the managed-asset list, then creates or reuses the job session (section 5.6).
-8. The sender writes the sync list again, compares the synced files with the manifest and uploads
-   only the changes: part files for new transcript bytes, and whole files for other changed files.
-   It adds each file that the session does not hold yet as a resource (section 5.7, TV-4).
-9. The sender sends one `user.message`. Its header holds the phase `scribe`, the Claude Code session
-   ID, the segment bounds, the new mount paths, the date and `now`. All volatile content stays in
-   this message.
+7. The sender checks the managed-asset list, the monthly cap and the session state, then creates or
+   reuses the job session (sections 5.6 and 5.15).
+8. The sender writes the sync list again, compares the synced files with the manifest, redacts the
+   transcript text and uploads only the changes: part files for new transcript bytes, and whole
+   files for other changed files. It adds each file that the session does not hold yet as a
+   resource (section 5.7, TV-4). When no file is new or changed, the sender sends no message and
+   exits.
+9. The sender sends one `user.message`. Its text says: new files are synced, continue from your
+   cursor. Its header holds the phase `scribe`, the triggering Claude Code session ID, the new mount
+   paths, the date and `now`. All volatile content stays in this message.
 10. The lead agent sends the task to the helper that its prompt names for a scribe message. In the
-    templates, that is the scribe helper. The helper writes its notes, and the lead ends its final
+    templates, that is the scribe helper. The helper reads from its progress file, writes its notes,
+    updates the progress file and reports its progress (section 5.19). The lead ends its final
     message with the sentinel line of the helper (section 5.5).
 11. The sender runs a waiter for the job pair when no waiter for that pair runs, and exits.
+
+A failed turn needs no special handling (Lei's decision). The progress file does not advance, so the
+next turn processes the same content again, together with the new content.
 
 Several Claude Code sessions of one project send to the same job session. The server queues the
 messages and processes them in order (`core`, `events`). No local lock blocks a later turn, so the
@@ -833,12 +955,16 @@ messages and processes them in order (`core`, `events`). No local lock blocks a 
 2. For each project in `projects`, and each effective job with a due `dream-schedule`, the trigger
    reads `units` and `watermarks`. The job pair is due when `last_wrote_ts` exceeds
    `committed_through`.
-3. The trigger runs the same check of the managed-asset list as the sender (section 5.6, step 0).
-   On a failed check, it skips the job pair, writes the reason to the log and reports a warning.
-   The trigger never runs `ant apply`. The next `Stop` hook in the project runs the apply gate.
-4. When the job session is new, the sender uploads the local pending notes of the job (section 5.12).
+3. The trigger runs the same checks as the sender (section 5.6, step 0): the managed-asset list,
+   the monthly cap and the session state. On a failed check of the managed-asset list, it skips the
+   job pair, writes the reason to the log and reports a warning. At the cap, or for a `paused`
+   session, it skips the job pair, and a later cycle sends the dream message (section 5.15). The
+   trigger never runs `ant apply`. The next `Stop` hook in the project runs the apply gate.
+4. When the job session is new, the sender uploads the local pending notes and the local copy of
+   the progress file of the job (sections 5.12 and 5.19).
 5. The sender sends one dream `user.message`. Its header holds the phase `dream`, `since_epoch`
-   (the watermark) and the list of pending note paths.
+   (the watermark), the list of pending note paths and, for an on-demand dream, the note of the
+   user (section 5.5).
 6. The lead agent runs the dream chain that its prompt sets, and relays the sentinel line of the
    last helper call. In daily-journal and doc-updater, the chain is the dream helper only.
    insight-observer adds the reviewer (see below).
@@ -875,23 +1001,31 @@ The waiter is bash plus `ant`. It is never a `claude` process (Lei's decision, o
 2. Open the event stream, then read the event list, and merge the two by event ID (`events`).
 3. On a tool call that waits for confirmation (`requires_action`), send a deny
    `user.tool_confirmation`. No human answers in unattended use. A call of a helper thread is
-   cross-posted to the primary thread. The deny names only its `tool_use_id` (`multiagent`).
+   cross-posted to the primary thread. The deny names only its `tool_use_id` (`multiagent`). The
+   templates use `always_allow` (section 5.5), so this step is a safety net for a job that sets a
+   different policy (TV-20).
 4. On `session.status_idle` with `end_turn`:
    1. Read the event list. Each `user.message` with a set `processed_at` is processed.
    2. Read the last `agent.message` of the primary thread (the lead), and match the sentinel on its
       last line: `SCRIBE_RESULT: wrote|noop` or `DREAM_RESULT: wrote|noop`. The lead relays the
-      sentinel of the helper. Whether the relay is reliable is TV-26.
-   3. List the outputs with `ant beta:files list --scope-id <session-id> --beta managed-agents-2026-04-01`.
+      sentinel of the helper. Whether the relay is reliable is TV-26. A scribe sentinel also holds
+      the progress report of the agent, and the waiter runs the advance check of section 5.19.
+   3. Read the session-level `usage.list_cost`, and add its growth since the `last-cost` of the
+      session in `sessions` to the monthly ledger (section 5.15).
+   4. List the outputs with `ant beta:files list --scope-id <session-id> --beta managed-agents-2026-04-01`.
       Retry one or two times, because the list can lag 1 to 3 seconds (`environments`).
-   4. Compare the list with the `down` lines of the manifest (Lei's decision). A file is new or
+   5. Compare the list with the `down` lines of the manifest (Lei's decision). A file is new or
       changed when the manifest holds no `down` line with its path, its file ID and its size
       (TV-10). Download only the new or changed files.
-   5. Write each downloaded file back as the declarations of the job say (section 5.11), and
+   6. Write each downloaded file back as the declarations of the job say (section 5.11), and
       mirror the pending notes (section 5.12). Write one `down` line to the manifest for each
       downloaded file.
-   6. Update `events`, and touch `units` on a scribe `wrote`.
-5. On `budget_reached`, write the class `over-budget` to the log and exit. Only a budget change of
-   the user resumes the session (`core`).
+   7. Update `events`, `last-cost` and `last-progress`, and touch `units` on a scribe `wrote`.
+   8. Write the progress file to the local copy `progress/<job>/.cursor`, as a byte copy
+      (section 5.19).
+5. On `budget_reached`, write the class `over-budget` to the log, set the `state` of the session to
+   `paused` and exit. A budget change resumes the session (`core`). The budget reset of
+   section 5.15 makes that change.
 6. On `session.error` or `terminated`, write the class `genuine-error` and mark the session for
    rotation.
 7. Before exit, read the event list one more time. When a `user.message` has no `processed_at`,
@@ -900,12 +1034,13 @@ The waiter is bash plus `ant`. It is never a `claude` process (Lei's decision, o
    clocks). At the hard cap, send `user.interrupt` and write the class `hang` or `over-budget`.
 
 The server can process queued messages as one turn (`events`). So one sentinel can cover several
-scribe messages (TV-12). The waiter keys progress on the processed event IDs, not on a count of
-sentinels.
+scribe messages (TV-12). The waiter keys its collection on the processed event IDs, not on a count
+of sentinels.
 
 The sweep runs from the scheduler every 10 minutes (Lei's decision, option C). For each job pair
 with no live waiter, it runs steps 2 to 7 one time. It collects what a waiter missed because of
-sleep or a kill.
+sleep or a kill. On its first run in a new month, the sweep also runs the budget reset of
+section 5.15.
 
 The CLI example of the event stream uses the bash 4 form `exec {fd}<`. The glue needs a bash 3.2
 form, for example a named pipe (TV-14).
@@ -964,9 +1099,17 @@ No memory store holds the scribe notes (Lei's decision, section 4.4).
 
 Whether the file list holds a note that the agent removed is TV-10.
 
-Output opacity: the framework now moves job output bytes. It copies, mirrors and uploads them
-again. It does not parse them and does not set their format. The `pending/` convention does name a
-location for the output. Section 7 puts the judgment to Lei.
+Output opacity (Lei's decision, section 7, item 9): the framework copies, mirrors and uploads job
+output bytes to locations that the job declares, and it makes no judgment on them. That complies
+with the principle. The `pending/` locations do not comply, because the framework chooses them: the
+cloud path `/mnt/session/outputs/pending/` and the local mirror
+`~/.cc-session-scribe/<project-id>/pending/<job>/`. The structural audit decides one of two
+results (section 8.1):
+
+- The job declares the pending locations.
+- The design removes the pending mirror, when the audit shows that it is not necessary.
+
+Until the audit, this section keeps the current flow as a placeholder of the design.
 
 ### 5.13 Compaction
 
@@ -998,13 +1141,17 @@ The envelope moves from the `claude` flags to the Managed Agents settings (Lei's
 |---|---|
 | `--disallowed-tools Bash` | `bash` runs inside the cloud container, which is the boundary |
 | `--add-dir` write scope | The cloud writes only in its container. The waiter writes only to declared paths |
-| `--permission-mode acceptEdits` | `permission_policy` on the toolset. The waiter denies each ask |
-| No network rule | `limited` networking with no `allowed_hosts`. `web_search` and `web_fetch` off |
+| `--permission-mode acceptEdits` | `permission_policy: always_allow` on the agent toolset in the templates (Lei's decision, section 5.5). The waiter denies each ask that a different policy causes |
+| No network rule | `limited` networking with no `allowed_hosts`. `web_search` and `web_fetch` off by default |
 | `allow-bash` opt-in | Opt-ins: an `allowed_hosts` entry, web tools on, a `sync` path, a `write-back` target |
-| No upload rule | The deny list, which no job can lift |
+| No upload rule | The deny list and the redaction of transcript text. No job can lift either of them (section 5.7) |
 
 `job-verify` reads the local job file and the cloud job dir. It flags each opt-in loudly, and it
-rejects a job that removes a deny-list pattern.
+rejects a job that removes a deny-list pattern or turns the redaction off.
+
+`always_allow` is safe enough here (Lei's decision): the cloud container is isolated, and the
+write-back is the only step that affects the Mac. The framework runs the write-back as the job
+declares, in its own glue (section 5.11).
 
 The data now leaves the Mac. The repository, all transcripts and the memory of the project go to
 Anthropic (Lei's decision). Section 7 lists this under the scope test.
@@ -1014,14 +1161,14 @@ Anthropic (Lei's decision). Section 7 lists this under the scope test.
 - Each job session carries a budget from `session-budget-usd` (Lei's decision). The budget is
   create-only (`core`), so the sender sets it on each new session.
 - The budget caps one session only. A rotation creates a new session with a new budget, so the
-  budget does not cap the monthly spend. Section 8.1, question 3, holds this.
+  budget does not cap the monthly spend. The monthly cap below covers the total.
 - A budget cannot cover a model with no list price. A budgeted create for such a model gets a 400
   (`core`).
-- **Model for each role** (Lei's decision, option B). Scribe turns run often, so the scribe helper
-  can use a smaller, cheaper model. Dream turns run rarely, so the dream helper can use a larger
-  model. The lead only routes, so it can use a small model. Each other helper, for example the
-  reviewer, has its own model too. The exact template defaults are open (section 8.1,
-  question 11).
+- **Model for each role** (Lei's decision, option B). Scribe turns run often, and dream turns run
+  rarely. The lead only routes, so it uses a small model. Each other helper, for example the
+  reviewer, has its own model too. The template defaults are Claude Haiku 5.5 for the lead, Claude
+  Sonnet 5.5 for the scribe helper and the reviewer, and Claude Opus 5.5 for the dream helper
+  (Lei's decision, section 4.8).
 - Each thread costs the rates of its own model (`multiagent`). The session budget is one shared cap
   across the lead and the helpers, not a cap for each thread. The session-level `usage.list_cost`
   is the total. The thread figures do not add up to it, because the session figure also holds the
@@ -1038,24 +1185,64 @@ Anthropic (Lei's decision). Section 7 lists this under the scope test.
   test runner adds the `usage.list_cost` of each finished test session, and it starts no test
   session when the rest is too small (section 9.2).
 
+**The monthly cap** (Lei's decision):
+
+1. The framework keeps a local monthly ledger in `~/.cc-session-scribe/ledger`.
+2. When a session turn ends, the waiter adds the reported list cost of the turn to the month total.
+   The session-level `usage.list_cost` is a total for the session (`multiagent`). So the waiter
+   adds only its growth since the `last-cost` of the session, and each turn counts one time
+   (TV-35).
+3. The global config `~/.cc-session-scribe/config` holds the monthly cap, `monthly-cap-usd`, with
+   the default 150. The user can edit it.
+4. At the cap, the framework sends no new work. The sender, the dream trigger and the on-demand
+   command skip each job pair. Each of them writes the reason to the log and reports a warning.
+5. A new month starts a new total. The work resumes automatically, with no user step.
+6. Caveats:
+   - The list cost is an estimate. It is not the exact bill.
+   - While the framework is at the cap, it observes no session.
+
+**At a budget** (Lei's decision). A session at its budget, or any session while the framework is at
+the monthly cap, counts as a dead session:
+
+1. The sync stops for that job, as if no new message came. The sender uploads nothing and sends
+   nothing for it.
+2. A send that fails does not count as progress. The progress file does not advance (section 5.19).
+3. When quota is available again, the next trigger takes all content that the agent did not
+   process, and the agent processes it together.
+
+**The budget reset** (Lei's decision, option B). The single-session budget pauses a job until the
+next month:
+
+1. At `budget_reached`, the waiter sets the `state` of the session to `paused` (section 5.10).
+2. On the 1st of each month, the framework resets the budget of each `paused` session. The sweep
+   runs this step on its first run in the new month (section 5.10).
+3. A budget change resumes the session (`core`). The waiter sets the `state` to `live` again.
+4. The same session continues. No rotation occurs.
+
+A session budget counts the whole spend of the session. So the reset likely sets the new cap to the
+current `usage.list_cost` of the session plus `session-budget-usd` (TV-36).
+
 ### 5.16 Failure recovery
 
 | Failure | Recovery |
 |---|---|
 | The waiter dies (sleep, kill) | The sweep collects the result |
-| The sender fails before the send | The segment is lost. The cursor stays lossy by design |
-| A part upload fails | The sender writes no manifest line for the part and sends no message for that turn. The segment is lost, as in the row above. The next sync uploads the same byte range again, from the uploaded size in the manifest |
+| The sender fails before the send | No content is lost. The progress file does not advance, so the next send continues from it (Lei's decision, section 5.19) |
+| A part upload fails | The sender writes no manifest line for the part and sends no message for that turn. The next sync uploads the same byte range again, from the uploaded size in the manifest. The next turn processes it, because the progress file did not advance |
 | A transcript is rewritten, not appended | The rewrite check finds a size shrink or a hash mismatch of the uploaded prefix (coordinator's call, section 5.7). The sender uploads the whole transcript again as a new base and writes the reason to the log |
 | The manifest is lost | Each file counts as new. The sender uploads each file whole, and each transcript as a new base. The agent uses only the newest base, so it reads no byte two times |
 | A download fails | The manifest holds no `down` line for the file. The next waiter or sweep finds the file again as new and downloads it |
 | The part files near 999 resources | The framework rotates the session (section 5.6) |
-| The send gets a 400 at the budget | The segment is lost. The log holds `over-budget` |
-| The session terminates | The next sender rotates the session and uploads the pending notes again |
-| The container is recycled | The agent clones the bundle again from `/mnt/session/uploads/`, and joins the transcript parts again. The sender uploads the pending notes again (TV-7) |
+| The session reaches its budget | The waiter sets the session to `paused`. The sync stops for the job. A send that fails does not count as progress. The budget reset on the 1st of the month resumes the same session, and the next trigger takes all content that the agent did not process (Lei's decision, section 5.15) |
+| The monthly cap is reached | The framework sends no new work and writes the reason to the log. The next month resumes the work automatically, and the next trigger takes all content that the agent did not process (Lei's decision, section 5.15) |
+| The progress report does not advance after a turn with new content | The waiter writes the reason to the log and reports a warning (section 5.19). The next turn continues from the progress file |
+| The session terminates | The next sender rotates the session and uploads the pending notes and the progress file again |
+| The container is recycled | The agent clones the bundle again from `/mnt/session/uploads/`, and joins the transcript parts again. The sender uploads the pending notes and the progress file again (TV-7) |
 | A dream turn fails | `committed_through` stays. The next cycle sends the dream message again |
 | The lock file is lost | The apply gate does no background apply for the job pair. It takes the ask path, because an apply would create duplicate agents (Lei's decision). After a yes, the orphan report lists the duplicates (section 5.17) |
 | A committed cloud file of a known job changed | The apply gate applies it in the background, updates the managed-asset list and marks the session for rotation |
-| A cloud file changed, but the user did not commit it | Nothing applies. The apply gate reads only the committed version |
+| A cloud file changed, but the user did not commit it | Nothing applies. When a repository tracks the job files, the apply gate reads only the committed version |
+| No repository tracks the job files, and a job file changed | The apply gate takes the ask path, for a new file and for an edited file. The yes of the user marks the edit as finished (Lei's decision, option A, section 5.17) |
 | A new job, or a job with no committed version | The apply gate asks the user one time, and records `asked`. The job sends nothing until an apply |
 | A local job file with no cloud job dir | The framework skips the job and writes the reason to the log. `job-verify` reports it. The apply gate never asks about it (Lei's decision, section 9.4) |
 | The user says no to the apply question | The line stays `asked`. The gate does not ask again for the same hash. The user can run `cc-session-scribe apply <job>` later |
@@ -1083,8 +1270,9 @@ job (Lei's decision):
 | `job` | The job name |
 | `agent-id` | The ID of the lead agent |
 | `version` | The applied version of the lead agent |
-| `hash` | One hash over the committed content of each cloud file of the job (the lead `agent.md`, each helper `agent.md` and `environment.yaml`), plus the current content of each file of each declared skill (section 5.18) |
+| `hash` | One hash over the content of each cloud file of the job (the lead `agent.md`, each helper `agent.md` and `environment.yaml`) from its source, plus the current content of each file of each declared skill (section 5.18) |
 | `state` | `applied`, or `asked` when the gate asked the user and no apply followed |
+| `source` | `git` when a repository tracks the job files, `disk` when no repository tracks them (see below) |
 
 The lock file keeps the IDs and the versions of the helpers, of the environment and of the declared
 skills.
@@ -1093,12 +1281,22 @@ skills.
 effective job set (Lei's decision):
 
 1. Find the cloud files of the job in the authoritative copy (section 5.3).
-2. Hash the committed version of each file, with `git show HEAD:<path>` in the repository that
-   tracks the file. Never hash the working tree of a cloud file. A file with no committed version
-   makes the job a new job.
+2. Find the source of the job files (Lei's decision, option A). Run `git` in
+   `<repo>/.claude/cc-session-scribe/` to find the repository that tracks the files. For Lei, that
+   is the dot-claude worktree on the branch `project/<name>`. For other users, it is usually the
+   project repository (section 5.2).
+   - **`git` source.** A repository holds each cloud file of the job in `HEAD`. Hash the committed
+     version of each file, with `git show HEAD:<path>`. Never hash the working tree of a cloud
+     file.
+   - **`disk` source.** No repository holds the cloud files of the job in `HEAD`. Hash the files on
+     the disk. Without git, the framework cannot tell a finished edit from a half edit. So each
+     change of a job file, new or edited, takes the ask path, and the yes of the user marks the edit
+     as finished.
+   - Proposal for Lei: the source is one value for the whole job. A job with some files in `HEAD`
+     and some files only on the disk has the `disk` source.
 3. Find each declared skill in the lookup order of section 5.18. Add the current content of each
-   of its files on the disk to the hash. This is the one exception to the committed-only rule of
-   the apply gate (Lei's decision). A skill is not job content: its current directory is the
+   of its files on the disk to the hash, for each source. Under the `git` source, this is an
+   exception to the committed-only rule of the apply gate (Lei's decision). A skill is not job content: its current directory is the
    source, not a commit. Reason: a skill that APM deploys is gitignored in dot-claude, so no commit
    holds it. For example, `~/.claude/skills/.gitignore` excludes `asd-ste100-skill`.
 4. Compare the hash with the line of the job in the managed-asset list. Then take one of three
@@ -1107,31 +1305,38 @@ effective job set (Lei's decision):
 | Case | Path |
 |---|---|
 | All hashes equal | No action. The hook does its normal work. The check stays inside the 100 ms budget of the hook (TV-28) |
-| The hash differs for a job with an `applied` line (an edit of an existing job, or a change of a declared skill) | The hook forks a background apply and continues. The apply runs `ant apply --yes`, updates the line and marks the session of the job pair for rotation (section 5.6) |
-| The job has no line, or no committed version (the first use in the project, or a new job) | The hook asks the user. It returns a message, so that Claude shows the apply plan and asks. On the yes of the user, Claude runs `cc-session-scribe apply <job>`. The hook records `asked` in the list |
+| The hash differs for a job with an `applied` line and the `git` source (an edit of an existing job, or a change of a declared skill) | The hook forks a background apply and continues. The apply runs `ant apply --yes`, updates the line and marks the session of the job pair for rotation (section 5.6) |
+| The `disk` source, and only a declared skill changed | The same background apply as the row above. The job files are the same as at the last yes of the user |
+| The job has no line (the first use in the project, or a new job), or the `disk` source with a changed job file | The hook asks the user. It returns a message, so that Claude shows the apply plan and asks. On the yes of the user, Claude runs `cc-session-scribe apply <job>`. The hook records `asked` in the list |
+
+For the `disk` source, the gate must tell a change of a job file from a change of a declared skill.
+So the managed-asset list keeps the two parts of the hash apart. The form is a builder choice
+(section 9).
 
 The ask path has three rules (Lei's decision):
 
 - The hook reads `stop_hook_active` from its input. When it is true, the hook returns no message,
   so that the ask never loops.
 - The `asked` state stops a repeat. After a "no", the gate does not ask again on each turn. A new
-  committed hash of the job asks again (Lei's decision).
-- A new job with no committed version always takes the ask path, and never the background apply.
+  hash of the job files asks again (Lei's decision).
+- A new job, and each job file change under the `disk` source, always takes the ask path, and never
+  the background apply.
 
 The exact output that makes Claude show the message and ask, for example
 `{"decision": "block", "reason": "..."}`, is to verify on the VM (TV-27).
 
 **The background apply** does these steps under the `mkdir` apply lock of the job pair:
 
-1. Export the committed version of each cloud file to a temporary directory, with
-   `git show HEAD:<path>`. So the apply never reads the working tree of a cloud file.
+1. Export each cloud file to a temporary directory from its source. For the `git` source, use
+   `git show HEAD:<path>`, so the apply never reads the working tree of a cloud file. For the
+   `disk` source, copy the files on the disk.
 2. In each exported `agent.md`, replace the project-ID placeholder in the `name` and the
    `metadata` with the project ID of the job pair (Lei's decision, section 5.4). The committed
    file keeps the placeholder.
 3. Export each declared skill, as section 5.18 says.
 4. Run `ant apply --yes` on each cloud file by name, with the lock file of the project (TV-2).
-5. Read the agent IDs and the versions from the lock file. Write the new hash, the lead ID and the
-   lead version to the managed-asset list, with the state `applied`.
+5. Read the agent IDs and the versions from the lock file. Write the new hash, the lead ID, the
+   lead version and the source to the managed-asset list, with the state `applied`.
 6. When a version of the lead or of a helper changed, mark the live session of the job pair for
    rotation (section 5.6).
 7. Remove the lock. A sender that waits on the lock then sends to the new session.
@@ -1142,7 +1347,7 @@ agents (`cli`, Lei's decision).
 
 **`cc-session-scribe apply <job>`** does these steps:
 
-1. Export the committed version of each cloud file of the authoritative copy (section 5.3), write
+1. Export each cloud file of the authoritative copy (section 5.3) from its source, write
    the project ID into the exported copy, and export each declared skill, as in steps 1 to 3 of
    the background apply.
 2. Run a dry run on each cloud file by name, with the lock file of the project (TV-2). The lead
@@ -1212,6 +1417,52 @@ skill and not the companion, the cloud agent uses the unpatched skill. `job-veri
 warning for each declared skill with a known companion that the job does not declare
 (coordinator's call).
 
+### 5.19 Progress file (the cursor in the cloud)
+
+Lei's decision. The processed cursor moves to the cloud. This reverses the local cursor of the
+earlier design, and `scribe.md` intent 11 (the cursor advances at dispatch). Section 7 lists the
+spec impact.
+
+1. The agent records its own progress in the progress file `/mnt/session/outputs/.cursor`: how
+   far it processed each transcript.
+2. The framework keeps only the upload state locally, in the manifest. It never keeps the
+   processed cursor.
+3. A scribe message says: new files are synced, continue from your cursor (section 5.8).
+4. The waiter downloads the progress file as a byte copy to `progress/<job>/.cursor`. On a new
+   session, the sender uploads that copy again (sections 5.6 and 5.10). The templates tell the
+   agent to copy it from `/mnt/session/uploads/` to `/mnt/session/outputs/.cursor` at the start of
+   the first turn.
+5. A failure needs no special handling. A turn that fails does not advance the progress file, so the
+   next turn processes the same content again, together with the new content.
+
+**Fixed format** (coordinator's call, accepted by Lei). The framework sets the format of the
+progress file, and the templates say how to update it:
+
+- One line for each transcript: the transcript path and the count of JSONL lines that the agent
+  processed.
+- A line count survives the redaction of section 5.7. A byte offset of the local file does not,
+  because a redacted part can have a different size.
+- The agent updates the file at the end of each turn, also on a `noop` turn.
+- The exact columns are a builder choice inside these rules (section 9).
+
+**The advance check** (coordinator's call, accepted by Lei):
+
+1. At the end of each scribe turn, the agent reports how far it processed. The report is one field
+   of the sentinel line, for example `SCRIBE_RESULT: wrote progress=<n>`. `<n>` is the sum of the
+   processed line counts of the progress file.
+2. The waiter compares `<n>` with the `last-progress` of the session in `sessions`.
+3. When the turn had new uploads and `<n>` did not grow, the waiter writes the reason to the log and
+   reports a warning.
+4. The waiter then writes `<n>` to `last-progress`.
+
+The check reads no job output. The sentinel is a framework contract line, not job output. The
+framework never reads or parses the content of the progress file. It only copies its bytes. The
+check is to verify (TV-37).
+
+The progress file has a location and a format that the framework sets. It is a framework contract
+file, as the sentinel is, and not job output. Proposal for Lei: accept or reject this reading in the
+structural audit (section 8.1).
+
 ## 6. Comparison: current design and new design
 
 | Dimension | Current design | New design |
@@ -1221,21 +1472,24 @@ warning for each declared skill with a known companion that the job does not dec
 | Billing | Claude subscription | API tokens plus $0.08 for each active hour, from the monthly credit |
 | Job definition location and format | `~/.claude/agents/<job>.md` or `<job>/main.md` plus role files, Claude Code agent format | Local job file in `<repo>/.claude/agents/`, plus a cloud job dir in `ant apply` format: a lead router and the helpers that the job defines (the templates: scribe and dream, plus a reviewer in insight-observer) |
 | Install scope | User scope, one job set for all projects | Project scope. `~/.claude` is also a project, and its jobs are global jobs, with project-wins rules |
-| Agent config | None. The worker reads the agent file at each spawn | The apply gate of the `Stop` hook compares the committed cloud files and the current declared skills with the managed-asset list. A known job applies in the background. A new job asks the user |
+| Agent config | None. The worker reads the agent file at each spawn | The apply gate of the `Stop` hook compares the cloud files and the current declared skills with the managed-asset list. With a tracking repository, it reads the committed files, and a known job applies in the background. With no tracking repository, it reads the disk, and each change asks the user. A new job asks the user |
+| Template drift | No templates. The examples are reference files | Each copy records its template and version. `job-verify` reminds the user of a newer template and its changes. It never merges |
 | Skills | The local worker uses the skills of the local Claude Code config | The job declares each skill by name. Each apply uploads the current skill files with the cloud agent |
 | Roles | A main agent and its role files, in the agent format of Claude Code | A lead router with a roster that the job defines. The framework knows only the scribe entry point and the dream entry point |
 | Project identity | Resolved cwd. A worktree is a separate project (3ST-15) | Encoded project root. The job key `worktrees` picks the main repository root (`merge`, the default) or the worktree root (`separate`) |
 | Session lifetime | One warm session for each Claude Code session × job. Dream is cold | One always-on session for each job pair, rotated when needed |
-| Scribe input | A diff in the prompt, capped at `SS_DIFF_CAP` | Uploaded files (bundle, the directories of the sync list, declared paths). The message names the segment |
+| Scribe input | A diff in the prompt, capped at `SS_DIFF_CAP` | Uploaded files (bundle, the directories of the sync list, declared paths). The message says that new files are synced, and the agent continues from its cursor |
+| Cursor | A local `(session, job)` cursor that advances at dispatch. A failed turn loses its segment | The progress file of the agent in the cloud outputs dir. The framework keeps only the manifest and a dispatch mark for the cadence gate. A failed turn loses no content |
+| On-demand | None | `cc-session-scribe send <job> scribe` or `cc-session-scribe send <job> dream`, with an optional note, starts one of the two pipelines early |
 | Sync | Nothing syncs. The diff goes into the prompt | Files API in both directions, with a sync list and a manifest. Upload sends only changes: new transcript bytes as part files, other files whole on a hash change. Download takes only new or changed output. No tunnel to the Mac (section 4.16) |
 | Store | `~/.cc-session-scribe/store/<project>`, written by the worker | Cloud outputs dir, plus a local pending mirror and declared write-back targets |
 | Dream trigger | launchd runs `dream-trigger.sh`, which runs a cold worker | One framework scheduling command sets up launchd, cron or a systemd timer, which runs `dream-trigger.sh`. The trigger sends a message to the job session |
 | Credential | The subscription login of `claude` | One credential step: the Keychain on macOS, a file outside the repository or an environment variable on the VM |
 | Write-back | The worker writes local files directly | The waiter copies files or fetches a git bundle into a dedicated branch |
-| Safety envelope | `--add-dir`, `--disallowed-tools`, `--permission-mode`, `allow-bash` | Container boundary, toolset policy, `limited` networking, deny list, declared write-back |
-| Cost control | `scribe-cadence` and the hard caps | `scribe-cadence`, a model for each role, the session budget and the wall-clock cap of the waiter |
+| Safety envelope | `--add-dir`, `--disallowed-tools`, `--permission-mode`, `allow-bash` | Container boundary, `always_allow` toolset policy, web tools off by default, `limited` networking, deny list, redaction of transcript text, declared write-back |
+| Cost control | `scribe-cadence` and the hard caps | `scribe-cadence`, a model for each role, the session budget with a monthly reset, the monthly cap of the local ledger and the wall-clock cap of the waiter |
 | Concurrency and queue block | Local processes, a turn lock and `DROPPED` sends. Dream runs one job at a time | The server queues the messages. No local process waits on a model |
-| Failure recovery | Outcome classes and class-gated retry of the local process | The waiter classifies by session events. The sweep collects. Rotation recovers a dead session |
+| Failure recovery | Outcome classes and class-gated retry of the local process | The waiter classifies by session events. The sweep collects. Rotation recovers a dead session. A failed turn needs no retry, because the next turn continues from the progress file |
 | What the principles say | The design conforms | Several principles need a decision of Lei (section 7) |
 
 ## 7. Principle impact
@@ -1251,28 +1505,35 @@ principle wording.
 2. **The two pipelines.** "Two pipelines. In both, the middle step ("user process") is the user's,
    expressed as a job-agent. The framework owns only the arrows: trigger, gate, dispatch, persist."
    Two changes touch this:
-   - The on-demand `cc-session-scribe send` path is a request from the user to the job session.
-     It can count as a third trigger. Proposal for Lei: decide whether it is a third pipeline or a
-     manual trigger of the existing two.
-   - Write-back, mirror and rotation extend "persist" from progress markers to output bytes.
+   - The on-demand path (Lei's decision, option A). `cc-session-scribe send <job> scribe` and
+     `cc-session-scribe send <job> dream` only start the existing two pipelines early. An optional
+     note passes to that phase. The command is not a third pipeline, so the principle needs no
+     change. A free-form request path is out of scope (section 5.5).
+   - Write-back, mirror and rotation extend "persist" from progress markers to output bytes. The
+     processed cursor moves to the cloud (section 5.19), so the framework persists less progress
+     state locally.
 
 3. **The four provisions.** "1. Job structure + example jobs … 2. Frontmatter API … 3. Job creation /
    verification skill … 4. Hooks + scripts". The job structure now spans a local job file, a cloud
    job dir and a cloud agent object. The examples become templates that the install copies. The
    verification skill also reads the cloud files and runs the orphan report. The scripts add a
    sender, a waiter, a sweep, a `send` command, an `apply` command, the apply gate in the hook, the
-   skill export and a scheduling command. The frontmatter API adds the `skills` key. Proposal for
+   skill export, the redaction, the monthly ledger, the budget reset and a scheduling command. The
+   frontmatter API adds the `skills` key and the `template` key. Proposal for
    Lei: decide whether these fit provisions 1, 2, 3 and 4, or name the growth.
 
 4. **The test: user-ownable detail.** "puts user-ownable detail into the framework". The deny list
-   and the `pending/` convention are framework detail. The deny list is a safety rule. The
-   `pending/` path is a location convention.
+   and the `pending/` convention are framework detail. The deny list and the redaction are safety
+   rules. The `pending/` path is a location convention, and item 9 handles it. The fixed format of
+   the progress file is framework detail too (section 5.19).
 
 5. **The test: permission or read scope.** "grants the framework broader permission or read scope
    than the work requires". The sync sends all branches, and each file of the sync list
    directories (all transcripts, all memory and each other file), to the cloud, whatever the job
-   reads. Proposal for Lei: accept the broad sync as the cost of reason 1, or let each job narrow
-   the sync. The skill upload is narrow: only the declared skills go up.
+   reads. The bundle also holds each file that a commit ever held, a deny-listed file included,
+   because the framework does not check the git history (Lei's decision, section 5.7). Proposal for
+   Lei: accept the broad sync as the cost of reason 1, or let each job narrow the sync. The skill
+   upload is narrow: only the declared skills go up.
 
 6. **The test: jobs stay independent.** "couples jobs to each other — jobs must stay independent".
    Kept. Each job pair has its own agent, environment, session and budget. A global job is one job
@@ -1290,16 +1551,26 @@ principle wording.
    permission/tools model — never by instructions in a job's text … a user may lift it only by an
    explicit, declarative, `job-verify`-flagged opt-in (e.g. `allow-bash`)". The structure holds:
    the container, the toolset policy, the networking and the deny list are structural, and each
-   opt-in is declarative. The example `allow-bash` no longer applies. Proposal for Lei: replace the
-   example with the new opt-ins, and add "a job can never lift the deny list".
+   opt-in is declarative. The example `allow-bash` no longer applies. The redaction of transcript
+   text is structural too, and no job can turn it off (Lei's decision, section 5.7). The templates
+   use `always_allow`, and the web tools are a declarative opt-in (Lei's decision, section 5.5).
+   Proposal for Lei: replace the example with the new opt-ins, and add "a job can never lift the
+   deny list or the redaction".
 
 9. **Output-opacity principle.** "The framework is blind to a job's output. It never knows, reads,
-   parses, or dictates where or what scribe and dream write". The new design copies, mirrors and
-   uploads output bytes, and it names the `pending/` location. It still parses nothing. The plan
-   leaves the judgment to Lei. Options:
-   - (a) Amend the principle to allow a byte copy to a declared path.
-   - (b) Make the job declare the pending location too.
-   - (c) Find a design that moves no bytes.
+   parses, or dictates where or what scribe and dream write". The principle stays unchanged (Lei's
+   decision).
+   - Lei's reading: the principle is about the independence of the parts. The job decides what
+     and where. The framework provides a tool that writes any content to any location as the job
+     declares, and it makes no judgment.
+   - Under that reading, the download, the copy and the upload again of output bytes to
+     job-declared locations comply.
+   - The only violation in the design is a location that the framework itself chooses: the
+     `pending/` locations (section 5.12). They must become job-declared. When the structural audit
+     shows that the pending mirror is not necessary, the design removes it (section 8.1).
+   - The progress file has a location and a format that the framework sets. The plan treats it as a
+     framework contract file, as the sentinel is, not as job output (section 5.19). Proposal for
+     Lei: accept or reject this reading in the structural audit.
 
 Spec impact, for the builder. Each change passes the requirements gate of its spec.
 
@@ -1308,6 +1579,10 @@ Spec impact, for the builder. Each change passes the requirements gate of its sp
   primitive, warm resume and the turn lock.
 - `scribe.md` intents 5, 6, 7, 17 and 19: one worker for each observed session, the delta resume,
   the scope, the cache prefix and no worker between turns.
+- `scribe.md` intent 11: "The scribe cursor must advance at dispatch". Lei's decision reverses it.
+  The processed cursor moves to the progress file of the agent in the cloud, and a failed turn
+  loses no content (section 5.19). `scribe.md` intent 4 (the content after the local cursor, up to
+  `SS_DIFF_CAP`) changes with it.
 - `dream.md` intent 10 (cold one-shot dream) and intent 16. Section 7.1 holds the approved change
   of intent 16.
 - `job-agent.md` intents 5, 7, 14, 15, 16, 17, 18 and 20. They cover the layouts under
@@ -1316,8 +1591,10 @@ Spec impact, for the builder. Each change passes the requirements gate of its sp
 - `distribution.md` intent 5: the install moves to project scope.
 - `dream.md` intent 3 and the `scope` text of `scribe.md`: the `scope: global` key goes away. A
   global job is a job of the `~/.claude` project (section 5.4).
-- The new `worktrees` key, the new `skills` key, the roster that the job defines and the apply
-  gate have no spec text yet. The spec phase adds them.
+- The new `worktrees` key, the new `skills` key, the new `template` key, the roster that the job
+  defines, the apply gate with its `disk` source, the progress file, the monthly cap and its
+  ledger, the budget reset, the redaction, the template drift reminder and the on-demand command
+  have no spec text yet. The spec phase adds them.
 
 ### 7.1 Approved spec change: `dream.md` intent 16
 
@@ -1336,34 +1613,21 @@ dream result into a dedicated branch, and the framework never merges it.
 
 ### 8.1 Open questions (not decided)
 
-Lei answered the questions of the earlier revisions on the insight-observer scope, the disable
-mechanism, the proposals of the earlier revision and the agent name under `worktrees: separate`.
-The sections hold the answers as Lei's decisions. This list holds only the questions that are
-still open.
+Lei answered the questions of the earlier revisions and the questions 1 to 9 and 11 of the last
+revision. The sections hold the answers as Lei's decisions. This list holds only the questions that
+are still open, with their old numbers.
 
-1. **Output opacity.** Section 7, item 9.
-2. **On-demand path.** Section 7, item 2.
-3. **Monthly spend.** A session budget does not cap the total over rotated sessions. Must the
-   framework add a monthly guard from the summed `usage.list_cost`?
-4. **Secrets inside transcripts.** The deny list matches paths only. Must the sender scan the
-   transcript text for secrets before an upload?
-5. **A deny-listed path in the git history.** The sender refuses the whole bundle. Is that the
-   wanted behavior, or must the job get a narrower input?
-6. **Permission policy.** `auto` can pause on an indeterminate call, and the waiter then denies it.
-   `always_allow` never pauses. Which policy do the templates use?
-7. **Sends at the budget.** A send to a session at its budget gets a 400, and the segment is lost.
-   Is that loss acceptable?
-8. **Template drift.** A fix to a template does not reach the copies. Must `job-verify` report the
-   drift from the template?
-9. **Committed job config.** The job files live in the project repository. For a public project,
-   the job config becomes public. Is that acceptable?
 10. **VM credential and workspace.** The mechanism is decided: one credential step reads a file
     outside the repository or an environment variable on the VM (Lei's decision, section 9.3).
     Still open: which API credential and which workspace the VM test sessions use. Lei answers this
     at test-setup time. No key goes into the repository.
-11. **Template default models.** Which model does each role use in the three templates: the lead,
-    the scribe helper, the dream helper and the insight-observer reviewer? Lei decided that each
-    role has its own model (section 4.8), but not which model.
+
+Pending item (not a question):
+
+- **Structural audit.** The dream watermark, the units ledger, the local `pending/` mirror and the
+  dispatch mark are likely state of the same local kind as the old cursor. A later structural audit
+  reviews them. It also decides the `pending/` locations (section 5.12) and the status of the
+  progress file as a framework contract file (section 5.19).
 
 ### 8.2 To verify on the VM
 
@@ -1388,7 +1652,7 @@ still open.
 | TV-17 | `span.model_request_end` gives enough token data to compute the context fill for `compact-at`, for each thread |
 | TV-18 | The session object holds its pinned agent version, and the versions of the helpers, for the rotation rule |
 | TV-19 | Storage limits and retention of uploaded files and output files in the Files API. The part files and each whole upload after a rewrite stay in the storage, so the stored bytes grow with each sync (section 5.7) |
-| TV-20 | The rate of indeterminate asks under `auto` for `bash` and `git` in an unattended sandbox |
+| TV-20 | Under `permission_policy: always_allow`, no call of the agent toolset waits for a confirmation, for `bash` and `git` in an unattended sandbox (section 5.5) |
 | TV-21 | `limited` networking with no `allowed_hosts` still lets the agent use `git` on local paths in the container |
 | TV-22 | Each run of a scheduled deployment creates a new session |
 | TV-23 | The org accepts `multiagent_20261001` with the `managed-agents-2026-04-01` header. `ant` 1.40.0 or later resolves the relative helper paths of the lead when the framework names the files and passes `--lock-file`. Whether the lead file alone applies its helpers |
@@ -1403,6 +1667,10 @@ still open.
 | TV-32 | A session that pins an agent version keeps the skill version of that agent version, or it resolves `latest` again. This sets whether a skill update needs a rotation |
 | TV-33 | The lead of insight-observer sends each proposal to the same reviewer thread, so that a dream turn adds one reviewer thread at most |
 | TV-34 | The file count of a session against the limit of 999 file resources. Each part file counts as one resource. Measure the part files that an active project adds in one day, and the file count of the sync list directories of a large project. Also check that one file ID can be a resource of a second session (a second job of the project, or a new session after a rotation) |
+| TV-35 | The waiter can read the session-level `usage.list_cost` at each turn end, and the value is a running total for the session. The ledger adds only its growth (section 5.15) |
+| TV-36 | A budget change on a session with `stop_reason: budget_reached` resumes the same session. The budget counts the whole spend of the session, so the reset sets the new cap to the current `usage.list_cost` plus `session-budget-usd` (section 5.15) |
+| TV-37 | The advance check: the agent reports its progress in the sentinel at each scribe turn end, the value grows on a turn with new content, and the value agrees with the line counts of the progress file. The test may read the progress file. The framework never does (section 5.19) |
+| TV-38 | A lead on Claude Haiku 5.5 routes each scribe message and each dream message to the correct helpers, in the correct order, and relays the sentinel line unchanged. On a fail, the template lead becomes Claude Sonnet 5.5 (Lei's decision, section 4.8) |
 
 ## 9. What is left to the builder
 
@@ -1412,8 +1680,21 @@ The builder decides these items inside the design. Each choice must agree with s
   migration from the old files exists, and no old file is left there (sections 4.9 and 9.4).
 - The names of the new scripts (sender, waiter, sweep, `send`, `apply`, the scheduling command)
   and the split of `lib.sh`.
-- The hash form of the apply gate, inside the limits of section 5.17: committed content only, and
-  the 100 ms budget of the hook (TV-28).
+- The hash form of the apply gate, inside the limits of section 5.17: committed content only for
+  the `git` source, the two hash parts apart for the `disk` source, and the 100 ms budget of the
+  hook (TV-28).
+- The `git` command that finds the repository that tracks the job files (section 5.17).
+- The form of the global config `~/.cc-session-scribe/config`, and the TSV columns of the monthly
+  ledger. The time zone of the month boundary (section 5.15).
+- The step that resets the budget of each `paused` session on the 1st of the month, inside the
+  sweep (section 5.15, TV-36).
+- The form of the redaction rule list, and the pattern of each rule (section 5.7). The rule list
+  is part of the framework, not of a job.
+- The exact columns of the progress file, and the form of the progress field in the sentinel,
+  inside the rules of section 5.19.
+- The form of the template version and of the record of template changes for each version
+  (section 5.4).
+- The argument form of `cc-session-scribe send` and the header field of the note (section 5.5).
 - The text of the apply message that the hook returns, and the two steps of
   `cc-session-scribe apply` in a Claude Code session: the plan, then the apply after the yes.
 - The `mkdir` apply lock of a job pair, and how long a sender waits on it.
@@ -1432,12 +1713,16 @@ The builder decides these items inside the design. Each choice must agree with s
 - The rewrite of the three templates into the new form: a local job file, plus a cloud job dir with
   a lead `agent.md`, one `<helper>/agent.md` for each helper of the roster of section 4.13 and
   `environment.yaml` (section 5.2). daily-journal declares `asd-ste100-skill` and
-  `asd-ste100-patches` for its journal writing (section 5.18).
+  `asd-ste100-patches` for its journal writing (section 5.18). Each template uses the default
+  models of section 4.8, `permission_policy: always_allow` and no web tools (section 5.5). Each
+  template carries a version number. Its scribe helper updates the progress file and reports its
+  progress (section 5.19).
 - The routing prompt of the lead in each template, the insight-observer dream chain included
   (sections 5.5 and 5.9).
 - The skill export of section 5.18: the copy, the `skills` paths in the exported helper files and
   the directory name of a plugin skill.
-- The `job-verify` rules for the new keys, the opt-ins, the deny list and the roster. The roster
+- The `job-verify` rules for the new keys, the opt-ins, the deny list, the redaction, the template
+  drift reminder and the roster. The roster
   rules: at most 20 entries, and no `multiagent` block in a helper file. The skill rules: each
   declared name resolves in the lookup order, and a warning for a known companion that the job does
   not declare (coordinator's call). How `job-verify` knows a companion is a builder choice, for
@@ -1461,6 +1746,9 @@ item whose failure breaks the always-on session model.
    - TV-34: the part-file count against the 999-file limit, and whether one file ID can be a
      resource of more than one session (coordinator's call). A large project can reach the limit
      with no part file. So the limit is load-bearing for the always-on session.
+   - TV-38: a Haiku lead routes reliably (Lei's decision). On a fail, the template lead becomes
+     Claude Sonnet 5.5. This fallback is the decision of Lei, so it is not a builder fallback
+     (step 5).
 2. Record the result of each item as pass or fail, with the command and its output.
 3. Stop at the decision gate, and report the results to Lei through the coordinator.
 4. On a pass of all items, the build phases can start.
@@ -1538,13 +1826,16 @@ Run each test on the VM. Each test is pass or fail.
    `time bash scripts/hook.sh < stop-event.json` prints less than 0.1 s real time.
 2. No `claude` process runs during a scribe turn: `pgrep -f 'claude -p'` prints nothing while a
    job session is `running`.
-3. A second `Stop` hook for the same segment sends no second message: the event list of the job
-   session holds one `user.message` for the segment.
+3. A second `Stop` hook with no new transcript bytes sends no second message. Run one `Stop` hook,
+   then a second `Stop` hook with no change of any synced file. Then the event list of the job
+   session holds one new `user.message`, and `manifest` holds no new `up` line.
 4. Under `worktrees: merge`, a hook in a linked worktree uses the project ID of the main
    repository. The `sessions` file of that project ID gets the send. No other project ID directory
    appears.
 5. A file that matches the deny list never uploads: after a turn, `manifest` holds no `up` path
-   that matches `.env*`, `*.pem`, `*.key` or `credentials*`.
+   that matches `.env*`, `*.pem`, `*.key` or `credentials*`. A bundle whose history holds a
+   deny-listed path still uploads: `manifest` holds an `up` line for the bundle, and `log` holds no
+   refusal.
 6. A daily-journal dream writes back into the gitignored target:
    `ls <project-root>/daily-journal/<date>.md` succeeds, and `git status --porcelain` prints no tracked change.
 7. A git-branch write-back leaves the working branch alone: `git -C <target> rev-parse HEAD` is the
@@ -1566,14 +1857,15 @@ Run each test on the VM. Each test is pass or fail.
     value, and `log` holds no `ant apply` line.
 14. Each role runs on its own model. The thread list of the session
     (`GET /v1/sessions/{sid}/threads`) shows each helper thread with the `model` of its own
-    `<helper>/agent.md`. In a template, that is the scribe helper and the dream helper.
+    `<helper>/agent.md`. In a template, the scribe helper shows `claude-sonnet-5-5`, and the dream
+    helper shows `claude-opus-5-5`.
 15. The lead reuses the helper threads. After three scribe turns and one dream turn, the thread list
     holds one scribe helper thread and one dream helper thread.
 16. Under `worktrees: merge`, a worktree copy is never applied. After a committed change of
     `agent.md` in a linked worktree only, a `Stop` hook in that worktree leaves `assets` unchanged,
     and the dry-run plan of `cc-session-scribe apply` shows no change.
 17. A global job runs as a job of the `~/.claude` project. A `Stop` hook in project P sends the
-    segment to the session of the `~/.claude` project in `~/.cc-session-scribe/<claude-id>/sessions`.
+    scribe message to the session of the `~/.claude` project in `~/.cc-session-scribe/<claude-id>/sessions`.
     `~/.cc-session-scribe/<P-id>/sessions` holds no line for that job.
     `<claude-id>` is the project ID of `~/.claude`, and `<P-id>` is the project ID of P.
 18. The test spend stays inside the test budget: the sum of the `usage.list_cost` of all VM test
@@ -1633,3 +1925,43 @@ Run each test on the VM. Each test is pass or fail.
     output file only. Then the second turn adds `down` lines to `manifest` for that file only. The
     check excludes the `down` lines of pending notes, because the same download mirrors them
     (section 5.12, coordinator's call).
+37. The monthly cap stops new work. Set `monthly-cap-usd` in `config` below the month total in
+    `ledger`, and run one `Stop` hook and one dream trigger. Then the event list of each job session
+    holds no new `user.message`, and `log` holds the cap reason. Set the month of `ledger` to the
+    previous month, and run one `Stop` hook. Then the job session gets one new `user.message`.
+38. The ledger counts each turn one time. Run two scribe turns. Then the month total in `ledger`
+    grew by the growth of the session `usage.list_cost` over the two turns, within one cent.
+39. The redaction replaces secret-like strings. Append a transcript line that holds a string with
+    the prefix `sk-ant-`, a string with the prefix `ghp_`, a string with the prefix `AKIA` and a
+    `-----BEGIN ... PRIVATE KEY-----` block, and run the redaction step of the sender on it. Then
+    the output holds `[REDACTED]` four times, and it holds none of the four strings. The sender
+    uploads the part.
+40. A job cannot turn the redaction off. A job file with the key `redaction: false` fails
+    `job-verify`. The next upload of that job still holds `[REDACTED]` in place of a test secret.
+41. A session at its budget pauses and resumes. Give a test session a small budget, and run scribe
+    turns until `budget_reached`. Then `sessions` holds the state `paused`, and a further `Stop`
+    hook adds no `up` line to `manifest`. Run the budget reset step. Then the same session ID gets
+    the next `user.message`, and the progress report of that turn covers the transcript lines of
+    the paused period.
+42. A failed turn loses no content. Interrupt a scribe turn with `user.interrupt`, append one
+    transcript line, and run one scribe turn. Then the progress report of the second turn covers
+    the lines of the interrupted turn and the new line.
+43. The advance check warns. Make a test scribe helper that never updates the progress file, and
+    run one scribe turn with new transcript bytes. Then `log` holds the advance warning.
+44. The progress file survives a rotation. Run one scribe turn, then rotate the session. Then the
+    new session holds the local copy `progress/<job>/.cursor` as an upload, and the first progress
+    report of the new session is not smaller than the last report of the old session.
+45. `job-verify` reports template drift. Set `template: daily-journal@v1` in a copy, with a
+    template at `v2`. Then the output of `job-verify` holds a reminder with the changes of `v2`,
+    and the copy is unchanged.
+46. Untracked job files take the ask path. In a project where no repository tracks
+    `.claude/cc-session-scribe/`, apply a job, edit one cloud file of it, and run one `Stop` hook.
+    Then the hook output holds the apply message, and the `version` in `assets` is unchanged. After
+    the yes, `assets` holds the new hash with the state `applied` and the source `disk`.
+47. The on-demand command starts a phase early. Run `cc-session-scribe send <job> dream "test note"`
+    outside the dream schedule. Then the event list holds one dream `user.message` whose header
+    holds `test note`. Run `cc-session-scribe send <job> review`. Then the command fails, and the
+    event list holds no new `user.message`.
+48. The templates use `always_allow` and no web tools. For each template, the toolset entry of each
+    cloud `agent.md` has `permission_policy: always_allow`, and no `agent.md` turns on
+    `web_search` or `web_fetch`.
