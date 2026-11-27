@@ -33,8 +33,9 @@ Each Managed Agents fact cites one of these source files of the `claude-api` ski
 
 | Term | Meaning in this plan |
 |---|---|
-| project | One git repository, identified by its main repository root (section 5.3) |
+| project | One git repository, identified by its main repository root, or one worktree under `worktrees: separate` (section 5.3). `~/.claude` is also a project |
 | job | One unit of work that the user defines, for example `daily-journal` |
+| global job | A job of the `~/.claude` project. It observes the Claude Code sessions of all projects (section 5.4) |
 | job pair | One (project × job) combination |
 | job session | The one always-on Managed Agents session of a job pair |
 | cloud agent | The Managed Agents agent objects of a job pair: one lead agent and its helper agents |
@@ -43,7 +44,8 @@ Each Managed Agents fact cites one of these source files of the `claude-api` ski
 | helper thread | The session thread in which one helper agent runs |
 | local job file | `<repo>/.claude/agents/<job>.md`: a local Claude Code subagent plus the job config |
 | cloud job dir | `<repo>/.claude/cc-session-scribe/agents/<job>/`: the cloud agent files in `ant apply` format |
-| render copy | A temporary per-project copy of the files of a global job, with the ID of that project (section 5.4) |
+| managed-asset list | `~/.cc-session-scribe/<project-id>/assets`: one line for each job, with its agent ID, its version, the hash of its applied cloud files and its state (section 5.17) |
+| apply gate | The check in the `Stop` hook that compares the committed cloud files of each job with the managed-asset list (section 5.17) |
 | verification spike | The VM test run that checks the load-bearing TV items before any build phase (section 9.1) |
 | sender | The background bash process that uploads files and sends one message |
 | waiter | The background bash process that waits for the job session to go idle and collects the result |
@@ -76,13 +78,19 @@ each project gets its own copy of each job from a template.
 3. No local process waits on a model. The hook returns at once, and the server queues the work.
 4. Each project installs its own jobs, and each project customizes its own copy (Lei's decision).
 5. Each job pair keeps one always-on session for scribe turns and dream turns (Lei's decision).
-6. The framework manages the cloud agent config with `ant apply` (Lei's decision).
-7. A git worktree maps to its main repository, which fixes the 3ST-15 defect (Lei's decision).
-8. A session budget caps the spend of each session (Lei's decision).
-9. The scribe phase and the dream phase each run on their own helper agent, with their own prompt
-   and their own model (Lei's decision, option B, section 4.8).
-10. The new system starts from zero, with no dual run and no migration (Lei's decision,
+6. The framework manages the cloud agent config with `ant apply`. The apply gate in the `Stop`
+   hook runs it from the committed job files (Lei's decision, section 5.17).
+7. By default, a git worktree maps to its main repository, which fixes the 3ST-15 defect. A job can
+   set `worktrees: separate` to make each worktree its own project (Lei's decision, section 5.3).
+8. `~/.claude` is a project like each other project. A job in `~/.claude` is a global job
+   (Lei's decision, section 5.4).
+9. A session budget caps the spend of each session (Lei's decision).
+10. The scribe phase and the dream phase each run on their own helper agent, with their own prompt
+    and their own model (Lei's decision, option B, section 4.8).
+11. The new system starts from zero, with no dual run and no migration (Lei's decision,
     section 4.9).
+12. The glue runs on macOS and on Linux, through one scheduling command and one credential step
+    (Lei's decision, section 9.3).
 
 ### Non-goals
 
@@ -269,13 +277,50 @@ ago. No dual run occurs. The old store, the old state and the registered `~/.cla
 not move into the new system. The removal of the old artifacts is out of scope, and it needs an
 explicit request of Lei.
 
+### 4.10 Who runs `ant apply`
+
+| Option | For | Against |
+|---|---|---|
+| A. Only a manual command, `cc-session-scribe apply` | Each apply has a yes of the user | The user must remember to run it after each edit. Until then, the background processes skip the job |
+| B. An apply gate in the `Stop` hook | A committed edit of a known job applies with no user step. A new job asks the user one time | The hook does one more check on each turn. It must stay below 100 ms |
+
+Picked: B (Lei's decision). The gate reads only the committed files, so an edit that the user did
+not commit never reaches the cloud. Background processes other than the apply gate never run
+`ant apply` (coordinator's call, kept).
+
+### 4.11 Global jobs: render copy or `~/.claude` as a project
+
+- **Render copy.** A global job is a template. The framework copies it for each project, and each
+  project gets its own cloud agent and session.
+- **`~/.claude` as a project.** `~/.claude` is a git repository (dot-claude). A job in it is a job
+  of the `~/.claude` project, with one agent, one session and one lock file.
+
+Picked: `~/.claude` as a project (Lei's decision). The user-scope hook fires for each Claude Code
+session, so a global job sees the sessions of all projects. Its results belong to the `~/.claude`
+project. Note (coordinator's reasoning): all projects share the one agent of a global job. This is
+acceptable, because job independence is between jobs, not between projects. insight-observer fits
+this model.
+
+### 4.12 Worktrees: merge or separate
+
+- **Merge.** Each worktree maps back to the main repository. The job has one agent and one session.
+- **Separate.** Each worktree is its own project, as the `~/.claude/projects/` names of Claude Code
+  are.
+
+Picked: a job config key, `worktrees: merge | separate`, with the default `merge` (Lei's decision).
+Reason: repositories use worktrees in different ways. A feature branch is part of the same
+project. In dot-claude, each worktree is the config of a different project.
+
 ## 5. The design
 
 ### 5.1 Overview
 
 ```
 Claude Code session (project P, any worktree)
-  Stop hook ─► hook.sh: gate, cut segment, advance cursor, fork sender, exit
+  Stop hook ─► hook.sh: apply gate, cadence gate, cut segment, advance cursor, fork sender, exit
+                 apply gate ─► all hashes equal: no action
+                            ├► changed known job: fork background ant apply ─► update assets ─► mark rotation
+                            └► new job: return a message ─► Claude shows the plan ─► user yes ─► apply command
                  sender ─► upload changed files ─► add resources ─► send user.message ─► fork waiter
                                                                          │
                                        Managed Agents job session (P × job) queues and runs
@@ -285,10 +330,10 @@ Claude Code session (project P, any worktree)
                  waiter ─► wait for idle ─► read sentinel ─► download outputs ─► write-back ─► progress
 scheduler (dream schedule) ─► dream-trigger.sh ─► send dream user.message to the same job session
 scheduler (every 10 min)   ─► sweep.sh ─► collect what no waiter collected
-user ─► cc-session-scribe apply ─► show the ant apply plan ─► apply after a yes ─► mark rotation
 ```
 
-The scheduler is launchd on macOS, and cron or a systemd timer on the Linux VM (section 9.3).
+The scheduler is launchd on macOS, and cron or a systemd timer on the Linux VM. One framework
+scheduling command picks the scheduler (section 9.3).
 
 ### 5.2 Layout
 
@@ -313,7 +358,13 @@ Project repository (committed, so the user owns and reviews it):
 Each `agent.md` holds its frontmatter config and, in its body, its system prompt. The lead lists
 each helper by relative path in `multiagent.subagents.predefined_agents` (`onboarding §4`). A
 global job has the same files under `~/.claude/agents/<job>.md` and
-`~/.claude/cc-session-scribe/agents/<job>/`. These global files are a template only (section 5.4).
+`~/.claude/cc-session-scribe/agents/<job>/`, committed in the `~/.claude` repository. The
+framework applies them as the job files of the `~/.claude` project (section 5.4).
+
+The job files must be committed. The apply gate reads only the committed version (section 5.17).
+In the setup of Lei, each `<repo>/.claude/` is a worktree of the dot-claude repository, for example
+on the branch `project/<name>`. Then the repository that tracks the job files of a project is that
+worktree, not `<repo>`.
 
 Template mapping (each current example to the new files):
 
@@ -352,7 +403,7 @@ Local state (never committed):
   projects                              # TSV: project-id  main-root  last-seen
   <project-id>/
     claude-lock.json                    # ant apply --lock-file: agent and environment IDs
-    render/<job>/                       # render copy of a global job for this project (section 5.4)
+    assets                              # TSV: job  agent-id  version  hash  state  (section 5.17)
     sessions                            # TSV: job  session-id  agent-versions  created  state  resources  threads
     uploads                             # TSV: session-id  local-path  hash  mount-path  file-id
     cursors                             # TSV: cc-session  job  cursor  last-run
@@ -364,25 +415,44 @@ Local state (never committed):
 
 The lock file lives outside the repository because it holds the own agent IDs of the user, and
 this repository is public (Lei's decision). A lost lock file makes `ant apply` create duplicate
-agents (`cli`). Section 5.17 gives the orphan report.
+agents (`cli`). Section 5.17 gives the orphan report. The `~/.claude` project has its own
+`<project-id>/` directory, with its own lock file and its own managed-asset list.
 
 ### 5.3 Project identity
 
-The project ID is the Claude Code encoding of the main repository root (Lei's decision):
+The project ID is the Claude Code encoding of a project root (Lei's decision). The job config key
+`worktrees: merge | separate` sets the root (Lei's decision). The default is `merge`.
 
-1. Run `git rev-parse --path-format=absolute --git-common-dir` in the cwd of the hook.
-2. Take the parent directory of the result. This is the main repository root, also from a worktree.
-3. Replace each `/` and each `.` with `-`.
+1. Run `git rev-parse --path-format=absolute --git-common-dir` in the cwd of the hook. The parent
+   directory of the result is the main repository root, also from a worktree.
+2. Run `git rev-parse --show-toplevel` in the cwd of the hook. The result is the worktree root.
+3. For a job with `worktrees: merge`, the project root is the main repository root.
+4. For a job with `worktrees: separate`, the project root is the worktree root. This is the same
+   grain as the `~/.claude/projects/` names of Claude Code.
+5. Replace each `/` and each `.` of the project root with `-`.
 
-Example: `/Users/<user>/wip/cc-session-scribe` becomes `-Users-<user>-wip-cc-session-scribe`. The
-worktree `/Users/<user>/wip/cc-session-scribe.worktrees/x` maps to the same project ID. Its own
-transcript directory, `-Users-<user>-wip-cc-session-scribe-worktrees-x`, is part of the project
-sync (section 5.7). A cwd outside a git repository uses the cwd itself as the root.
+A cwd outside a git repository uses the cwd itself as the root.
 
-The authoritative copy of the job files is the copy in the main repository root (coordinator's
-call). The framework never reads or applies the job files of a worktree or of a different branch.
-This rule covers the local job file and the cloud job dir. A hook in a worktree reads the job set
-of the main repository root.
+Example: `/Users/<user>/wip/cc-session-scribe` becomes `-Users-<user>-wip-cc-session-scribe`.
+
+- Under `merge`, the worktree `/Users/<user>/wip/cc-session-scribe.worktrees/x` maps to the same
+  project ID. Its own transcript directory, `-Users-<user>-wip-cc-session-scribe-worktrees-x`, is
+  part of the project sync (section 5.7).
+- Under `separate`, the same worktree has its own project ID,
+  `-Users-<user>-wip-cc-session-scribe-worktrees-x`, with its own agent, session and lock file.
+
+**Authoritative copy** (Lei's decision):
+
+- With `worktrees: merge`, the copy of the job files in the main repository root wins. The
+  framework never reads or applies the copy of a worktree for that job.
+- With `worktrees: separate`, each worktree uses its own job files.
+- The rule covers the local job file and the cloud job dir.
+
+The framework reads the `worktrees` key of a job from the main repository root first (proposal for
+Lei):
+
+1. A job whose main-root copy says `merge`, or has no `worktrees` key, uses the main root copy.
+2. Each other job of the worktree uses the worktree copy, when that copy says `separate`.
 
 ### 5.4 Install and merge rules
 
@@ -391,22 +461,26 @@ of the main repository root.
 - A job install copies the template files: the local job file, the cloud job dir and its helpers
   (coordinator's call). The copy step writes the project ID into the `name` and the `metadata` of
   each cloud `agent.md`. So each job pair is its own cloud agent (Lei's decision).
-- A global install into `~/.claude` is possible, but not recommended.
-- When a global install and a project install both exist:
-  1. The effective job set is the union of the two sets.
-  2. For a job in both sets, the project entry wins.
-  3. A project disables a global job with a line in `.claude/cc-session-scribe/disabled-jobs`
+- **`~/.claude` is a project** (Lei's decision). `~/.claude` is a git repository (dot-claude).
+  A job installed in `~/.claude` is a job of the `~/.claude` project. It has one agent, one
+  session and one lock file, with the same rules as each other project.
+  - The plugin hook at user scope fires for each Claude Code session. So a global job sees the
+    sessions of all projects.
+  - The results of a global job belong to the `~/.claude` project. Its write-back targets and its
+    state files are those of the `~/.claude` project.
+  - The framework applies the global job files directly, as the job files of the `~/.claude`
+    project. No per-project copy of a global job exists.
+  - All projects share the one agent and the one session of a global job. Note (coordinator's
+    reasoning): this is acceptable, because job independence is between jobs, not between
+    projects.
+- The job set of a Claude Code session has two parts:
+  1. The jobs of the project of its cwd (section 5.3).
+  2. The global jobs.
+- For a job name in both parts:
+  1. The project job wins. The global job does not observe that session.
+  2. A project disables a global job with a line in `.claude/cc-session-scribe/disabled-jobs`
      (proposal for Lei).
-  4. `job-verify` reports a warning for each job that both sets hold.
-- A global job is a template. The framework never applies the global files directly
-  (coordinator's call). For each project that uses a global job, the framework does these steps:
-  1. Copy the global local job file and the global cloud job dir to
-     `~/.cc-session-scribe/<project-id>/render/<job>/`.
-  2. Write the project ID into the `name` and the `metadata` of each cloud `agent.md` in the copy.
-  3. Apply the render copy with the lock file of that project (section 5.17).
-
-  So a global job also gets one cloud agent for each project. The render copy is temporary. The
-  framework creates it again for each `cc-session-scribe apply`.
+  3. `job-verify` reports a warning for each job name that both parts hold.
 - Dispatch must be idempotent (coordinator's call). A hook that runs two times sends each
   (session segment, job) one time only. The cursor gives this property: the second hook finds the
   cursor at the segment end and has nothing to send. A plugin that is enabled at two scopes likely
@@ -431,7 +505,8 @@ Local job file frontmatter (`<repo>/.claude/agents/<job>.md`):
 | `session-budget-usd` | new | The budget of each job session, in US dollars |
 | `allow-bash` | removed | The cloud sandbox has its own `bash`. Section 5.14 gives the new opt-ins |
 | `dirs` | removed | `sync` and `write-back` replace it |
-| `scope` | open | Section 8.1, question 1 |
+| `worktrees` | new | `merge` (default) or `separate` (section 5.3) |
+| `scope` | removed | The project that holds the job file sets the scope. A job in `~/.claude` is a global job (section 5.4) |
 
 The local subagent body tells it to run one framework command and report the result:
 `cc-session-scribe send <job> "<request>"`. How the subagent finds that command is TV-16.
@@ -473,13 +548,13 @@ The bodies:
 
 ### 5.6 Session lifecycle
 
-0. **Check.** Before each create and each send, the sender checks the agent config of the job pair.
-   When the lock file is missing, or a local `agent.md` differs from the applied version, the
-   sender skips the job, writes the reason to the log and reports a warning (coordinator's call).
-   The sender never runs `ant apply` (section 5.17). How the sender detects a difference is TV-2.
+0. **Check.** Before each create and each send, the sender reads the managed-asset list. When an
+   apply of the job pair runs, the sender waits for its lock (section 5.17). When the list has no
+   `applied` line for the job, the sender skips the job and writes the reason to the log. The sender
+   never runs `ant apply` (coordinator's call).
 1. **Create.** The sender creates the job session when the `sessions` file holds no live session
-   for the job pair. The create call names the lead agent ID from the lock file and the environment
-   ID. It also sets a budget from `session-budget-usd`, the snapshot resources (section 5.7) and the
+   for the job pair. The create call names the lead agent ID from the managed-asset list and the
+   environment ID from the lock file. It also sets a budget from `session-budget-usd`, the snapshot resources (section 5.7) and the
    title `<project-id>/<job>`. The roster comes from the config of the lead, so the create call
    needs nothing for the helpers (`multiagent`).
 2. **Reuse.** Each later scribe message and dream message goes to the same session.
@@ -488,10 +563,9 @@ The bodies:
    - The resource count of the session nears 999.
    - The child thread count of the session nears 25 (`multiagent`). The framework never archives a
      thread to make space (proposal for Lei).
-   - `cc-session-scribe apply` finds a version change of the lead or of a helper (coordinator's
-     call). A session keeps its pinned version (`overview`, `multiagent`), so a contract change
-     reaches the work only through a new session. How a helper change reaches the roster of the
-     lead is TV-25.
+   - An apply changes the version of the lead or of a helper (Lei's decision). A session keeps
+     its pinned version (`overview`, `multiagent`), so a contract change reaches the work only
+     through a new session. How a helper change reaches the roster of the lead is TV-25.
    - The session is `terminated`.
 4. **Keep.** A rotated session stays in place as a debug record in the Console. The framework never
    archives or deletes it. A cleanup command runs only on an explicit request of the user.
@@ -510,7 +584,12 @@ The sender uploads these inputs (Lei's decision):
    (coordinator's call). No Claude Code session triggers a dream turn, so the patch of a dream turn
    uses the main repository root (proposal for Lei).
 2. **The Claude Code data of the project**: all transcripts and memory under
-   `~/.claude/projects/<dir>/`. This covers the main root and each worktree of `git worktree list`.
+   `~/.claude/projects/<dir>/` (Lei's decision for the worktree rule):
+   - Under `worktrees: merge`, the sync covers the directory of the main root and of each worktree
+     of `git worktree list`.
+   - Under `worktrees: separate`, the sync covers only the directory of that worktree.
+   - For a global job, the sync covers the transcript of each observed Claude Code session, from
+     the project of that session (proposal for Lei). The bundle is the bundle of `~/.claude`.
 3. **Each extra path in `sync`**, and nothing else.
 
 Rules:
@@ -535,20 +614,25 @@ Rules:
 ### 5.8 Flow of a scribe turn
 
 1. The `Stop` hook runs `hook.sh` in the cwd of the Claude Code session.
-2. `hook.sh` reads the project ID (section 5.3) and the effective job set (section 5.4).
-3. For each job, `hook.sh` applies the `scribe-cadence` gate on the `(cc-session, job)` cursor. A
+2. `hook.sh` reads the project ID of each job (section 5.3) and the effective job set
+   (section 5.4).
+3. `hook.sh` runs the apply gate for each job (section 5.17). When all hashes are equal, the gate
+   does nothing more. A changed known job gets a background apply. A new job makes the hook return
+   a message to Claude, and that job sends nothing on this turn.
+4. For each job, `hook.sh` applies the `scribe-cadence` gate on the `(cc-session, job)` cursor. A
    skip runs nothing.
-4. For each due job, under the `mkdir` lock of the pair, `hook.sh` cuts the segment `[a, b]` and
+5. For each due job, under the `mkdir` lock of the pair, `hook.sh` cuts the segment `[a, b]` and
    advances the cursor to `b` at dispatch. The cursor stays lossy by design.
-5. `hook.sh` forks one sender for each due job and exits 0.
-6. The sender checks the agent config, then creates or reuses the job session (section 5.6).
-7. The sender uploads the changed files and adds them as resources of the session (TV-4).
-8. The sender sends one `user.message`. Its header holds the phase `scribe`, the Claude Code session
+6. `hook.sh` forks one sender for each due job and exits 0. In the ask case of step 3, its output
+   holds the apply message (TV-27).
+7. The sender checks the managed-asset list, then creates or reuses the job session (section 5.6).
+8. The sender uploads the changed files and adds them as resources of the session (TV-4).
+9. The sender sends one `user.message`. Its header holds the phase `scribe`, the Claude Code session
    ID, the segment bounds, the new mount paths, the date and `now`. All volatile content stays in
    this message.
-9. The lead agent sends the task to the scribe helper thread. The scribe helper writes its notes,
-   and the lead ends its final message with the sentinel line of the helper (section 5.5).
-10. The sender runs a waiter for the job pair when no waiter for that pair runs, and exits.
+10. The lead agent sends the task to the scribe helper thread. The scribe helper writes its notes,
+    and the lead ends its final message with the sentinel line of the helper (section 5.5).
+11. The sender runs a waiter for the job pair when no waiter for that pair runs, and exits.
 
 Several Claude Code sessions of one project send to the same job session. The server queues the
 messages and processes them in order (`core`, `events`). No local lock blocks a later turn, so the
@@ -561,8 +645,9 @@ messages and processes them in order (`core`, `events`). No local lock blocks a 
 2. For each project in `projects`, and each effective job with a due `dream-schedule`, the trigger
    reads `units` and `watermarks`. The job pair is due when `last_wrote_ts` exceeds
    `committed_through`.
-3. The trigger runs the same agent config check as the sender (section 5.6, step 0). On a failed
-   check, it skips the job pair, writes the reason to the log and reports a warning.
+3. The trigger runs the same check of the managed-asset list as the sender (section 5.6, step 0).
+   On a failed check, it skips the job pair, writes the reason to the log and reports a warning.
+   The trigger never runs `ant apply`. The next `Stop` hook in the project runs the apply gate.
 4. When the job session is new, the sender uploads the local pending notes of the job (section 5.12).
 5. The sender sends one dream `user.message`. Its header holds the phase `dream`, `since_epoch`
    (the watermark) and the list of pending note paths.
@@ -750,23 +835,84 @@ Anthropic (Lei's decision). Section 7 lists this under the scope test.
 | The session terminates | The next sender rotates the session and uploads the pending notes again |
 | The container is recycled | The agent clones the bundle again from `/mnt/session/uploads/`. The sender uploads the pending notes again (TV-7) |
 | A dream turn fails | `committed_through` stays. The next cycle sends the dream message again |
-| The lock file is lost | The background processes skip the job pair, write the reason to the log and report a warning. A later `cc-session-scribe apply` creates duplicate agents. The orphan report lists them (section 5.17) |
-| A local `agent.md` differs from the applied version | The background processes skip the job pair, write the reason to the log and report a warning. The user runs `cc-session-scribe apply` |
+| The lock file is lost | The apply gate does no background apply for the job pair. It takes the ask path, because an apply would create duplicate agents (proposal for Lei). After a yes, the orphan report lists the duplicates (section 5.17) |
+| A committed cloud file of a known job changed | The apply gate applies it in the background, updates the managed-asset list and marks the session for rotation |
+| A cloud file changed, but the user did not commit it | Nothing applies. The apply gate reads only the committed version |
+| A new job, or a job with no committed version | The apply gate asks the user one time, and records `asked`. The job sends nothing until an apply |
+| The user says no to the apply question | The line stays `asked`. The gate does not ask again for the same hash. The user can run `cc-session-scribe apply <job>` later |
+| A background apply fails | The line keeps its old hash and version. The log holds the `ant apply` output. The next `Stop` hook tries again (proposal for Lei). The old session stays in use |
 | The session nears 25 child threads | The framework rotates the session (section 5.6) |
-| `ant apply` refuses after a Console edit | The framework reports it. It never adds `--force` (`cli`) |
+| `ant apply` refuses after a Console edit | The framework writes it to the log and reports it. It never adds `--force` (`cli`) |
 
 ### 5.17 Agent config with `ant apply`
 
-**Owner** (coordinator's call). Only the framework command `cc-session-scribe apply` runs
-`ant apply`. The background processes (the sender, the waiter, the sweep and the dream trigger)
-never run `ant apply`. When the lock file is missing, or a local `agent.md` differs from the
-applied version, they skip the job pair, write the reason to the log and report a warning.
+**Owner.** Two paths run `ant apply` (Lei's decision):
 
-`cc-session-scribe apply <job>` does these steps:
+1. The apply gate of the `Stop` hook, for a changed job that the managed-asset list already holds.
+2. The framework command `cc-session-scribe apply <job>`, after a yes of the user.
 
-1. Find the source files. For a project job, use the files of the main repository root
-   (section 5.3). For a global job, create the render copy first (section 5.4), and use the render
-   copy.
+The sender, the waiter, the sweep and the dream trigger never run `ant apply` (coordinator's call,
+kept).
+
+**The managed-asset list.** `~/.cc-session-scribe/<project-id>/assets` holds one TSV line for each
+job (Lei's decision):
+
+| Column | Meaning |
+|---|---|
+| `job` | The job name |
+| `agent-id` | The ID of the lead agent |
+| `version` | The applied version of the lead agent |
+| `hash` | One hash over the committed content of each cloud file of the job: the lead `agent.md`, each helper `agent.md` and `environment.yaml` |
+| `state` | `applied`, or `asked` when the gate asked the user and no apply followed |
+
+The lock file keeps the IDs and the versions of the helpers and of the environment.
+
+**The apply gate.** On each turn, the `Stop` hook runs a cheap bash check for each job of the
+effective job set (Lei's decision):
+
+1. Find the cloud files of the job in the authoritative copy (section 5.3).
+2. Hash the committed version of each file, with `git show HEAD:<path>` in the repository that
+   tracks the file. Never hash the working tree. A file with no committed version makes the job
+   a new job.
+3. Compare the hash with the line of the job in the managed-asset list. Then take one of three
+   paths:
+
+| Case | Path |
+|---|---|
+| All hashes equal | No action. The hook does its normal work. The check stays inside the 100 ms budget of the hook (TV-28) |
+| The hash differs for a job with an `applied` line (an edit of an existing job) | The hook forks a background apply and continues. The apply runs `ant apply --yes`, updates the line and marks the session of the job pair for rotation (section 5.6) |
+| The job has no line, or no committed version (the first use in the project, or a new job) | The hook asks the user. It returns a message, so that Claude shows the apply plan and asks. On the yes of the user, Claude runs `cc-session-scribe apply <job>`. The hook records `asked` in the list |
+
+The ask path has three rules (Lei's decision):
+
+- The hook reads `stop_hook_active` from its input. When it is true, the hook returns no message,
+  so that the ask never loops.
+- The `asked` state stops a repeat. After a "no", the gate does not ask again on each turn. A new
+  committed hash of the job asks again (proposal for Lei).
+- A new job with no committed version always takes the ask path, and never the background apply.
+
+The exact output that makes Claude show the message and ask, for example
+`{"decision": "block", "reason": "..."}`, is to verify on the VM (TV-27).
+
+**The background apply** does these steps under the `mkdir` apply lock of the job pair:
+
+1. Export the committed version of each cloud file to a temporary directory, with
+   `git show HEAD:<path>`. So the apply never reads the working tree.
+2. Run `ant apply --yes` on each cloud file by name, with the lock file of the project (TV-2).
+3. Read the agent IDs and the versions from the lock file. Write the new hash, the lead ID and the
+   lead version to the managed-asset list, with the state `applied`.
+4. When a version of the lead or of a helper changed, mark the live session of the job pair for
+   rotation (section 5.6).
+5. Remove the lock. A sender that waits on the lock then sends to the new session.
+
+When the lock file of the project is missing for a job with an `applied` line, the gate does no
+background apply. It takes the ask path, because an apply with no lock file creates duplicate
+agents (`cli`, proposal for Lei).
+
+**`cc-session-scribe apply <job>`** does these steps:
+
+1. Export the committed version of each cloud file of the authoritative copy (section 5.3), as in
+   the background apply.
 2. Run a dry run on each cloud file by name, with the lock file of the project (TV-2). The lead
    names its helpers by relative path, and `ant apply` applies what a file references (`onboarding
    §4`). Whether the lead file alone is enough is TV-23.
@@ -774,17 +920,13 @@ applied version, they skip the job pair, write the reason to the log and report 
    ant apply --dry-run --lock-file ~/.cc-session-scribe/<project-id>/claude-lock.json \
      <src>/agent.md <src>/scribe/agent.md <src>/dream/agent.md <src>/environment.yaml
    ```
-   `<src>` is `.claude/cc-session-scribe/agents/<job>` in the main repository root, or
-   `~/.cc-session-scribe/<project-id>/render/<job>` for a global job.
-3. Report the plan to the user. Run again with `--yes` only after the user says yes (`cli`).
-4. Read the agent IDs and the versions of the lead and the helpers from the lock file. The sender
-   uses them for new sessions.
-5. When a version of the lead or of a helper changed, mark the live session of the job pair for
-   rotation (section 5.6).
+   `<src>` is the temporary directory of step 1.
+3. Report the plan. In the ask path, Claude shows the plan to the user and asks.
+4. Run again with `--yes` only after the user says yes (`cli`).
+5. Do steps 3 to 5 of the background apply.
 6. **Orphan report.** List the agents with `ant beta:agents list`, and match the `metadata` keys of
-   the job pair. The report covers the lead and each helper, and the agents of the render copies of
-   global jobs. Report each agent of the job pair whose ID the lock file does not hold. The orphan
-   report never archives an agent.
+   the job pair. The report covers the lead and each helper. Report each agent of the job pair
+   whose ID the lock file does not hold. The orphan report never archives an agent.
 
 ## 6. Comparison: current design and new design
 
@@ -794,12 +936,14 @@ applied version, they skip the job pair, write the reason to the log and report 
 | Where the worker runs | Local child process on the Mac | Anthropic orchestration plus a cloud container |
 | Billing | Claude subscription | API tokens plus $0.08 for each active hour, from the monthly credit |
 | Job definition location and format | `~/.claude/agents/<job>.md` or `<job>/main.md` plus role files, Claude Code agent format | Local job file in `<repo>/.claude/agents/`, plus a cloud job dir in `ant apply` format: a lead router, a scribe helper and a dream helper |
-| Install scope | User scope, one job set for all projects | Project scope. Global is possible, with union and project-wins rules |
-| Project identity | Resolved cwd. A worktree is a separate project (3ST-15) | Encoded main repository root. A worktree maps to its main repository |
+| Install scope | User scope, one job set for all projects | Project scope. `~/.claude` is also a project, and its jobs are global jobs, with project-wins rules |
+| Agent config | None. The worker reads the agent file at each spawn | The apply gate of the `Stop` hook compares the committed cloud files with the managed-asset list. A known job applies in the background. A new job asks the user |
+| Project identity | Resolved cwd. A worktree is a separate project (3ST-15) | Encoded project root. The job key `worktrees` picks the main repository root (`merge`, the default) or the worktree root (`separate`) |
 | Session lifetime | One warm session for each Claude Code session × job. Dream is cold | One always-on session for each job pair, rotated when needed |
 | Scribe input | A diff in the prompt, capped at `SS_DIFF_CAP` | Uploaded files (bundle, transcripts, memory, declared paths). The message names the segment |
 | Store | `~/.cc-session-scribe/store/<project>`, written by the worker | Cloud outputs dir, plus a local pending mirror and declared write-back targets |
-| Dream trigger | launchd runs `dream-trigger.sh`, which runs a cold worker | The scheduler (launchd, cron or a systemd timer) runs `dream-trigger.sh`, which sends a message to the job session |
+| Dream trigger | launchd runs `dream-trigger.sh`, which runs a cold worker | One framework scheduling command sets up launchd, cron or a systemd timer, which runs `dream-trigger.sh`. The trigger sends a message to the job session |
+| Credential | The subscription login of `claude` | One credential step: the Keychain on macOS, a file outside the repository or an environment variable on the VM |
 | Write-back | The worker writes local files directly | The waiter copies files or fetches a git bundle into a dedicated branch |
 | Safety envelope | `--add-dir`, `--disallowed-tools`, `--permission-mode`, `allow-bash` | Container boundary, toolset policy, `limited` networking, deny list, declared write-back |
 | Cost control | `scribe-cadence` and the hard caps | `scribe-cadence`, a model for each role, the session budget and the wall-clock cap of the waiter |
@@ -828,8 +972,9 @@ principle wording.
    verification skill … 4. Hooks + scripts". The job structure now spans a local job file, a cloud
    job dir and a cloud agent object. The examples become templates that the install copies. The
    verification skill also reads the cloud files and runs the orphan report. The scripts add a
-   sender, a waiter, a sweep, a `send` command and an `apply` command. Proposal for Lei: decide whether these fit
-   provisions 1, 3 and 4, or name the growth.
+   sender, a waiter, a sweep, a `send` command, an `apply` command, the apply gate in the hook and
+   a scheduling command. Proposal for Lei: decide whether these fit provisions 1, 3 and 4, or name
+   the growth.
 
 4. **The test: user-ownable detail.** "puts user-ownable detail into the framework". The deny list
    and the `pending/` convention are framework detail. The deny list is a safety rule. The
@@ -841,11 +986,15 @@ principle wording.
    of reason 1, or let each job narrow the sync.
 
 6. **The test: jobs stay independent.** "couples jobs to each other — jobs must stay independent".
-   Kept. Each job pair has its own agent, environment, session and budget.
+   Kept. Each job pair has its own agent, environment, session and budget. A global job is one job
+   pair of the `~/.claude` project, so all projects share its agent and its session. Note
+   (coordinator's reasoning): the principle asks for independence between jobs, not between
+   projects, so the shared agent keeps the principle.
 
 7. **The test: user process.** "makes the user process anything other than a job-agent the user
    fully owns". The user owns the files. The running object is a versioned agent in the API,
-   and its ID lives in a lock file outside the repository. Proposal for Lei: decide whether "fully
+   and its ID lives in a lock file and a managed-asset list outside the repository. The apply gate
+   applies only what the user committed. Proposal for Lei: decide whether "fully
    owns" covers an API object that the files define.
 
 8. **Safety principle.** "Safety guarantees are enforced by the framework's glue and the
@@ -876,6 +1025,9 @@ Spec impact, for the builder. Each change passes the requirements gate of its sp
   `~/.claude/agents/`, the `Bash` clamp, the permission mode, the write targets outside `~/.claude`
   and the agent registration rule.
 - `distribution.md` intent 5: the install moves to project scope.
+- `dream.md` intent 3 and the `scope` text of `scribe.md`: the `scope: global` key goes away. A
+  global job is a job of the `~/.claude` project (section 5.4).
+- The new `worktrees` key and the apply gate have no spec text yet. The spec phase adds them.
 
 ### 7.1 Approved spec change: `dream.md` intent 16
 
@@ -894,10 +1046,10 @@ dream result into a dedicated branch, and the framework never merges it.
 
 ### 8.1 Open questions (not decided)
 
-1. **insight-observer scope.** It is cross-project (`scope: global`). Under project scoping, it must
-   install globally or become one job for each project. Which one? Note: a global install also gets
-   one cloud agent and one session for each project, through the render copy (section 5.4). So a
-   global install does not give one cross-project session.
+1. **insight-observer scope.** Answered (Lei's decision, section 5.4). insight-observer is a global
+   job: a job of the `~/.claude` project, with one agent and one cross-project session. Its
+   user-scope hook sees the sessions of all projects, and its results belong to the `~/.claude`
+   project.
 2. **Output opacity.** Section 7, item 9.
 3. **On-demand path.** Section 7, item 2.
 4. **Monthly spend.** A session budget does not cap the total over rotated sessions. Must the
@@ -916,9 +1068,10 @@ dream result into a dedicated branch, and the framework never merges it.
     the job config becomes public. Is that acceptable?
 11. **Disable mechanism.** Is `.claude/cc-session-scribe/disabled-jobs` the right form to disable a
     global job?
-12. **VM credential and workspace.** Which API credential and which workspace do the VM test
-    sessions use? Lei answers this at test-setup time. No key goes into the repository. The
-    Keychain pattern of the dev Mac does not work on the VM (section 9.3).
+12. **VM credential and workspace.** The mechanism is decided: one credential step reads a file
+    outside the repository or an environment variable on the VM (Lei's decision, section 9.3).
+    Still open: which API credential and which workspace the VM test sessions use. Lei answers this
+    at test-setup time. No key goes into the repository.
 13. **Template default models.** Which model does each role use in the three templates: the lead,
     the scribe helper and the dream helper? Lei decided that each role has its own model
     (section 4.8), but not which model.
@@ -933,20 +1086,34 @@ dream result into a dedicated branch, and the framework never merges it.
     - The framework rotates a session near 25 child threads, and never archives a thread
       (section 5.6).
     - The `sync-uncommitted` patch of a dream turn uses the main repository root (section 5.7).
+    - The `worktrees` key of a job is read from the main root copy first (section 5.3).
+    - A global job syncs the transcript of each observed session, from the project of that session
+      (section 5.7).
+    - A lost lock file sends a known job to the ask path, not to a background apply (section 5.17).
+    - A new committed hash of an `asked` job asks again (section 5.17).
+    - A failed background apply tries again on the next `Stop` hook (section 5.16).
 16. **Old artifacts next to the new system.** The old system and the new system use the same state
     root, `~/.cc-session-scribe/`, with the same names `log` and `locks/`. The old registered jobs
-    in `~/.claude/agents/` carry the `cc-session-scribe` key (section 9.4). Proposal for Lei:
+    in `~/.claude/agents/` carry the `cc-session-scribe` key (section 9.4). Now `~/.claude` is a
+    project, so the new system could read each old registered job as a global job. Proposal for
+    Lei:
     - Put the new state under a new subdirectory, for example `~/.cc-session-scribe/v2/`.
     - Treat a global job as valid only when its cloud job dir exists under
-      `~/.claude/cc-session-scribe/agents/<job>/`. The framework skips each other global local job
-      file and reports it.
+      `~/.claude/cc-session-scribe/agents/<job>/`. The framework skips each other local job file
+      of the `~/.claude` project and reports it. The apply gate never asks about it.
+17. **Agent name under `worktrees: separate`.** The install writes the project ID into the `name`
+    and the `metadata` of each cloud `agent.md` (section 5.4). A worktree on the same branch
+    history holds the same files, with the ID of the main repository. Under `separate`, each
+    worktree is its own project with its own lock file, so `ant apply` creates a separate agent.
+    But the `metadata` match of the orphan report then sees the agents of two projects as one
+    job pair. Must the apply step write the worktree project ID into the exported copy?
 
 ### 8.2 To verify on the VM
 
 | ID | Item |
 |---|---|
-| TV-1 | A plugin that is enabled at user scope and at project scope loads its `Stop` hook one time or two times |
-| TV-2 | `ant apply --lock-file <path outside the repo>`: the form of the lock keys, and whether a run from a different cwd matches them. Also: how a background process detects that a local `agent.md` differs from the applied version (a hash in the lock file, or a hash that `cc-session-scribe apply` records) |
+| TV-1 | A plugin that is enabled at user scope and at project scope loads its `Stop` hook one time or two times. The user scope is necessary for the global jobs (section 5.4) |
+| TV-2 | `ant apply --lock-file <path outside the repo>`: the form of the lock keys, and whether a run on files in a different temporary directory matches them. The apply exports the committed files to a temporary directory on each run (section 5.17) |
 | TV-3 | The API or `ant apply` rejects an unknown frontmatter key in a cloud `agent.md` |
 | TV-4 | `resources.add()` accepts a file resource on a live session, and the file appears in the container with no restart |
 | TV-5 | A session can remove a resource, and a removed resource still counts against the 999-file limit or not |
@@ -971,6 +1138,8 @@ dream result into a dedicated branch, and the framework never merges it.
 | TV-24 | The lead sends each scribe task to the same scribe helper thread across turns, so the child thread count stays low. The helper threads survive an idle period and a container recycle |
 | TV-25 | After a change of a helper file only, `ant apply` gives the lead a roster that points to the new helper version, or the lead needs a new version too |
 | TV-26 | The lead relays the sentinel line of the helper unchanged as the last line of its final `agent.message`. The fallback is the `agent.thread_message_received` event of the helper report on the primary stream |
+| TV-27 | The `Stop` hook output that makes Claude show the apply message and ask the user, for example `{"decision": "block", "reason": "..."}`. Also: `stop_hook_active` is true on the next `Stop` event, and the hook output with no message lets the session stop |
+| TV-28 | The apply gate fits inside the 100 ms budget of the hook: one `git show HEAD:<path>` and one hash for each cloud file of each job, for a project with three jobs and one global job. A faster form of the same content hash, for example `git rev-parse HEAD:<path>`, is a builder option |
 
 ## 9. What is left to the builder
 
@@ -978,13 +1147,20 @@ The builder decides these items inside the design. Each choice must agree with s
 
 - The exact TSV columns of the new state files. No migration from the old files exists
   (section 4.9).
-- The names of the new scripts (sender, waiter, sweep, `send`, `apply`) and the split of `lib.sh`.
+- The names of the new scripts (sender, waiter, sweep, `send`, `apply`, the scheduling command)
+  and the split of `lib.sh`.
+- The hash form of the apply gate, inside the limits of section 5.17: committed content only, and
+  the 100 ms budget of the hook (TV-28).
+- The text of the apply message that the hook returns, and the two steps of
+  `cc-session-scribe apply` in a Claude Code session: the plan, then the apply after the yes.
+- The `mkdir` apply lock of a job pair, and how long a sender waits on it.
 - The archive format and the naming of the delta files.
 - The resource count that causes a rotation, below 999, and the child thread count that causes a
   rotation, below 25.
 - The wall-clock cap of the waiter and the sweep interval.
 - The text of the scribe header and the dream header.
-- The scheduler units for the dream trigger and the sweep, behind the abstraction of section 9.3.
+- The scheduler units for the dream trigger and the sweep, behind the scheduling command of
+  section 9.3.
 - The rewrite of the three templates into the new form: a local job file, plus a cloud job dir with
   a lead `agent.md`, `scribe/agent.md`, `dream/agent.md` and `environment.yaml` (section 5.2).
 - The routing prompt of the lead (section 5.5).
@@ -996,7 +1172,7 @@ failed check of the verification spike, the builder does not pick a fallback (se
 
 ### 9.1 Verification spike (before any build phase)
 
-Coordinator's call. Before any build phase, a verification spike runs on the VM. It checks each TV
+Lei's decision. Before any build phase, a verification spike runs on the VM. It checks each TV
 item whose failure breaks the always-on session model.
 
 1. Run these items:
@@ -1021,22 +1197,27 @@ The spike uses test sessions, so its spend counts against the test budget of sec
   cents: `"2000"` is $20.00.
 - The test runner records the session-level `usage.list_cost` of each finished test session. It
   starts no new test session when the rest of the $20 is smaller than the budget of that session.
-- **Credential and workspace.** The API credential and the workspace of the VM stay an open setup
-  item for Lei at test-setup time (section 8.1, question 12). No key, no workspace ID and no agent
-  ID or session ID goes into the repository.
+- **Credential and workspace.** The credential step of section 9.3 reads the key on the VM. Which
+  API credential and which workspace the VM uses stay an open setup item for Lei at test-setup time
+  (section 8.1, question 12). No key, no workspace ID and no agent ID or session ID goes into the
+  repository.
 
 ### 9.3 Platform items
 
 The dev Mac runs macOS. The test VM runs Linux. The glue must run on both.
 
-- **Scheduler abstraction.** The dream trigger and the sweep run from a scheduler. Put the scheduler
-  behind a small abstraction:
+- **Scheduling command** (Lei's decision). The dream trigger and the sweep run from a scheduler.
+  One framework scheduling command picks the scheduler of the platform:
   - macOS: launchd.
   - Linux VM: cron or a systemd timer.
 
-  The scripts call the abstraction, and they never call `launchctl` directly.
-- **Credential pattern.** The Keychain credential pattern (`security ...` in the env file) works
-  only on macOS. The VM needs a different pattern (section 9.2).
+  The scripts call the scheduling command, and they never call `launchctl` directly.
+- **Credential step** (Lei's decision). One framework credential step reads the API key for each
+  `ant` call:
+  - macOS: the Keychain (`security ...`).
+  - Linux VM: a file outside the repository, or an environment variable.
+
+  No key goes into the repository. How each `ant` call sends the workspace ID is TV-13.
 - **Shell forms.** Keep the bash 3.2 forms and the `mkdir` locks. Use only forms that work with the
   BSD tools of macOS and the GNU tools of Linux, for example for `stat`, `date` and `sed -i`.
 
@@ -1059,14 +1240,16 @@ Lei's decision: start over (section 4.9).
 
 Run each test on the VM. Each test is pass or fail.
 
-1. A `Stop` hook in a project with two due jobs exits 0 in less than 100 ms:
+1. A `Stop` hook in a project with two due jobs and one global job exits 0 in less than 100 ms,
+   with the apply gate on the "all hashes equal" path:
    `time bash scripts/hook.sh < stop-event.json` prints less than 0.1 s real time.
 2. No `claude` process runs during a scribe turn: `pgrep -f 'claude -p'` prints nothing while a
    job session is `running`.
 3. A second `Stop` hook for the same segment sends no second message: the event list of the job
    session holds one `user.message` for the segment.
-4. A hook in a linked worktree uses the project ID of the main repository. The `sessions` file of
-   that project ID gets the send. No other project ID directory appears.
+4. Under `worktrees: merge`, a hook in a linked worktree uses the project ID of the main
+   repository. The `sessions` file of that project ID gets the send. No other project ID directory
+   appears.
 5. A file that matches the deny list never uploads: after a turn, `uploads` holds no path that
    matches `.env*`, `*.pem`, `*.key` or `credentials*`.
 6. A daily-journal dream writes back into the gitignored target:
@@ -1075,26 +1258,50 @@ Run each test on the VM. Each test is pass or fail.
    same before and after, and `git -C <target> branch --list 'scribe/*'` prints the job branch.
 8. A killed waiter loses no result: after `kill <waiter-pid>` and one sweep, `events` holds the ID
    of the last processed message.
-9. An agent version change rotates the session: after `cc-session-scribe apply` of a changed
-   `scribe/agent.md` and a yes, the next send goes to a new session ID in `sessions`.
+9. A committed edit of a known job applies with no question and rotates the session. Commit a
+   change of `scribe/agent.md`, and run one `Stop` hook. Then the hook returns no message, the
+   `version` in `assets` changes, and the next send goes to a new session ID in `sessions`.
 10. Each new session has a budget: `ant beta:sessions retrieve --session-id <id>` prints the
     `budget.max_list_cost` from `session-budget-usd`.
 11. A failed dream keeps the watermark. After an interrupted dream turn, `committed_through` in
     `watermarks` has the old value. The next cycle sends the dream message again.
 12. A removed lock file gives an orphan entry: the orphan report prints the agent ID that the old
     lock file held.
-13. A background process never runs `ant apply`. Remove the lock file, and run one `Stop` hook.
-    Then `log` holds a skip line for the job pair, the session has no new `user.message`, and
-    the lock file stays absent.
+13. No background process other than the apply gate runs `ant apply`. Change the `hash` of a job
+    in `assets` by hand, and run one sender, one sweep and one dream trigger, with no `Stop` hook.
+    Then `shasum` of the lock file prints the same value as before, `assets` keeps the hand-set
+    value, and `log` holds no `ant apply` line.
 14. Each role runs on its own model. The thread list of the session
     (`GET /v1/sessions/{sid}/threads`) shows the scribe helper thread with the `model` of
     `scribe/agent.md`, and the dream helper thread with the `model` of `dream/agent.md`.
 15. The lead reuses the helper threads. After three scribe turns and one dream turn, the thread list
     holds one scribe helper thread and one dream helper thread.
-16. A worktree copy is never applied. After a change of `agent.md` in a linked worktree only, the
-    dry-run plan of `cc-session-scribe apply` shows no change.
-17. A global job applies through its render copy.
-    `ls ~/.cc-session-scribe/<project-id>/render/<job>/agent.md` succeeds, the `name` of the lead
-    agent holds the project ID, and the orphan report covers that agent.
+16. Under `worktrees: merge`, a worktree copy is never applied. After a committed change of
+    `agent.md` in a linked worktree only, a `Stop` hook in that worktree leaves `assets` unchanged,
+    and the dry-run plan of `cc-session-scribe apply` shows no change.
+17. A global job runs as a job of the `~/.claude` project. A `Stop` hook in project P sends the
+    segment to the session of the `~/.claude` project in `~/.cc-session-scribe/<claude-id>/sessions`.
+    `~/.cc-session-scribe/<P-id>/sessions` holds no line for that job.
+    `<claude-id>` is the project ID of `~/.claude`, and `<P-id>` is the project ID of P.
 18. The test spend stays inside the test budget: the sum of the `usage.list_cost` of all VM test
     sessions is $20.00 or less.
+19. Under `worktrees: separate`, a hook in a linked worktree uses the project ID of that worktree.
+    `~/.cc-session-scribe/<worktree-id>/sessions` gets the send, and the uploaded Claude Code data
+    holds only the `~/.claude/projects/` directory of that worktree.
+20. A new job asks one time. Add and commit a new job, and run one `Stop` hook. Then the hook output
+    holds the apply message, and `assets` holds the line of the job with the state `asked`. A second
+    `Stop` hook with `stop_hook_active: true` returns no message. A third `Stop` hook after a "no"
+    returns no message.
+21. A yes to the ask applies the job. After the yes, Claude runs `cc-session-scribe apply <job>`.
+    Then `assets` holds the state `applied`, and the lock file holds the agent ID of the job.
+22. An edit that the user did not commit never applies. Change `scribe/agent.md` with no commit, and
+    run one `Stop` hook. Then the hook returns no message, and the `hash` and the `version` in
+    `assets` are unchanged.
+23. A new job with no committed version takes the ask path. Create a cloud job dir with no commit,
+    and run one `Stop` hook. Then the hook output holds the apply message, and the lock file holds
+    no agent of that job.
+24. A lost lock file never causes a background apply. Remove the lock file, commit a change of
+    `scribe/agent.md`, and run one `Stop` hook. Then the hook output holds the apply message, and
+    `ant beta:agents list` shows no new agent of the job pair.
+25. The scheduling command picks the platform scheduler. On the VM, the command prints a cron entry
+    or a systemd timer for the dream trigger and the sweep, and `launchctl` never runs.
