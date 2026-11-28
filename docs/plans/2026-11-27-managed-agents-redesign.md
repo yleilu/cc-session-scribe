@@ -154,7 +154,9 @@ The locks (D57). Each lock is a `mkdir` directory:
 
 - **The sender lock** of a job pair. The sender, the waiter and the rotation step take it before
   they write the manifest (section 3.6). A sender that finds the lock held waits a short time, then
-  exits. The next trigger sends the changes.
+  exits. The next trigger sends the changes. A waiter that finds the lock held waits for it and
+  never exits before its collect, because no other process collects its turn for it (coordinator's
+  call, D81).
 - **The apply lock** of a job pair. The background apply and the `apply` program take it. A sender
   that holds the sender lock and finds the apply lock held waits a short time. Then it removes the
   sender lock and exits, so that it never sends to a session of an old version.
@@ -164,11 +166,20 @@ The locks (D57). Each lock is a `mkdir` directory:
   the waiter (`last-cost`) and the `credential` script (section 3.12). The writers of `ledger` are
   the waiter and the rotation step. Each of them takes the file lock.
 
-Lock order (coordinator's call, D66). The apply holds the apply lock when its rotation step takes
+Lock order (D66). The apply holds the apply lock when its rotation step takes
 the sender lock. A sender holds the sender lock when it checks the apply lock. The sender waits only
 a short time for the apply lock, then removes its own lock, so these two never wait for ever. A
 process that holds a file lock takes no other lock. A hook that finds a file lock held waits a short
 time, then skips its write. The next hook runs the same check again.
+
+The rotation step can hold the sender lock, and in the apply also the apply lock, for up to the
+waiter bound of 30 minutes, while it waits for the current turn of the old session (D80). This
+causes no deadlock:
+
+- A sender that finds the sender lock held waits a short time, then exits.
+- The waiter of the old session holds no lock while it waits for `session.status_idle`. When it
+  then waits for the sender lock, it still holds no other lock.
+- The rotation step holds no file lock while it waits.
 
 Stale locks (coordinator's call, D67). Each lock directory holds a PID file of its holder. A process
 that acquires any lock first reads that PID file. When the holder is not alive, the process removes
@@ -494,7 +505,7 @@ not a framework mechanism. Each job can change it in the prompt of its lead.
 Two paths run `ant apply` (D11): the apply gate of the `Stop` hook, for a changed job that has an
 `applied` row, and the `apply` program, after a yes of the user. No other process runs it.
 
-On each turn, the hook first runs the removal step (coordinator's call, D78):
+On each turn, the hook first runs the removal step (D78):
 
 - Compare the job names of the rows of the `jobs` file of the project with the job set (section
   2.4). For each row whose job dir is gone, or whose lead no longer holds the `cc-session-scribe`
@@ -559,8 +570,8 @@ The background apply runs under the apply lock:
    When each declared credential is set, write the state `applied`. Otherwise write
    `needs-credential` (section 3.12).
 8. When the lock file shows a new version of the lead or of a helper, run the rotation step
-   (section 3.6): take the sender lock, collect the old session one time, then clear `session-id`
-   and `last-cost` (D65).
+   (section 3.6): take the sender lock, wait for the current turn of the old session, collect the
+   old session one time, then clear `session-id` and `last-cost` (D65, D80).
 9. Install, update or remove the schedule entries of the job pair from `scribe-cadence` and
    `dream-schedule` (section 3.10).
 10. Remove the locks.
@@ -660,8 +671,11 @@ The waiter is bash plus `ant`. It is never a `claude` process.
    has no `processed_at`, wait again (TV-9).
 4. Write the raw session status, the `stop_reason` and each `session.error` event to the log. An
    invalid vault credential does not stop the session. It gives a `session.error` event (`tools`).
-5. Collect, under the sender lock. The waiter uses the session ID that the sender passed to it as
-   an argument, never the `session-id` of the `jobs` row (D65):
+5. Collect, under the sender lock. When the lock is held, the waiter waits for it (coordinator's
+   call, D81). After a rotation of its session, the waiter writes no cost, because `session-id`
+   differs, and it finds no new files, because the rotation step already downloaded them. The
+   waiter uses the session ID that the sender passed to it as an argument, never the `session-id`
+   of the `jobs` row (D65):
    1. Read the session-level `usage.list_cost` of that session. When `session-id` in `jobs` still
       equals that ID, add the growth since `last-cost` to the ledger row of the job pair and the
       month, and write the new value to `last-cost` (TV-29). When `session-id` differs, a rotation
@@ -685,7 +699,8 @@ When a waiter dies, the next waiter of the job pair or the next scheduled trigge
 results of the session in `session-id`, because the collect depends only on the manifest and the
 session ID (D7). A rotation clears `session-id`, so no later waiter or trigger lists the old
 session. For this reason the rotation step collects the old session one time before it clears
-`session-id` (section 3.6, D65).
+`session-id` (section 3.6, D65). The rotation step first waits for the current turn of the old
+session, so that it collects the outputs and the cost of that turn too (section 3.6, D80).
 
 The write-back methods (D33, D58). A job can use more than one. The write-back does what the job
 declares:
@@ -738,10 +753,21 @@ The template defaults below are the coordinator's call (D79). Each template decl
    create (`tools`, `cli`). The sender writes the new ID to `session-id`, under the file lock of
    `jobs`.
 2. **Reuse.** Each later message goes to the same session.
-3. **Rotate.** The rotation step runs under the sender lock (D65):
-   1. Collect the old session one time: read its cost and add the growth to the ledger, then list
+3. **Rotate.** The rotation step runs under the sender lock (D65, D80):
+   1. Wait for `session.status_idle` of the old session, as step 3 of section 3.5 describes. The
+      wait has the same wall-clock bound as the waiter, default 30 minutes.
+   2. Collect the old session one time: read its cost and add the growth to the ledger, then list
       and download its outputs and run their write-back (section 3.5, step 5).
-   2. Only then clear `session-id` and `last-cost`, under the file lock of `jobs`.
+   3. Only then clear `session-id` and `last-cost`, under the file lock of `jobs`.
+
+   The wait ends early when the old session has no running turn and can get none: the session is
+   `terminated` or archived, or it shows a `session.error` event and no running turn. The rotation
+   step then collects at once (coordinator's call, D81).
+
+   When the wait reaches the bound, the rotation step collects the outputs and the cost that exist,
+   then clears `session-id` and `last-cost`. It writes to the log that outputs and cost that the
+   old session writes after the clear may be missed (D80, coordinator's call D81). The lock order
+   of section 2.1 shows that this wait causes no deadlock.
 
    The next send creates a new session. The framework rotates in these cases:
    - An apply changes the version of the lead or of a helper. A session keeps its pinned versions
@@ -839,6 +865,7 @@ is TV-36.
 |---|---|
 | A send or a turn fails | The cursor of the agent does not advance. The next trigger sends a message also with no new file, so the agent processes the same content again (D19, D74) |
 | A rotation finds a turn that no waiter collected | The rotation step collects the old session one time before it clears `session-id` (section 3.6, D65) |
+| A rotation starts while a turn of the old session runs | The rotation step waits for `session.status_idle` up to the waiter bound, then collects. A `terminated` or archived session, or one with a `session.error` event and no running turn, ends the wait at once. At the bound, the step collects what exists and writes to the log that outputs and cost written after the clear may be missed (section 3.6, D80, D81) |
 | A lock holder dies | The next process that acquires the lock finds the holder not alive and removes the lock first (section 2.1, D67) |
 | The platform reschedules a turn | The session shows `session.status_rescheduled`. The waiter keeps its wait |
 | The waiter dies | The next waiter or scheduled trigger collects (section 3.5) |
@@ -1173,8 +1200,8 @@ the current specs.
   their removal at export, the memory store, the roster, the apply gate with its `disk` source, the
   recovery after a lost lock file, the services and the vault of each job pair, the `credential`
   command, the schedule entries, the three budget layers and the ledger, the three lock kinds with
-  the stale-lock rule, the rotation step that collects the old session, the `dispatch` file of
-  each observed session, the git write-back with a declared `ref` and an optional merge, the
+  the stale-lock rule, the rotation step that waits for and collects the old session, the
+  `dispatch` file of each observed session, the git write-back with a declared `ref` and an optional merge, the
   redaction of the transcripts, the template drift reminder, the native compaction with no
   fallback and the plugin command.
 - Readings of the principles, with no principle edit. The spec revision states each reading in the
@@ -1556,6 +1583,24 @@ Run each test on the VM. Each test is pass or fail.
     of the month grew by the `usage.list_cost` of the old session, within one cent, and the ledger
     holds one row for the job pair and the month. `jobs` holds an empty `session-id` and an empty
     `last-cost` (D65).
+
+    Then check a running turn. Send a long dream task that writes one output at its end. While the
+    turn runs, commit a change of `dream/agent.md` and run one `Stop` hook. The log shows that the
+    rotation step waited for `session.status_idle` of the old session before the collect. The
+    manifest holds a `down` line for the output of that turn. The ledger row grew by the final
+    `usage.list_cost` of the old session, within one cent. `jobs` holds an empty `session-id` and
+    an empty `last-cost`.
+
+    Then check the bound. Set the bound to one minute, and repeat the running-turn check with a turn
+    that runs longer than one minute. The rotation step clears `session-id` and `last-cost` after
+    one minute. The log holds the warning that outputs and cost written after the clear may be
+    missed (D80, D81).
+
+    Then check a terminated session. Send a long dream task. While the turn runs, archive the test
+    session with `ant beta:sessions archive <session ID> --beta managed-agents-2026-04-01`. Then
+    commit a change of `dream/agent.md` and run one `Stop` hook. The log shows that the rotation
+    step ended its wait within one minute and did not wait for the bound. `jobs` holds an empty
+    `session-id` and an empty `last-cost` (D81).
 65. A git write-back with `merge: true` merges into the declared ref. Give the declared `ref` in the
     target a commit that the bundle does not hold, and run one dream turn. `git -C <target> log -1
     --format=%P <ref>` prints two parents, and the output of `job-verify` flags the merge opt-in
@@ -1648,7 +1693,7 @@ Run each test on the VM. Each test is pass or fail.
 | D63 | The companion-skill warning | A. Remove it. B. Keep it | A. `job-verify` gives no companion warning. It still checks that each declared skill resolves. Supersedes the warning part of D16 | Lei | Lei's words: "A." |
 | D64 | The `asked` state of the apply gate | Not recorded | After an ask, `jobs` holds the new `job-hash` with `asked`. A `git` source with an `asked` row and a new `job-hash` asks again. Test 46 follows this rule | Coordinator | The review found that test 46 and the gate table disagreed, and that the table had no case for a `git` source with an `asked` row |
 | D65 | Rotation and the waiter | Not recorded | The sender passes the session ID to the waiter as an argument. The waiter lists the outputs and reads the cost of that ID. It writes `last-cost` only when `session-id` in `jobs` still equals that ID. The rotation step takes the sender lock, collects the old session one time, and only then clears `session-id` and `last-cost` | Coordinator | Without it, a rotation loses the outputs and the cost of a turn that no waiter collected, and a late waiter writes a wrong `last-cost` |
-| D66 | Lock order | Not recorded | A sender waits only a short time for the apply lock, then removes the sender lock and exits. A process that holds a file lock takes no other lock. A hook that finds a file lock held skips its write | Coordinator | The rotation step of the apply takes the sender lock while it holds the apply lock, so a sender that waited for ever for the apply lock would cause a deadlock |
+| D66 | Lock order | Not recorded | A sender waits only a short time for the apply lock, then removes the sender lock and exits. A process that holds a file lock takes no other lock. A hook that finds a file lock held skips its write | Lei (the coordinator proposed it) | The rotation step of the apply takes the sender lock while it holds the apply lock, so a sender that waited for ever for the apply lock would cause a deadlock. Lei's words: "OK." |
 | D67 | Stale locks | A lazy housekeeping step (section 3.8). A check at each acquisition | Each acquisition of any lock removes the lock first when its holder is not alive. The holder writes a PID file inside the lock directory. Supersedes the stale-lock part of D23 and of the housekeeping | Coordinator | The housekeeping ran under the sender lock, so it could never remove a stale sender lock |
 | D68 | `dispatch` files and the sessions that a global job observes | Not recorded | The hook creates the `dispatch` file of a session for each job, count form and time form. Each send of a global job uploads the transcript of each session that has a `dispatch` file of the job, from whichever project, the triggering session included. The housekeeping removes the `dispatch` file of an ended session only after a send uploaded the last bytes of that session. Extends D49 | Coordinator | A time-form global job had no `dispatch` file, and the cleanup could drop the last bytes of a session |
 | D69 | Scope of the redaction | Not recorded | The redaction covers the transcripts only. It does not scan the repository bundle or the `sync` paths. Only the deny list guards those. Section 7.1 item 5 and D53 state it | Coordinator | The earlier text said that the redaction removes each secret before the upload, which claimed more than the design does |
@@ -1660,5 +1705,7 @@ Run each test on the VM. Each test is pass or fail.
 | D75 | When the `dispatch` count advances | Not recorded | Only after the sender sent a message. A skipped or locked-out trigger keeps the old count | Coordinator | When the hook advanced the count, a skipped trigger lost the lines until the cadence came again |
 | D76 | Boundary of a transcript part | Not recorded | Each part ends at a line boundary | Coordinator | A split line can hide a secret from the redaction rules |
 | D77 | A job key for the redaction | Not recorded | No job key turns the redaction off. `job-verify` rejects a key that tries to. Test 40 checks this, in place of an undefined `redaction: false` key | Coordinator | Section 4 never defined a redaction key |
-| D78 | Removal of a job from the project | Not recorded | An explicit removal step of the hook. A job dir that is gone, or a lead with no `cc-session-scribe` key, has its schedule entries and its `jobs` row removed, and the log holds the removal. A global job in `disabled-jobs` only leaves the job set of that project | Coordinator | Test 25 needs the step. A global job keeps its entries, because other projects still use it |
+| D78 | Removal of a job from the project | Not recorded | An explicit removal step of the hook. A job dir that is gone, or a lead with no `cc-session-scribe` key, has its schedule entries and its `jobs` row removed, and the log holds the removal. A global job in `disabled-jobs` only leaves the job set of that project | Lei (the coordinator proposed it) | Test 25 needs the step. A global job keeps its entries, because other projects still use it. Lei's words: "OK." |
 | D79 | Earlier coordinator's calls, now marked | Not recorded | No change of behavior. The template write-back defaults of section 3.5. An on-demand run obeys the budget caps. `limited` networking with no extra hosts is the default. A declared skill that resolves in no directory stops the apply of that job. The `worktrees` precedence rule of section 2.4. An uncommitted edit of a tracked job never applies (D11, D26) | Coordinator | The review asked that each of these show as a call that Lei can reverse |
+| D80 | Rotation while a turn of the old session runs | A. Wait for the turn, then collect. B. Collect at once | A. The rotation step waits for `session.status_idle` of the old session, up to the waiter bound (30 minutes). Then it collects the outputs and the cost, and clears `session-id` and `last-cost`. At the bound, it collects what exists, clears, and writes to the log that the cost may be under-counted | Lei | A collect at once misses the outputs and the cost of the running turn. The wait causes no deadlock (section 2.1). Lei's words: "A." |
+| D81 | Three gaps in the rotation wait of D80 | Not recorded | 1. At the bound, the log says that outputs and cost that the old session writes after the clear may be missed, not only the cost. The behavior of D80 does not change. 2. The wait ends early, with a collect at once, when the old session is `terminated` or archived, or shows a `session.error` event and no running turn. 3. A waiter that finds the sender lock held waits for it and never exits before its collect. After a rotation, it writes no cost and finds no new files | Coordinator | 1. The turn can still write outputs after the clear. 2. Such a session never becomes idle, so the wait would last the full bound. 3. No other process collects the turn of a waiter that exits, and the wait causes no deadlock (section 2.1) |
