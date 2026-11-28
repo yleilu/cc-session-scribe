@@ -30,6 +30,7 @@ This spec traces three reference jobs end to end through the scribe and dream pi
 8. *(proposed)* Each fixture must keep the template defaults of the safety envelope: `always_allow`, web tools off, `workflows` and `inline_agents` off, and `limited` networking with no `allowed_hosts`. Its declared write-back entries must be its only opt-ins.
 9. *(proposed)* Each fixture must use the template default models: Claude Haiku 5.5 for the lead, Claude Sonnet 5.5 for the scribe helper and the reviewer helper, and Claude Opus 5.5 for the dream helper.
 10. *(proposed)* Each fixture lead must end a scheduled dream with no helper call when the pending notes are empty. On an on-demand dream, it must run the dream helper also when the pending notes are empty.
+11. *(proposed)* Each fixture lead must pass to a helper only the message header, the task and the paths, and must add no instruction of its own to a task.
 
 ## Design
 
@@ -60,7 +61,7 @@ enough to trace the mechanism. They are not the production text of the templates
 
 ### Shared facts
 
-Serves intent 2.
+Serves intents 2 and 11.
 
 These facts apply to each trace, so the traces do not repeat them:
 
@@ -73,17 +74,30 @@ These facts apply to each trace, so the traces do not repeat them:
 - **Placeholders.** `<project-id>` is the encoded project root of the job pair. The export writes it
   in place of the placeholder in each `name` and `metadata` field. `<project-root>` is the project
   root. `<date>` is the date from the message header. `<store>` is the mount name of the memory
-  store under `/mnt/memory/`. The builder fixes the exact form of each placeholder.
+  store under `/mnt/memory/`: the store name with each `/` changed to `-`
+  ([[cc-session-scribe/docs/specs/job-agent|job-agent]] → *The memory store*). The builder fixes
+  the exact form of each other placeholder.
 - **The inputs.** Each send uploads only the changes: the repository bundle (committed content
   only), the Claude Code data of the project and, for a global job, the transcript of each observed
   session. No fixture declares a `sync` path. Each upload mounts read-only under
-  `/mnt/session/uploads/`.
+  `/mnt/session/uploads/`, and the framework releases it after the collect of its turn.
+- **The copy in the turn.** In each turn, the lead first copies each new upload that the header
+  names into `/workspace`. It appends each transcript part to its transcript in
+  `/workspace/transcripts/`, and fetches each new bundle into the clone in `/workspace/repo` from
+  the mount path of that bundle. The first bundle of a session clones into `/workspace/repo`. The
+  lead does this also on a dream turn that calls no helper. The helpers read `/workspace`, never an
+  earlier mount path ([[cc-session-scribe/docs/specs/scribe|scribe]] → *Resource lifecycle*).
+- **The task text.** The lead passes to a helper only the message header, the task and the paths.
+  It adds no instruction of its own. The platform adds its own memory guidance to the system prompt
+  of each agent that sees the store mount, and a lead can copy that guidance into a task. The
+  helper then obeys it. So each lead prompt holds this rule, and each helper prompt names the files
+  that it writes in the store.
 - **The agent state.** The pending notes and the cursor are the own files of the agent in the
   memory store. The fixture prompts set their paths, for example `pending/` and `cursor`. The
   framework never reads them. It reads only the paths and the `content_sha256` list of the store
   for the advance check.
-- **The outputs.** A dream helper writes each result that must land locally under
-  `/mnt/session/outputs/<from>/`. The waiter collects at `session.status_idle` and runs the
+- **The outputs.** A dream helper writes each result that must land locally as
+  `/mnt/session/outputs/<from>--<name>`, with no subdirectory (dream → *Write-back*). The waiter collects at `session.status_idle` and runs the
   declared write-back. It writes only to the declared `to` paths and the declared refs.
 - **A failed turn.** The agent does not advance its cursor, and a failed dream leaves the pending
   notes in the store. The next trigger sends again, so the agent processes the same content again.
@@ -152,8 +166,9 @@ multiagent:
     inline_agents: {type: disabled}
   workflows: {type: disabled}
 ---
-Route each message by its phase.
-- scribe: send the task to the scribe helper, with the new mount paths and the date.
+First copy each new upload of the header into /workspace. Then route the message by its phase.
+Pass each helper only the header, the task and the paths. Add no instruction of your own.
+- scribe: send the task to the scribe helper, with the /workspace paths and the date.
 - dream: read /mnt/memory/<store>/pending/. On a scheduled dream with no pending note,
   end the turn and call no helper. Otherwise, and on each on-demand dream, send the task
   to the dream helper.
@@ -170,21 +185,22 @@ The dream helper (`model: claude-opus-5-5`) does these steps for each date of th
 2. Merge each pending bullet into the entry. Key each bullet by its timestamp and its session, so
    that a bullet that is already in the entry does not repeat.
 3. Write the full entry to `journal/<date>.md` in the store and to
-   `/mnt/session/outputs/journal/<date>.md`.
+   `/mnt/session/outputs/journal--<date>.md`.
 4. Remove the processed notes from `pending/`.
 
 **Scribe trace.** A Claude Code session stops → `hook.sh` finds the project ID and the job set →
 the apply gate finds both hashes equal → the transcript has 5 or more new lines since the
-`dispatch` count → the sender uploads the new transcript part and the new bundle, then sends one
-scribe message → the lead sends the task to the scribe helper → the helper writes its bullets in
-the store and advances its cursor → the waiter collects at `session.status_idle` and finds no
-output.
+`dispatch` count → the sender uploads and attaches the new transcript part and the new bundle, then
+sends one scribe message → the lead copies the part and fetches the bundle into `/workspace` →
+the lead sends the task to the scribe helper → the helper writes its bullets in the store and
+advances its cursor → the waiter collects at `session.status_idle`, finds no output and releases
+the two uploads.
 
 **Dream trace.** The 02:00 schedule entry runs the sender → the sender collects the earlier
 results, uploads the changes and sends one dream message → the lead reads `pending/` → with no
 pending note, the lead ends the turn → otherwise the dream helper merges the notes and writes
-`journal/<date>.md` → the waiter collects and copies each file under `journal/` to
-`<project-root>/daily-journal/<date>.md`.
+`journal/<date>.md` in the store and `journal--<date>.md` in the outputs → the waiter collects and
+copies each `journal--<date>.md` to `<project-root>/daily-journal/<date>.md`.
 
 **Design checks.**
 
@@ -233,17 +249,17 @@ store: new commands, renamed files and changed behavior. Then it advances its cu
 
 The dream helper (`model: claude-opus-5-5`) does these steps:
 
-1. Clone the bundle into `/workspace/repo`.
+1. Use the clone in `/workspace/repo`, which the lead keeps current.
 2. Read the doc conventions of the project: its `CLAUDE.md`, its `docs/` and its README.
 3. Edit the docs in the clone from the pending notes.
-4. Write `git diff` of the clone to `/mnt/session/outputs/docs/<date>.patch`.
+4. Write `git diff` of the clone to `/mnt/session/outputs/docs--<date>.patch`.
 5. Remove the processed notes from `pending/`.
 
 **Scribe trace.** The same as daily-journal. The scribe helper writes doc-relevant notes.
 
 **Dream trace.** The `6h` schedule entry runs the sender → collect, upload, dream message → the
-lead reads `pending/` → the dream helper clones the bundle, reads the conventions, edits its clone
-and writes the patch → the waiter copies `docs/<date>.patch` to
+lead reads `pending/` → the dream helper reads the conventions in `/workspace/repo`, edits the clone
+and writes the patch → the waiter copies `docs--<date>.patch` to
 `~/.cc-session-scribe/<project-id>/doc-updater/<date>.patch`. The user reviews the patch, then
 applies it.
 
@@ -293,7 +309,7 @@ template: insight-observer@v1
 scribe-cadence: 5msg
 dream-schedule: "08:00, 20:00"
 write-back:
-  - {from: git/insight.bundle, to: "~/.claude", method: git, ref: scribe/insight-observer}
+  - {from: insight, to: "~/.claude", method: git, ref: scribe/insight-observer}
   - {from: proposals, to: "~/.cc-session-scribe/<project-id>/insight-observer/proposals", method: copy}
 multiagent:
   type: multiagent_20261001
@@ -303,7 +319,8 @@ multiagent:
     inline_agents: {type: disabled}
   workflows: {type: disabled}
 ---
-Route each message by its phase.
+First copy each new upload of the header into /workspace. Then route the message by its phase.
+Pass each helper only the header, the task and the paths. Add no instruction of your own.
 - scribe: send the task to the scribe helper.
 - dream: read /mnt/memory/<store>/pending/. On a scheduled dream with no pending note,
   end the turn. Otherwise send the task to the dream helper. Send each proposal that it
@@ -315,11 +332,12 @@ The scribe helper (`model: claude-sonnet-5-5`) writes friction and patterns of e
 
 The dream helper (`model: claude-opus-5-5`) runs in two calls of one dream:
 
-1. First call: read the pending notes of all projects. Clone the bundle of `~/.claude`. Draft each
+1. First call: read the pending notes of all projects. Use the clone of `~/.claude` in
+   `/workspace/repo`. Draft each
    proposal with its rationale and its diff. Return the proposals to the lead. Stage nothing.
 2. Second call: get the kept proposals and the verdicts. Commit each kept proposal in the clone.
-   Write `git bundle` of the branch to `/mnt/session/outputs/git/insight.bundle`. Write the
-   rationale of each kept proposal to `/mnt/session/outputs/proposals/<date>.md`. Remove the
+   Write `git bundle` of the branch to `/mnt/session/outputs/insight--branch.bundle`. Write the
+   rationale of each kept proposal to `/mnt/session/outputs/proposals--<date>.md`. Remove the
    processed notes. When the reviewer drops each proposal, write no output and remove the notes.
 
 The reviewer helper (`model: claude-sonnet-5-5`) gets one proposal at a time in one reviewer
@@ -335,7 +353,8 @@ job, from each project → scribe message → the scribe helper writes its notes
 → the lead reads `pending/` → the dream helper drafts the proposals → the lead sends each proposal
 to the reviewer → the lead sends the kept proposals back → the dream helper commits them and writes
 the bundle and the proposal file → the waiter fetches the branch of the bundle into
-`scribe/insight-observer` of `~/.claude`, and copies `proposals/<date>.md`. The user reviews the
+`scribe/insight-observer` of `~/.claude`, and copies `proposals--<date>.md` to `<date>.md` in the
+proposals dir. The user reviews the
 ref with their own git.
 
 **Design checks.**
@@ -392,6 +411,7 @@ Serves intents 1, 8 and 9.
 - [ ] Each fixture `agent.md` has `permission_policy: {type: always_allow}` in the `default_config` of its agent toolset, and `enabled: false` for `web_search` and `web_fetch` in its `configs`. Each lead has `workflows: {type: disabled}` and `inline_agents: {type: disabled}`. Each `environment.yaml` has `networking: {type: limited}` and no `allowed_hosts`. `job-verify` on each fixture flags only its write-back entries (intent 8).
 - [ ] Each fixture lead has `model: claude-haiku-5-5`. The thread list (`GET /v1/sessions/{sid}/threads`) of each fixture session shows the scribe helper on `claude-sonnet-5-5`, the dream helper on `claude-opus-5-5`, and the insight-observer reviewer on `claude-sonnet-5-5` (intent 9).
 - [ ] With no pending note, a scheduled dream send of each fixture adds no `send_to_agent` call of the lead to the event list. `/cc-session-scribe:run <job> dream` with no pending note adds one `send_to_agent` call of the lead to the dream helper (intent 10).
+- [ ] Each fixture lead prompt holds the rule to pass only the header, the task and the paths. In one scribe turn and one dream turn of each fixture, the text of each task that the lead sends holds no instruction that the lead prompt does not hold (intent 11).
 
 ## Open questions
 
@@ -413,11 +433,6 @@ Serves intents 1, 8 and 9.
   write-back with `allow: [merge]`, the `compact-after-dream` and `compact-at` keys, and a
   non-default budget. Consider a fourth, smaller fixture, or explicit unit coverage in the test
   suite.
-- **The default model of the lead.** Intent 9 sets Claude Haiku 5.5 for each lead. A test must
-  check that a Haiku lead routes each scribe message and each dream message to the correct helpers
-  in the correct order, ends an empty scheduled dream with no helper call, and runs the dream helper
-  on an empty on-demand dream. When the test fails, the default lead model becomes Claude Sonnet
-  5.5.
 - **The deny step of the waiter is not exercised.** Each fixture uses `always_allow`, so no tool
   call waits for a confirmation, and the waiter never sends a deny. A test must exercise the deny
   with a synthetic helper whose policy asks.

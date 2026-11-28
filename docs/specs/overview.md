@@ -173,6 +173,7 @@ commit ever holds it.
     jobs                                   # TSV: one row for each job
     <job>/
       manifest                             # TSV: direction  path  size  hash  file-id
+                                           #      copy-id  resource-id  session-id  state
       dispatch/<cc-session-id>             # one integer: transcript line count at the last send
 ```
 
@@ -184,7 +185,7 @@ commit ever holds it.
 | `locks/` | Holds the three lock kinds | See *Locks* |
 | `claude-lock.json` | Maps each job file to its cloud ID | Without it, `ant apply` creates a second copy of each piece |
 | `jobs` | Holds the apply state and the session of each job | The apply gate and the sender need them on each turn |
-| `manifest` | Records each upload and download of the job pair | The sender uploads only changes, and the waiter downloads only changes |
+| `manifest` | Records each upload and download of the job pair, with the IDs and the state of each attach | The sender uploads only changes, the waiter downloads only changes, and the release of an upload needs its session resource ID |
 | `dispatch/` | Names each Claude Code session that the job observes, with its transcript line count at the last send | The count-form cadence needs a count inside 100 ms. A send of a global job needs the list of the sessions to sync |
 
 The `jobs` TSV has one row for each job of the project:
@@ -269,11 +270,11 @@ declares a service. The sender creates the session.
 | Lead agent | Routes each message to the helpers | The job sets its roster, and the framework knows only two entry points |
 | Helper agents | Do the job work of one role each | Each role needs its own prompt and model |
 | Environment | Sets a cloud container with `limited` networking | A session needs one |
-| Memory store | Holds the pending notes, the cursor and the other state of the agent, mounted at `/mnt/memory/<store>/` | The state must survive a session rotation with no download and no upload again |
+| Memory store | Holds the pending notes, the cursor and the other state of the agent, mounted at `/mnt/memory/<store>/`. `<store>` is the store name with each `/` changed to `-`, for example `/mnt/memory/cc-session-scribe-<project-id>-<job>/` | The state must survive a session rotation with no download and no upload again |
 | Custom skills | Carry the declared skills to the helpers | A cloud agent cannot read the local skills |
 | Vault | Holds the credentials of the services of the job, one vault for each job pair | A credential must never go into a file, a prompt or a message, and the sandbox must never see it |
 | Job session | Runs the lead and the helper threads, and queues the messages | One context for each job pair, and the server queue replaces a local queue |
-| Uploaded files | Give the agent the repository bundle, the transcripts and the declared sync paths, read-only under `/mnt/session/uploads/` | The agent has no other path to the local data |
+| Uploaded files | Give the agent the repository bundle, the transcripts and the declared sync paths, read-only under `/mnt/session/uploads/`. Each upload stays attached only until the collect of the turn that processed it, and the session holds at most 500 file resources ([[cc-session-scribe/docs/specs/scribe\|scribe]] → *Resource lifecycle*) | The agent has no other path to the local data |
 | Output files | Carry each result that must land locally, under `/mnt/session/outputs/` | The write-back has no other source |
 
 The memory store holds the own files of the agent. The job prompts set their paths and their
@@ -297,7 +298,10 @@ and its `metadata`:
 
 The builder picks the exact name form, the `metadata` keys and the form of the placeholder.
 
-**Keep the pieces.** The framework never archives or deletes a cloud piece. A rotated session stays
+**Keep the pieces.** The framework never archives or deletes an agent, an environment, a memory
+store, a custom skill, a vault or a session. It deletes only the workspace files and the session
+resources of the uploads, as the resource lifecycle says
+([[cc-session-scribe/docs/specs/scribe|scribe]] → *Resource lifecycle*). A rotated session stays
 in the Console as a debug record. A job that leaves the project keeps its cloud pieces. A cleanup
 command runs only on an explicit request of the user.
 
@@ -354,11 +358,13 @@ entry, and the plugin command. In short, the sender:
 2. waits a short time while the apply lock of the job pair is held.
 3. runs the checks: the `jobs` row is `applied`, and no budget is reached (see *Budgets and the
    ledger*).
-4. retrieves the session in `session-id`. When the session is `terminated`, or its resource count
-   nears 999, or its child thread count nears 25, it runs the rotation step first. Then it creates
+4. retrieves the session in `session-id`. When the session is `terminated`, or its child thread
+   count nears 25, it runs the rotation step first. Then it creates
    a session when `session-id` is empty. The rotation step is in
    [[cc-session-scribe/docs/specs/dream|dream]] → *Session lifecycle and rotation*.
-5. uploads only the changed inputs.
+5. uploads only the changed inputs, and attaches them in batches that stay under the limit of 500
+   file resources. The waiter releases each upload after the collect of its turn
+   ([[cc-session-scribe/docs/specs/scribe|scribe]] → *Resource lifecycle*).
 6. sends one `user.message` with a header that names the phase.
 7. forks one waiter, with the session ID of the send as an argument, and exits.
 

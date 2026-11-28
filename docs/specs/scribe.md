@@ -39,6 +39,7 @@ are in other specs, and this spec does not repeat them.
 20. *(proposed)* Each send of a global job must sync the transcript of each Claude Code session that has a `dispatch` file of that job, from each project.
 21. *(proposed)* The sender must never upload a file of the Claude Code data or of a `sync` path that matches the deny list. A job can add a deny-list pattern, but it can never remove one.
 22. *(proposed)* Before each upload, the sender must replace each secret-like string in a transcript with `[REDACTED]`. No job can turn the redaction off.
+23. *(proposed)* The framework must keep the file resources of a job session below the limit of 500 with a resource lifecycle, not with a session rotation at a resource count. An upload must stay attached only until the collect of the turn that processed its message, and the sender must never attach a file past the limit.
 
 ## Design
 
@@ -138,8 +139,8 @@ Serves intents 3, 4, 11 and 12.
    the checks: the `jobs` row of the job is `applied`, and no budget layer is reached. On a failed
    check, the sender writes the reason to the log and exits. The `jobs` states and the budget
    layers are in [[cc-session-scribe/docs/specs/overview|overview]] → *Local state* and *Budgets and the ledger*.
-3. The sender retrieves the session in `session-id`. When the session is `terminated`, or a limit
-   of the session is near, the sender runs the rotation step first. When `session-id` is empty,
+3. The sender retrieves the session in `session-id`. When the session is `terminated`, or its
+   child thread count nears 25, the sender runs the rotation step first. When `session-id` is empty,
    the sender creates a job session. The rotation cases and the create are in dream → *Session
    lifecycle and rotation*.
 4. The sender computes the sync list in memory and uploads only the changes (see *Sync in*). When
@@ -165,13 +166,14 @@ and processes them in order, and it can merge queued messages into one turn.
 
 ### Sync in
 
-Serves intents 4 and 20.
+Serves intents 4, 20 and 23.
 
 The sync input of a job pair holds these inputs, and nothing else:
 
 1. **The repository**, as `git bundle create <file> --all`, with all branches and the unpushed
    commits. After a new commit, the sender uploads one incremental bundle. The agent clones the
-   bundle into `/workspace/repo`. The cloud sees committed content only. No uncommitted change goes
+   first bundle into `/workspace/repo`, and fetches each later bundle into that clone (see
+   *Resource lifecycle*). The cloud sees committed content only. No uncommitted change goes
    up.
 2. **The Claude Code data of the project**: each directory of the project under
    `~/.claude/projects/`, minus the deny list. Under `worktrees: merge`, that is the directory of the
@@ -197,31 +199,96 @@ and each download of the job pair:
 | `path` | The local path of an upload, or the output path of a download. A part file has its offset in its name |
 | `size` | The byte count. For a transcript part, the byte count of the local byte range, before the redaction |
 | `hash` | The hash of the file. For a part file, the hash of the transcript from byte 0 to the end of the part |
-| `file-id` | The cloud file ID |
+| `file-id` | For an upload, the workspace file ID that the upload returns. For a download, the file ID of the output |
+| `copy-id` | For an upload, the session-scoped file ID that the attach makes. Empty for a download |
+| `resource-id` | For an upload, the session resource ID (`sesrsc_…`) of the attach. Empty for a download |
+| `session-id` | The job session of the attach or of the download |
+| `state` | For an upload, `attached` or `released` (see *Resource lifecycle*). Empty for a download |
+
+Each attach makes a new session-scoped file ID, so a file ID never identifies a local file. The
+change check uses the path and the hash. The builder picks how the manifest marks an upload as
+released.
 
 The upload rules:
 
-1. Read each file of the sync list, minus the deny list. Compare it with the manifest.
+1. Read each file of the sync list, minus the deny list. Compare it with the `up` lines of the
+   current job session in the manifest. A file with no `up` line of that session counts as new.
 2. A transcript is append-only. For a known transcript, upload only the new byte range as one part
    file, for example `<name>.jsonl.part-<offset>`. The first upload is the part at offset 0.
 3. Each part ends at a line boundary. The sender cuts the range after the last complete line, and
    the next part starts at the rest. So the redaction never sees a split line.
 4. Upload each other file whole when its hash differs from the manifest.
 5. Write one manifest line for each upload.
-6. Add each upload as a resource of the job session, with `resources.add()`.
+6. Attach each upload to the job session, as *Resource lifecycle* says.
 
 The rewrite check. The uploaded size of a transcript is the offset plus the size of its last part.
 The transcript was rewritten when its current size is smaller than the uploaded size, or when the
 hash of its bytes from 0 to the uploaded size differs from the manifest. Then the sender uploads the
 whole transcript again as a new base and writes the reason to the log.
 
-In the container, each upload mounts read-only under `/mnt/session/uploads/`. The agent copies the
-parts of a transcript into `/workspace/`, joins them in offset order from the newest base, and reads
-the result as the full transcript. The agent tells a new base from an older one by its name.
+In the container, each upload mounts read-only under `/mnt/session/uploads/`. In the turn of its
+message, the agent copies the parts of a transcript into `/workspace/`, joins them in offset order
+from the newest base, and reads the result as the full transcript. The agent tells a new base from
+an older one by its name.
 
 A failed part upload writes no manifest line and sends no message. The next sync uploads the same
 range again. A lost manifest makes each file count as new, so each transcript goes up as a new base,
 and the agent uses only the newest base.
+
+### Resource lifecycle
+
+Serves intents 4 and 23.
+
+A job session holds at most 500 file resources, at create and through `resources.add()`. The API
+refuses the 501st with `400`. A delete of a session resource frees one slot. The framework keeps
+the count low with a lifecycle, so it needs no rotation at a resource count:
+
+1. **Upload and attach.** The sender uploads each changed file to the Files API of the workspace.
+   It attaches the file to the job session with `resources.add()`, at a mount path that is new for
+   each upload. The attach adds the file to the running container with no restart. The sender
+   writes the file ID, the session-scoped file ID and the session resource ID into the manifest
+   line of the upload, with the state `attached`.
+2. **Remove the workspace file.** After the attach succeeds, the sender deletes the workspace file.
+   The session copy is independent of it and stays readable. The sender also uploads each file with
+   an expiry (`--expires-in-seconds`), so that a failed delete never keeps the file for ever. The
+   builder picks the expiry, from 3,600 to 7,776,000 seconds.
+3. **Copy in the turn.** The agent copies each new upload into `/workspace` in the turn of its
+   message. It joins the transcript parts and copies the other files. It fetches each new bundle
+   into `/workspace/repo` from the mount path of that bundle, for example
+   `git fetch /mnt/session/uploads/<new bundle> '+refs/heads/*:refs/remotes/origin/*'`. The
+   `origin` of an earlier clone names the mount path of an earlier bundle, and that path is gone
+   after its release, so a plain `git fetch` fails. The job prompts hold this step
+   ([[cc-session-scribe/docs/specs/job-agent|job-agent]] → *The two entry points and the lead*).
+4. **Release.** After the collect of the turn, the waiter deletes the session resource of each
+   upload that the turn processed, and marks the upload `released` in the manifest. The release
+   rules are in [[cc-session-scribe/docs/specs/dream|dream]] → *Collect*. After a delete, the mount
+   file is gone at once, and the copy in `/workspace` stays, also across a container recycle. Only
+   the unread uploads stay attached.
+5. **Batches.** The sender never attaches a file past the limit. Before it attaches, it counts the
+   uploads that the manifest marks `attached` for the session. When the changed files need more
+   slots than the session has free, minus a margin that the builder picks, the sender attaches one
+   batch that fits and sends the message for that batch. The other files stay unsent. The parts of
+   one transcript go in offset order, and a part never goes in a batch before its base. After the
+   release of a batch, the waiter forks one sender for the next batch (dream → *Collect*). So the
+   first sync of a large project goes up in batches, and the agent reads each batch before the
+   framework releases it and attaches the next.
+6. **Before a rotation.** The rotation step deletes each remaining session resource of the old
+   session before it clears `session-id` (dream → *Session lifecycle and rotation*). An archived
+   session refuses a resource delete.
+7. **A new session or a lost `/workspace`.** A new job session starts with an empty `/workspace`.
+   The change check counts only the `up` lines of the current session, so the first sends of a new
+   session upload the whole sync input again, in batches: a full bundle, and each transcript as a
+   new base. When the agent finds its `/workspace` copy missing, for example after a full rebuild
+   of the container, it reports it. The sender then counts the session as new for the change check,
+   and uploads a full base again.
+8. **The size limit.** One upload holds at most 499 MiB. The Files API refuses a request of
+   500 MiB with `413`. The sender never uploads a larger file. It writes the path and the size to
+   the log, and skips the file.
+
+A container recycle during an idle period restarts the processes and keeps the filesystem:
+`/workspace`, `/tmp`, the outputs, the uploads and the memory store mount. So the copy in
+`/workspace` is the working copy of the agent between turns. The framework still treats it as a
+copy that can go (step 7).
 
 ### Upload safety: the deny list and the redaction
 
@@ -328,13 +395,20 @@ reading of output opacity is in [[cc-session-scribe/docs/core|core]] → *Princi
 - [ ] Append a transcript line with strings that start with `sk-ant-`, `ghp_` and `AKIA`, and a `-----BEGIN ... PRIVATE KEY-----` block, and run the redaction step. The output holds `[REDACTED]` four times and none of the four strings. The sender uploads the part — intent 22.
 - [ ] A lead with an extra frontmatter key that tries to turn the redaction off fails `job-verify`, and the next upload of that job still holds `[REDACTED]` in place of a test secret — intent 22.
 - [ ] Append one complete line and one half line with no newline, and run one scribe send. The new part ends with a newline and holds no byte of the half line — intent 22.
+- [ ] Run one scribe send with new bytes, and wait for its collect. `ant beta:sessions:resources list` of the job session holds no resource of that send, the manifest marks each upload of the send as released, the workspace file of each upload returns `404`, and a test turn reads the new transcript lines from `/workspace` — intent 23.
+- [ ] Give the sync list 600 new files, and run one send. At each send of the batches, `ant beta:sessions:resources list` holds at most 500 file resources, and the log holds no `400` of an attach. After the last batch, the manifest holds one `up` line for each of the 600 files — intent 23.
+- [ ] Interrupt a scribe turn with new uploads. After its collect, the uploads of that turn are still attached and marked `attached`. After the next turn succeeds, they are released — intents 11 and 23.
+- [ ] Commit a change of `scribe/agent.md` while uploads are attached, and run one `Stop` hook. Before `jobs` holds an empty `session-id`, `ant beta:sessions:resources list` of the old session is empty — intent 23.
+- [ ] Add a file of 500 MiB to a `sync` path, and run one send. The manifest holds no `up` line for it, and the log holds its path and its size — intent 23.
 
 ## Open questions
 
-- **Part files or one archive.** The part-file upload of *Sync in* is provisional. Each part file
-  counts as one resource of the session, against the limit of 999. A measurement must first show the
-  file rate: the part files that an active project adds in one day, and the file count of the
-  project directories of a large project. Must each sync then use part files or one archive?
+- **How the agent reports a missing `/workspace`.** Step 7 of *Resource lifecycle* needs a report
+  from the agent that the framework can read. The framework never reads a completion line or other
+  text of the agent (dream → *Collect*), and it reads no output content. Which channel carries the
+  report: an output file with a reserved name, a custom tool call, or a different event?
+- **A repository bundle above 499 MiB.** One upload holds at most 499 MiB. How does the sender give
+  the agent a larger repository: a split into several bundles, or a different input form?
 - **An ended Claude Code session.** When does a Claude Code session count as ended for the
   `dispatch` cleanup? A candidate rule: its transcript got no write for a set time, and no live
   process holds the session.

@@ -135,6 +135,10 @@ For each phase, the lead prompt holds:
 - What passes from one helper to the next.
 - The task, the mount paths and the output paths of each task. A helper sees none of the
   conversation of the lead, so each task gives them.
+- The copy of each new upload of the header into `/workspace`, in the turn of its message. The
+  framework releases each upload after the collect of that turn, so an upload that no prompt
+  copies is gone from the next turn ([[cc-session-scribe/docs/specs/scribe|scribe]] → *Resource
+  lifecycle*).
 
 The lead sends each follow-up task to the helper thread of the earlier turns. Only one level of
 delegation exists, so each chain goes through the lead. A job can check a condition before it
@@ -211,7 +215,10 @@ Serves intent 5.
 
 The memory store holds the state that the agent keeps across sessions. Each new session of the job
 pair attaches the same store, so the state survives a rotation. The agent reads and writes the
-mount `/mnt/memory/<store>/` with its ordinary file tools.
+mount `/mnt/memory/<store>/` with its ordinary file tools. `<store>` is the name of the store with
+each `/` changed to `-`. The store `cc-session-scribe/<project-id>/<job>` mounts at
+`/mnt/memory/cc-session-scribe-<project-id>-<job>/`. So a job prompt names the mount in this form,
+or uses a pattern such as `/mnt/memory/*/`.
 
 The state in the store is the own state of the job:
 
@@ -238,7 +245,7 @@ reads only these keys. A user can add extra keys for the own use of the user. Ba
 | `dream-schedule` | for the dream pipeline | The dream schedule (grammar below) |
 | `worktrees` | no | `merge` (default) or `separate`. It sets the project root of the job ([[cc-session-scribe/docs/specs/overview\|overview]] → *Project identity and job set*) |
 | `sync` | no | Extra local paths to upload, for example `["~/.claude"]`. Each path is an opt-in that `job-verify` flags ([[cc-session-scribe/docs/specs/scribe\|scribe]] → *Sync in*) |
-| `write-back` | no | A list of `{from, to, method}` entries. `method` is `copy` or `git`. A `git` entry also holds `ref`, and can hold `allow: [merge]`, the permission for a merge in the local repository ([[cc-session-scribe/docs/specs/dream\|dream]] → *Write-back*) |
+| `write-back` | no | A list of `{from, to, method}` entries. `from` is a name prefix: the agent writes each output of the entry as `/mnt/session/outputs/<from>--<name>`. `method` is `copy` or `git`. A `git` entry also holds `ref`, and can hold `allow: [merge]`, the permission for a merge in the local repository ([[cc-session-scribe/docs/specs/dream\|dream]] → *Write-back*) |
 | `skills` | no | The declared skills, by name, and the helpers that get each one (see *Declared skills*) |
 | `services` | no | The third-party services: name, optional MCP server, credential kind and name, hosts (see *Services and the vault*) |
 | `compact-after-dream` | no | `true` compacts the dream helper thread after each dream, when a client can trigger the native compaction (dream → *Compaction*) |

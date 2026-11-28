@@ -76,16 +76,16 @@ dream*). The schedule entries are in [[cc-session-scribe/docs/specs/overview|ove
 2. The sender collects the earlier results of the job pair (see *Collect*).
 3. The sender runs the checks of step 2 of scribe → *The sender*.
 4. The sender uploads the changes (scribe → *Sync in*).
-5. The sender sends one dream `user.message`. The header holds the phase `dream`, the date and the
-   time, as the scribe header does. The header of an on-demand dream also holds the trigger
+5. The sender sends one dream `user.message`. The header holds the phase `dream`, the new mount
+   paths, the date and the time, as the scribe header does. The header of an on-demand dream also holds the trigger
    `on-demand` and the optional note.
 6. The sender forks a waiter, with the session ID of the send as an argument.
 7. The lead checks whether the pending notes in the memory store are empty, as its prompt says.
    What the lead of each template does with empty notes is in
    [[cc-session-scribe/docs/specs/fixtures|fixtures]].
 8. Otherwise the lead runs the dream chain of its prompt. The dream helper processes each pending
-   note, then removes or marks it in the store. It writes each result that must land locally under
-   `/mnt/session/outputs/`.
+   note, then removes or marks it in the store. It writes each result that must land locally in
+   `/mnt/session/outputs/` (see *Write-back*).
 9. The waiter collects and runs the write-back.
 
 The framework keeps no due-ness state: no units ledger, no watermark and no time of the last dream.
@@ -134,7 +134,7 @@ insight-observer template shows one dream chain with a reviewer:
 
 ### Collect
 
-Serves intents 12, 13 and 14.
+Serves intents 12, 13 and 14, and scribe intent 23.
 
 The waiter is bash plus `ant`. It is never a `claude` process.
 
@@ -152,11 +152,24 @@ The waiter is bash plus `ant`. It is never a `claude` process.
       as overview → *Budgets and the ledger* says.
    2. List the outputs with
       `ant beta:files list --scope-id <session ID> --beta managed-agents-2026-04-01`. Retry one or
-      two times, because the list can lag 1 to 3 seconds.
-   3. Download each file that has no `down` line with the same path, file ID and size.
+      two times, because the list can lag 1 to 3 seconds. The list also holds the session copy of
+      each attached input, with `downloadable: false`. Keep only the files with
+      `downloadable: true`.
+   3. Download each kept file that has no `down` line with the same path, file ID and size.
    4. Run the write-back of each downloaded file (see *Write-back*). When the write-back
       succeeds, write one `down` line for the file. On a write-back error, write no `down` line
       (see *Write-back errors*).
+   5. Release the uploads (scribe → *Resource lifecycle*). Read the event list again. When the
+      session is idle, each `user.message` has `processed_at`, and the last turn did not fail
+      (scribe → *A failed turn*), delete the session resource of each upload that the manifest
+      marks `attached` for this session, and mark the upload `released`. Otherwise release
+      nothing, so that the resend of a failed turn finds its uploads, and a later collect releases
+      them.
+   6. When a resource delete fails, keep the upload `attached`, and the next collect tries again.
+      An archived session refuses each resource delete. For an archived session, delete the
+      session copy with `files delete` of its `copy-id`, then mark the upload `released`.
+   7. When the release freed slots and the sync list still holds files that no batch sent, fork
+      one sender for the next batch (scribe → *Resource lifecycle*).
 6. After a scribe send with new uploads, run the advance check (scribe → *The advance check*).
 7. A wall-clock bound limits the waiter, by default 30 minutes. At the bound, the waiter writes the
    raw status to the log and exits. The next trigger collects.
@@ -186,12 +199,18 @@ The `write-back` key of the job holds a list of `{from, to, method}` entries. A 
 than one method. The write-back does what the job declares, because the framework cannot know what
 the user wants:
 
-- **File copy** (`method: copy`). The agent writes under `/mnt/session/outputs/<from>/`. The waiter
-  copies each file to the declared local path `<to>`. It writes each file under a temporary name in
+The file list of the collect gives only the file name of an output, with no subdirectory:
+`/mnt/session/outputs/journal/summary.md` lists as `summary.md`. So the agent writes each output
+file directly in `/mnt/session/outputs/`, with the name `<from>--<name>`. The `from` of an entry is
+a name prefix, never a directory. An output belongs to the entry whose `from` is the part of its
+name before the first `--`. The waiter never reads a subdirectory from the list.
+
+- **File copy** (`method: copy`). The agent writes `/mnt/session/outputs/<from>--<name>`. The
+  waiter copies each file of the entry to `<to>/<name>`. It writes each file under a temporary name in
   the target directory, then renames it, so that a failed copy leaves no partial file. This method
   works for a gitignored target.
 - **Git** (`method: git`). The agent commits in its clone and writes a bundle to
-  `/mnt/session/outputs/git/<name>.bundle`. The entry declares the target repository in `to` and
+  `/mnt/session/outputs/<from>--<name>.bundle`. The entry declares the target repository in `to` and
   the target ref in `ref`. The framework fixes no ref name. The waiter fetches the branch of the
   bundle into `ref`:
   - When `ref` does not exist, the fetch creates it as a new branch.
@@ -221,7 +240,7 @@ The target of a git entry must also be in the sync input. The waiter never force
 ```yaml
 write-back:
   - {from: journal, to: "<project-root>/daily-journal", method: copy}
-  - {from: git/insight.bundle, to: "~/.claude", method: git, ref: scribe/insight-observer}
+  - {from: insight, to: "~/.claude", method: git, ref: scribe/insight-observer}
 ```
 
 Each template declares its own write-back. A ref in a template is a template default, not a
@@ -231,7 +250,7 @@ framework rule:
 |---|---|
 | daily-journal | copy `journal` → `<project-root>/daily-journal/` (gitignored) |
 | doc-updater | copy `docs` → a declared patch dir, for example `~/.cc-session-scribe/<project-id>/doc-updater/` (a git entry is the alternative) |
-| insight-observer | git, `ref: scribe/insight-observer` in `~/.claude`, plus copy `proposals` → a declared dir |
+| insight-observer | git `insight`, `ref: scribe/insight-observer` in `~/.claude`, plus copy `proposals` → a declared dir |
 
 ### Write-back errors
 
@@ -268,7 +287,8 @@ Each job pair has one always-on job session. Its scribe messages and its dream m
    - The create call names the lead agent ID and the environment ID from the lock file of the
      project.
    - It sets the budget from `session-budget-usd`, in cents (`"2000"` is $20.00).
-   - It attaches the memory store and the uploads, and sets the title `<project-id>/<job>`.
+   - It attaches the memory store and the first batch of uploads, and sets the title
+     `<project-id>/<job>`.
    - The roster comes from the lead, so the create call needs nothing for the helpers.
    - When the job declares a service, the create call also sets `vault_ids` to the vault of the job
      pair. `vault_ids` attaches only at session create.
@@ -279,9 +299,12 @@ Each job pair has one always-on job session. Its scribe messages and its dream m
       the same wall-clock bound as the waiter, by default 30 minutes.
    2. Collect the old session one time: read its cost and add the growth to the ledger, then list
       and download its outputs and run their write-back (step 5 of *Collect*).
-   3. Only then clear `session-id` and `last-cost`, under the file lock of `jobs`.
-4. **Keep.** A rotated session stays in the Console. The keep rule is in overview → *Cloud
-   pieces*.
+   3. Delete each remaining session resource of the old session (scribe → *Resource lifecycle*).
+      When the old session refuses a delete, delete the session copy with `files delete` of its
+      `copy-id`. Mark each upload of the old session `released`.
+   4. Only then clear `session-id` and `last-cost`, under the file lock of `jobs`.
+4. **Keep.** A rotated session stays in the Console, with no session resource. The keep rule is in
+   overview → *Cloud pieces*.
 
 The wait of step 3 ends early when the old session has no running turn and can get none: the
 session is `terminated` or archived, or it shows a `session.error` event and no running turn. The
@@ -297,10 +320,10 @@ The next send creates a new session.
 cases, the sender runs the rotation step first, then creates a new session:
 
 - The session is `terminated`.
-- The resource count of the session nears 999. Each part file counts as one resource.
 - The child thread count nears 25. The framework never archives a thread.
 
-The builder picks the margin below each limit. Two more cases run the rotation step outside a send:
+The builder picks the margin below the thread limit. The limit of 500 file resources causes no
+rotation: the resource lifecycle keeps the count low (scribe → *Resource lifecycle*). Two more cases run the rotation step outside a send:
 
 - An apply changes the version of the lead or of a helper (overview → *Apply gate*). A session
   keeps its pinned versions.
@@ -317,7 +340,8 @@ The rotation step can hold the sender lock for up to the waiter bound. Why this 
 deadlock is in [[cc-session-scribe/docs/specs/overview|overview]] → *Locks*.
 
 The memory store survives a rotation, so the new session continues from the cursor and the pending
-notes of the agent with no restore step. The new session gets the files of the manifest again.
+notes of the agent with no restore step. The new session starts with an empty `/workspace`, so it
+gets the whole sync input again, in batches (scribe → *Resource lifecycle*).
 
 Each job pair has its own agents, environment, memory store, session, manifest and budget. So a
 failure of one job pair never blocks a different job pair. The stale-lock rule is in overview →
@@ -380,11 +404,18 @@ host that runs the schedule entry. The `dream-schedule` grammar is in [[cc-sessi
 - [ ] Send a long dream task, archive the test session while the turn runs, then commit a change of `dream/agent.md` and run one `Stop` hook. The log shows that the rotation step ended its wait within one minute. `jobs` holds an empty `session-id` and an empty `last-cost` — intent 21.
 - [ ] Commit a change of `scribe/agent.md`, and run one `Stop` hook. The next send goes to a new session ID in `jobs`. Between rotations, each scribe message and each dream message of the job pair goes to the same session ID — intent 22.
 - [ ] Bring a test job session to the status `terminated`, and run one send. The log shows the rotation step before the send, and the `user.message` goes to a new session ID in `jobs` — intents 21 and 22.
-- [ ] Give a test job session a resource count at the rotation margin below 999, and run one send. The log shows the rotation step before the send, the manifest holds a `down` line for each output of the old session, and the `user.message` goes to a new session ID in `jobs` — intents 21 and 22.
+- [ ] Give a test job session 400 attached uploads that its turns processed, and run one send. The log shows no rotation step, and the `user.message` goes to the same session ID in `jobs` — intent 22.
+- [ ] Run one turn with attached uploads, then rotate the session. Before `jobs` holds an empty `session-id`, `ant beta:sessions:resources list` of the old session is empty, and the manifest marks each upload of the old session as released — intent 21.
+- [ ] Run one dream turn that writes one output. The collect downloads no file with `downloadable: false`, and the manifest holds no `down` line for the session copy of an input — intent 12.
+- [ ] Run one daily-journal dream that writes `/mnt/session/outputs/journal--<date>.md`. The waiter writes `<project-root>/daily-journal/<date>.md` — intent 20.
 - [ ] Run `credential set` for a job pair with a live session. After the command, `jobs` holds an empty `session-id`, and the log holds the rotation step. The next send creates a session whose `vault_ids` holds the vault of the job pair — intent 22.
 - [ ] With `compact-after-dream: true` and no native trigger, run two dream sends. No header holds a compaction field, and the thread list holds one dream thread — intent 23.
 
 ## Open questions
+
+- **Flat output names.** The collect relies on the full file name of each output in the file list.
+  Does the list keep each name of the form `<from>--<name>` in full? How does it list an output that
+  the agent writes two times in one session?
 
 - **The report of an error to the user.** The waiter and the background apply run with no user in
   front of them. Apart from the log, how does a write-back error reach the user? A candidate: the
