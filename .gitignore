@@ -22,3 +22,6 @@
 # Generated job output — the daily-journal dream writes this repo's own work journal
 # here (one file per day); regenerated, not version-controlled.
 daily-journal/
+
+# Plans and other throwaway working docs. Git does not track them.
+docs/scratch/
