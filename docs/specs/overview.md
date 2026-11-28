@@ -595,7 +595,7 @@ list and the redaction* and *Principle reading: read scope*.
 
 ## Acceptance criteria
 
-- [ ] The plugin tree holds no `agents/` dir and no registered Claude Code agent: outside `skills/job-author/examples/`, no `.md` file has frontmatter with both `name` and `description`. The template `agent.md` files under `skills/job-author/examples/` are allowed. (Intent 1)
+- [ ] The plugin registers no Claude Code agent: no file of the plugin tree is under an `agents/` dir, and `.claude-plugin/plugin.json` declares no agent. A skill `SKILL.md` with `name` and `description` is allowed. The template `agent.md` files under `skills/job-author/examples/` are allowed. (Intent 1)
 - [ ] With `CLAUDE_PLUGIN_ROOT` unset, the shared bash code sets `SS_PLUGIN_ROOT` to the plugin root. (Intent 4)
 - [ ] For a job with `scribe-cadence: 2h` and a `dream-schedule`, the scheduler lists two entries after the apply, and `launchctl` never runs from a script. For `scribe-cadence: 5msg`, it lists one entry, and that entry runs `send <project-root> <job> dream`. After the removal of the job dir and one `Stop` hook, it lists none, `jobs` holds no row for the job, and the log holds the removal. (Intent 5)
 - [ ] `grep -rn 'claude ' scripts/` finds no command that starts a Claude Code session, and `pgrep -f 'claude -p'` prints nothing while a job session is `running`. (Intent 7)
