@@ -104,8 +104,18 @@ The builder fixes the form of the version and of the change record.
 Serves intents 4 and 5.
 
 1. Install and enable the plugin at project scope.
-2. Make the API credential available to `ant`: the Keychain on macOS, or a file outside the
-   repository or an environment variable on Linux. No key goes into a repository.
+2. Set the API key in the environment variable `ANTHROPIC_API_KEY`, the standard variable of
+   `ant`. When the key has no workspace scope, also set `ANTHROPIC_WORKSPACE_ID` in the
+   environment. The framework and `ant` read the key only from the environment. The framework
+   never reads the Keychain and never writes the key to a file. A user who keeps the key in the
+   macOS Keychain exports it into the variable, for example in the shell profile:
+
+   ```bash
+   export ANTHROPIC_API_KEY="$(security find-generic-password -s <service> -a <account> -w)"
+   ```
+
+   A user with no Keychain sets the variable by any means. The framework supports both kinds of
+   user. No key goes into a repository.
 3. Copy a template into the project, and commit it.
 4. Stop one turn. The apply gate finds a new job and asks. Claude shows the apply plan.
 5. Answer yes. Claude runs `apply <job>`. The apply creates the cloud pieces and installs the
@@ -152,8 +162,8 @@ Serves intents 9 and 15.
 
 - Each plugin test runs on the test VM. The dev machine runs the live plugin, and a test there
   would mix with the live system.
-- On the VM, the credential step reads the API key from a file outside the repository or from an
-  environment variable.
+- On the VM, the maintainer sets `ANTHROPIC_API_KEY` in the environment, the same as on each other
+  host (*First run*, step 2). The framework writes the key to no file.
 - The maintainer gives a yes before each `ant` call that starts or continues a session, sends a
   message, or creates, changes, archives or deletes a cloud piece. A `list` call, a `retrieve` call
   and `ant apply --dry-run` need no yes.

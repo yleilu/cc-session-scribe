@@ -116,7 +116,7 @@ keeps the responsibility that the table gives:
 | `send` | Runs the checks, uploads the changes, sends one message and forks the waiter | One send path serves the hook, the schedule entries and the plugin command |
 | `wait` | Waits for `session.status_idle`, then collects | Output files and cost exist only in the cloud until a local process reads them |
 | `apply` | Exports the job files, recovers the cloud pieces after a lost lock file, runs `ant apply`, installs the schedule entries and reports orphans | `ant apply` is the only path that creates or changes a cloud piece |
-| `credential` | Reads one secret from the Keychain or stdin, adds it to the vault of the job pair, then runs the rotation step | A credential must never go into a file, and `ant apply` never manages a credential |
+| `credential` | Reads one secret from stdin or from a named environment variable, adds it to the vault of the job pair, then runs the rotation step. It never reads the Keychain | A credential must never go into a file, and `ant apply` never manages a credential |
 | `/cc-session-scribe:run` | Runs one of the two phases early, for one job | The user needs a way to run a phase outside its schedule |
 | `job-author` skill | Helps the user write a job and runs `job-verify` | Principle provision 3 |
 
@@ -628,6 +628,11 @@ list and the redaction* and *Principle reading: read scope*.
   `PATH`. Does the user, or Claude through the `job-author` skill, run each program by its path in
   the plugin root, for example `<plugin-root>/scripts/credential set <job> <service>`? Or does the
   plugin give a different entry point? The plugin command accepts only the two phases (intent 24).
+- **The API key of a schedule entry.** A schedule entry (launchd, cron, a systemd timer) does not
+  inherit the environment of the login shell. So the `send` of a schedule entry does not get
+  `ANTHROPIC_API_KEY` or `ANTHROPIC_WORKSPACE_ID` from the shell profile. The framework writes the
+  key to no file (distribution → *First run*). How does a schedule entry get `ANTHROPIC_API_KEY`
+  without a key in a file? See *Schedule entries*.
 - **A missed schedule slot.** Intent 5 does not say whether a missed `dream-schedule` slot runs
   after the host wakes. Must the schedule entry run a missed slot after a wake, on launchd, cron
   and a systemd timer?

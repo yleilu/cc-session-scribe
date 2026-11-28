@@ -86,8 +86,18 @@ never applies.
 
 ## The API credential
 
-Make the API key available to `ant`: the Keychain on macOS, or a file outside the repository or an
-environment variable on Linux. Never put a key into a repository.
+Set the API key in the environment variable `ANTHROPIC_API_KEY`. `ant` reads the key from that
+variable. When the key has no workspace scope, also set `ANTHROPIC_WORKSPACE_ID`. The plugin never
+reads the Keychain and never writes the key to a file.
+
+When you keep the key in the macOS Keychain, export it into the variable, for example in your shell
+profile:
+
+```bash
+export ANTHROPIC_API_KEY="$(security find-generic-password -s <service> -a <account> -w)"
+```
+
+With no Keychain, set the variable by any means. Never put a key into a repository.
 
 ## Service credentials
 
@@ -97,8 +107,15 @@ When a job declares a service, set each credential with:
 cc-session-scribe credential set <job> <service>
 ```
 
-The command reads the secret from the Keychain or from stdin and puts it into the vault of the
-job. A credential never goes into a file. Until each credential is set, the job does not run.
+The command reads the secret from stdin, or from an environment variable that you name. It puts
+the secret into the vault of the job. It never reads the Keychain. When you keep the secret in the
+Keychain, pipe it into the command:
+
+```
+security find-generic-password -s <service> -a <account> -w | cc-session-scribe credential set <job> <service>
+```
+
+A credential never goes into a file. Until each credential is set, the job does not run.
 
 ## Budgets
 

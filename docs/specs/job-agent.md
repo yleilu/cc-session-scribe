@@ -378,7 +378,9 @@ it. Each `services` entry is an opt-in that `job-verify` flags.
 **Credentials.** A credential never goes into a file. The `credential` command sets it:
 
 1. The user runs `cc-session-scribe credential set <job> <service>`.
-2. The command reads the secret from the Keychain or from stdin.
+2. The command reads the secret from stdin, or from an environment variable that the user names.
+   It never reads the Keychain. A Keychain user pipes the secret into the command, for example
+   `security find-generic-password -s <service> -a <account> -w | cc-session-scribe credential set <job> <service>`.
 3. It runs `ant beta:vaults:credentials create` on the vault of the job pair. For an `env:` form,
    the credential gets `hosts` as its own `allowed_hosts`.
 4. When each declared credential of the job is set, it writes the state `applied` to the `jobs`
