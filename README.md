@@ -18,7 +18,7 @@ bash glue that triggers, gates, dispatches, and persists. You define the jobs.
 > maintainer's machine; the pre-plugin system this replaces has been retired.
 > Authoring and distribution polish (M3) is in progress. See
 > [`docs/core.md`](docs/core.md) and the [`docs/specs/`](docs/specs/) set for the
-> full design, and [`docs/milestones.md`](docs/milestones.md) for milestone state.
+> full design, and [`docs/milestones/README.md`](docs/milestones/README.md) for milestone state.
 
 ## How it works
 
