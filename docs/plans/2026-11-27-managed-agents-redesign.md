@@ -45,7 +45,8 @@ by short name: `overview`, `core`, `environments`, `events`, `memory`, `multiage
 | sender | The background bash process that uploads changed files and sends one message |
 | waiter | The background bash process that waits for the job session to go idle, then collects |
 | collect | Read the cost, download the new or changed outputs and run the write-back |
-| write-back | The copy of cloud output to a local path that the job declares |
+| write-back | The copy of cloud output to a local path or a git ref that the job declares |
+| file lock | The short lock of one shared file, `ledger` or a `jobs` file. A writer holds it only around its read-modify-write of that file (section 2.1) |
 | apply gate | The check in the `Stop` hook that compares the job files and the declared skills with the applied hashes (section 3.4) |
 | schedule entry | One OS scheduler entry (launchd, cron or a systemd timer) that runs the sender for one job pair |
 | verification spike | The VM test run that checks the load-bearing TV items before any build phase (section 8.2) |
@@ -75,7 +76,7 @@ The design must never do these things (anti-goals):
 - Run a local `claude` process for a turn.
 - Share one session between two or more jobs.
 - Let a job lift the deny list or turn the redaction off.
-- Copy a write-back result into the working branch of the user, or into an undeclared path.
+- Write a write-back result to a path or a git ref that the job does not declare.
 - Archive or delete a session, an agent, an environment or a memory store without an explicit
   request of the user. Archive is permanent (`overview`, `core`, `memory`).
 
@@ -104,13 +105,14 @@ Each piece below has one responsibility and one reason that it cannot go.
   config                                   # global config: monthly-cap-usd (default 150)
   ledger                                   # TSV: month  project-id  job  cost
   log
-  locks/                                   # the sender lock and the apply lock of each job pair
+  locks/                                   # sender lock and apply lock of each job pair,
+                                           # file lock of ledger and of each jobs file
   <project-id>/
     claude-lock.json                       # ant apply --lock-file: IDs of all cloud pieces
     jobs                                   # TSV: one row for each job (see below)
     <job>/
       manifest                             # TSV: direction  path  size  hash  file-id
-      dispatch/<cc-session-id>             # one integer: transcript line count at the last trigger
+      dispatch/<cc-session-id>             # one integer: transcript line count at the last send
 ```
 
 | Piece | Responsibility | Why it cannot go |
@@ -126,11 +128,11 @@ Each piece below has one responsibility and one reason that it cannot go.
 | `config` | Holds the monthly total cap | The total cap has no job to hold it |
 | `ledger` | Records the cost of each job pair for each month | The two monthly caps need the spend of the month, and the platform gives only a total for each session |
 | `log` | Records each send, each collect, each raw session status and `stop_reason`, and each skip reason | The user and the builder need a record of what ran |
-| `locks/` | Holds the two locks of each job pair (see below) | Two senders of one job pair must never write one manifest at the same time |
+| `locks/` | Holds the three lock kinds (see below) | Two senders of one job pair must never write one manifest at the same time, and two writers must never write one shared file at the same time |
 | `claude-lock.json` | Maps each job file to its cloud ID | Without it, `ant apply` creates a second copy of each piece (`cli`) |
 | `jobs` | Holds the apply state and the session of each job | The apply gate and the sender need them on each turn |
 | `manifest` | Records each upload and download of the job pair | The sender uploads only changes, and the waiter downloads only changes |
-| `dispatch/` | Records the transcript line count of each Claude Code session at its last trigger | The count-form `scribe-cadence` needs a count from the last trigger, inside 100 ms |
+| `dispatch/` | Names each Claude Code session that the job observes, and records its transcript line count at the last send that a hook started | The count-form `scribe-cadence` needs a count from the last send, inside 100 ms. A send of a global job needs the list of the sessions to sync (D68) |
 
 The `jobs` TSV has one row for each job of the project (D22):
 
@@ -141,24 +143,41 @@ The `jobs` TSV has one row for each job of the project (D22):
 | `skill-hash` | The hash of the declared skills at the last apply |
 | `state` | `applied`. `asked` when the gate asked the user and no apply followed. `needs-credential` when the apply succeeded and a declared credential is not set (section 3.12) |
 | `session-id` | The live job session. Empty means "create a new session at the next send" |
-| `last-cost` | The session-level `usage.list_cost` at the last collect |
-| `last-dream` | The send time of the last dream message that went idle |
+| `last-cost` | The session-level `usage.list_cost` of the session in `session-id` at its last collect |
 
 Rotation clears `session-id` and `last-cost` (section 3.6). The agent IDs, the versions and the
 memory store ID stay in `claude-lock.json` only. The framework asks the API for each other fact,
-for example the session status and the session budget.
+for example the session status and the session budget. A job that needs the time of its last
+dream keeps it in its own memory store state (D62).
 
-The locks (D23):
+The locks (D57). Each lock is a `mkdir` directory:
 
-- **The sender lock** of a job pair. The sender and the waiter take it before they write the
-  manifest. A sender that finds the lock held waits a short time, then exits. The next trigger
-  sends the changes.
+- **The sender lock** of a job pair. The sender, the waiter and the rotation step take it before
+  they write the manifest (section 3.6). A sender that finds the lock held waits a short time, then
+  exits. The next trigger sends the changes.
 - **The apply lock** of a job pair. The background apply and the `apply` program take it. A sender
-  waits for it, so that it never sends to a session of an old version.
+  that holds the sender lock and finds the apply lock held waits a short time. Then it removes the
+  sender lock and exits, so that it never sends to a session of an old version.
+- **The file lock** of each shared file: one for `ledger`, and one for each `jobs` file. A writer
+  holds it only around its read-modify-write of that file. The writers of `jobs` are the hook (an
+  `asked` row, a removed row), the apply (sections 3.4 and 3.6), the sender (a new `session-id`),
+  the waiter (`last-cost`) and the `credential` script (section 3.12). The writers of `ledger` are
+  the waiter and the rotation step. Each of them takes the file lock.
 
-The hook writes a `dispatch` file with an atomic rename, so it needs no lock. Each Claude Code
-session has its own `dispatch` file in the dir of each job, so two hooks of different Claude Code
-sessions never write the same file (D48).
+Lock order (coordinator's call, D66). The apply holds the apply lock when its rotation step takes
+the sender lock. A sender holds the sender lock when it checks the apply lock. The sender waits only
+a short time for the apply lock, then removes its own lock, so these two never wait for ever. A
+process that holds a file lock takes no other lock. A hook that finds a file lock held waits a short
+time, then skips its write. The next hook runs the same check again.
+
+Stale locks (coordinator's call, D67). Each lock directory holds a PID file of its holder. A process
+that acquires any lock first reads that PID file. When the holder is not alive, the process removes
+the lock directory, then takes the lock.
+
+The hook creates a missing `dispatch` file, and a sender that the hook forked writes the new count
+into it (section 3.1). Both use an atomic rename, so a `dispatch` file needs no lock. Each Claude
+Code session has its own `dispatch` file in the dir of each job, so two hooks of different Claude
+Code sessions never write the same file (D48).
 
 Each job pair keeps its own manifest and uploads its own copy of each file (D43). No upload is
 shared between the jobs of a project. So two jobs of one project upload the same transcript two
@@ -230,7 +249,7 @@ job files. The vault exists only when the job declares a service. The sender cre
 | Lead agent | Routes each message to the helpers | The job sets its roster, and the framework knows only two entry points |
 | Helper agents | Do the job work of one role each | Each role needs its own prompt and model |
 | Environment | Sets a cloud container with `limited` networking | A session needs one |
-| Memory store | Holds the pending notes, the cursor and the dream summary of the agent, mounted at `/mnt/memory/<store>/` | The state must survive a session rotation with no download and no upload again |
+| Memory store | Holds the pending notes, the cursor and the other state of the agent, mounted at `/mnt/memory/<store>/` | The state must survive a session rotation with no download and no upload again |
 | Custom skills | Carry the declared skills to the helpers | A cloud agent cannot read the local skills |
 | Vault | Holds the credentials of the services of the job, one vault for each job pair (D46) | A credential must never go into a file, a prompt or a message, and the sandbox must never see it |
 | Job session | Runs the lead and the helper threads, and queues the messages | One context for each job pair, and the server queue replaces the local queue |
@@ -255,8 +274,9 @@ Memory store facts (`memory`, `cli`):
 - The notes no longer appear on the local disk. A user who wants to read them downloads them with
   `ant beta:memory-stores:memories`.
 
-The pending notes, the cursor and the summary are the own files of the agent. The job prompts set
-their paths and their format inside the store. The framework never reads them (D21).
+The pending notes, the cursor and each other file in the store are the own files of the agent, for
+example a dream summary or the time of the last dream, when a job keeps one. The job prompts set
+their paths and their format inside the store. The framework never reads them (D21, D61, D62).
 
 ### 2.4 Project identity and job set
 
@@ -273,7 +293,8 @@ the root:
 A cwd outside a git repository uses the cwd as the root. Example: `/Users/<user>/wip/cc-session-scribe`
 becomes `-Users-<user>-wip-cc-session-scribe`.
 
-The authoritative copy of the job files (D13):
+The authoritative copy of the job files (D13). The precedence rule of the third item is the
+coordinator's call (D79):
 
 - Under `merge`, the copy in the main repository root wins. The framework never reads or applies the
   copy of a worktree for that job.
@@ -317,23 +338,33 @@ time-form `scribe-cadence` (`30m`, `2h`), or both for the union form (D8).
 1. The `Stop` hook runs `hook.sh` in the cwd of the Claude Code session.
 2. `hook.sh` finds the project ID and the job set (section 2.4).
 3. `hook.sh` runs the apply gate for each job (section 3.4).
-4. For each job with a count-form cadence, `hook.sh` reads the line count of the transcript and the
-   `dispatch` file of the session. When the count grew by the cadence, the job is due. `hook.sh`
-   writes the new count to the `dispatch` file.
-5. `hook.sh` forks one sender for each due job and exits 0.
+4. For each job, count form and time form alike, `hook.sh` reads the `dispatch` file of the
+   session. When the file is missing, `hook.sh` creates it with the value 0, with an atomic rename.
+   The file tells a send of a global job which Claude Code sessions to sync (D68). For each job
+   with a count-form cadence, `hook.sh` also reads the line count of the transcript. When the count
+   minus the value of the `dispatch` file reaches the cadence, the job is due.
+5. `hook.sh` forks one sender for each due job, with the new line count as an argument, and exits 0.
 6. The sender takes the sender lock and runs the lazy housekeeping (section 3.8).
-7. The sender waits while the apply lock of the job pair is held. Then it runs the checks: the
-   `jobs` row is `applied`, and no budget is reached (section 3.7). On a failed check, it writes the
-   reason to the log and exits.
+7. The sender waits while the apply lock of the job pair is held, for a short time only (section
+   2.1). Then it runs the checks: the `jobs` row is `applied`, and no budget is reached (section
+   3.7). On a failed check, it writes the reason to the log and exits.
 8. The sender creates a session when `session-id` is empty (section 3.6).
 9. The sender computes the sync list in memory and uploads only the changes (section 3.1.1). When
-   no file is new or changed, it sends no message and exits.
+   no file is new or changed, it sends no message and exits. One exception: when the last turn of
+   the job pair failed, the sender sends the message also with no new or changed file, so that the
+   agent processes the same content again (coordinator's call, D74).
 10. The sender records the store fingerprint: one hash over the list of memory paths and their
     `content_sha256` values (section 3.5).
 11. The sender sends one `user.message`. The header holds the phase `scribe`, the new mount paths,
-    the date and the time. The text says: new files are synced, continue from your cursor.
-12. The sender forks a waiter and exits. Two waiters of one job pair do no harm, because each
-    collect runs under the sender lock and depends only on the manifest.
+    the date and the time. The text says that new files are synced. The framework text never names
+    a cursor. The lead prompt of the job, for example the template text, holds each instruction
+    about the cursor (coordinator's call, D70). After the message, a sender that the hook forked
+    writes the new line count to the `dispatch` file of the triggering session, with an atomic
+    rename. A sender that skips the job, exits at a held lock or sends no message keeps the old
+    count (coordinator's call, D75).
+12. The sender forks a waiter with the session ID of the send as an argument, and exits. Two waiters
+    of one job pair do no harm, because each collect runs under the sender lock and depends only on
+    the manifest and the session ID of that waiter (D65).
 13. The lead sends the task to the scribe helper. The helper reads its cursor in the memory store,
     writes its notes there and advances its cursor.
 14. The waiter collects (section 3.5).
@@ -342,15 +373,17 @@ A schedule entry runs steps 6 to 12 for its job pair. After step 6, it collects 
 of the job pair (section 3.5). For the union form, the first trigger wins:
 it uploads the changes, so the second trigger finds no change and sends nothing.
 
-For a global job, a scheduled send syncs the transcript of each Claude Code session that has a
-`dispatch` file of the job (D49).
+For a global job, each send syncs the transcript of each Claude Code session that has a `dispatch`
+file of the job, from whichever project the session belongs to (D49, D68). This holds for a send
+that a hook starts and for a scheduled send, and for a count-form and a time-form cadence.
 
 Several Claude Code sessions of one project send to the same job session. The server queues the
 messages and processes them in order (`core`, `events`). The server can merge queued messages into
 one turn (`events`, TV-9).
 
-A failed turn needs no special handling (D19). The agent did not advance its cursor, so the next
-trigger processes the same content again, together with the new content.
+A failed turn needs no other handling (D19). The agent did not advance its cursor. The next trigger
+sends a message also when no file is new or changed (step 9), so the agent processes the same
+content again, together with any new content (D74).
 
 #### 3.1.1 Sync in
 
@@ -358,14 +391,15 @@ The sender uploads these inputs (D17):
 
 1. **The repository**, as `git bundle create <file> --all`, with all branches and unpushed commits.
    After a new commit, the sender uploads one incremental bundle. The agent clones the bundle into
-   `/workspace/repo`. With `sync-uncommitted: true`, a patch of the uncommitted changes goes up
-   too. A scribe patch uses the worktree of the triggering session. A dream patch, and each
-   scheduled patch, uses the main repository root.
+   `/workspace/repo`. The cloud sees committed content only. No uncommitted change goes up (D60).
 2. **The Claude Code data of the project**: each directory of the project under
    `~/.claude/projects/`, minus the deny list. Under `merge`, that is the directory of the main
    root and of each worktree of `git worktree list`. Under `separate`, only the directory of that
    worktree. The sender computes this list at each sync, so a new worktree joins with no user step.
-3. **Each extra path in `sync`**, and nothing else.
+3. **For a global job, the transcript of each observed session**: each Claude Code session that
+   has a `dispatch` file of the job, the triggering session included, from whichever project it
+   belongs to (D68).
+4. **Each extra path in `sync`**, and nothing else.
 
 The manifest records each upload and download of the job pair:
 
@@ -382,7 +416,9 @@ Upload rules:
 1. Read each file of the sync list, minus the deny list. Compare it with the manifest.
 2. A transcript is append-only. For a known transcript, upload only the new byte range as one part
    file, for example `<name>.jsonl.part-<offset>`. The first upload is the part at offset 0. This
-   part-file design is provisional until TV-28 measures the file rate (D29).
+   part-file design is provisional until TV-28 measures the file rate (D29). Each part ends at a
+   line boundary: the sender cuts the range after the last complete line, and the next part starts
+   at the rest. So the redaction never sees a split line (coordinator's call, D76).
 3. Upload each other file whole when its hash differs from the manifest.
 4. Write one manifest line for each upload.
 5. Add each upload as a resource of the session, with `resources.add()` (TV-3).
@@ -406,10 +442,10 @@ Trigger: the schedule entry of `dream-schedule`, or the on-demand command.
 2. The sender collects the earlier results of the job pair (section 3.5).
 3. The sender runs the checks of section 3.1, step 7.
 4. The sender uploads the changes (section 3.1.1).
-5. The sender sends one dream `user.message`. The header holds the phase `dream`, `last-dream` from
-   the `jobs` row and `compact: due` when a compaction is due (section 3.9). The header of an
-   on-demand dream also holds the trigger `on-demand` and the optional note (section 3.3).
-6. The sender forks a waiter.
+5. The sender sends one dream `user.message`. The header holds the phase `dream`, the date and the
+   time, as the scribe header does (D62). The header of an on-demand dream also holds the trigger
+   `on-demand` and the optional note (section 3.3).
+6. The sender forks a waiter with the session ID of the send as an argument (D65).
 7. The lead (Haiku) checks whether the pending notes in the memory store are empty. When they are
    empty on a scheduled dream, the lead ends the turn and calls no helper (D20). TV-34 measures the
    cost of such a turn. On an on-demand dream, the template lead runs the dream helper also when
@@ -417,8 +453,7 @@ Trigger: the schedule entry of `dream-schedule`, or the on-demand command.
 8. Otherwise the lead runs the dream chain of its prompt. The dream helper processes each pending
    note, then removes or marks it in the store. It writes each result that must land locally under
    `/mnt/session/outputs/`.
-9. The waiter collects and runs the write-back. On idle after a dream message, the waiter writes the
-   send time to `last-dream`.
+9. The waiter collects and runs the write-back.
 
 A failed dream leaves the pending notes in the store. The next trigger processes them (D20).
 
@@ -446,7 +481,8 @@ can run it when the user asks in plain words (TV-13).
 - `dream` runs the sender of section 3.2 at once.
 - The optional note goes into the message header as one field. The lead passes it on as its prompt
   says.
-- The command skips only the time gate. Each other check applies.
+- The command skips only the time gate. Each other check applies, the three budget layers included
+  (coordinator's call, D79).
 - The command accepts no other phase and no free-form request.
 
 The template lead runs the dream helper on an on-demand dream also when the pending notes are
@@ -458,34 +494,52 @@ not a framework mechanism. Each job can change it in the prompt of its lead.
 Two paths run `ant apply` (D11): the apply gate of the `Stop` hook, for a changed job that has an
 `applied` row, and the `apply` program, after a yes of the user. No other process runs it.
 
-On each turn, the hook runs these steps for each job of the job set:
+On each turn, the hook first runs the removal step (coordinator's call, D78):
+
+- Compare the job names of the rows of the `jobs` file of the project with the job set (section
+  2.4). For each row whose job dir is gone, or whose lead no longer holds the `cc-session-scribe`
+  key, remove the schedule entries of the job pair, remove the row under the file lock, and write
+  the removal to the log. The cloud pieces stay in place.
+- A global job that `disabled-jobs` lists has no row in the `jobs` file of this project, because
+  its row is in the `~/.claude` project. The hook leaves it out of the job set of this project
+  only. Its schedule entries and its row stay, because the other projects still use it.
+
+Then the hook runs these steps for each job of the job set:
 
 1. Find the job dir in the authoritative copy (section 2.4).
 2. Find the source of the job files with a `git` command in the job dir (D26):
    - **`git` source.** A repository holds each job file in `HEAD`. Hash the committed version with
-     `git show HEAD:<path>`. Never hash the working tree of a job file. For Lei, each
-     `<repo>/.claude/` is a worktree of the dot-claude repository, so that worktree is the source.
+     `git show HEAD:<path>`. Never hash the working tree of a job file, so an uncommitted edit of a
+     tracked job never applies (coordinator's call, D79). For Lei, each `<repo>/.claude/` is a
+     worktree of the dot-claude repository, so that worktree is the source.
    - **`disk` source.** No repository holds all job files in `HEAD`. Hash the files on the disk.
      Each change of a job file takes the ask path, because the framework cannot tell a finished edit
      from a half edit.
 3. Hash each declared skill from its current directory, for both sources (section 3.4.1). A skill
    is not job content. A skill that APM deploys is gitignored, so no commit holds it.
-4. Compare the two hashes with `job-hash` and `skill-hash` of the `jobs` row. Take one path:
+4. Compare the two hashes with `job-hash` and `skill-hash` of the `jobs` row. Check the cases in
+   the order of the table, and take the path of the first case that matches (coordinator's call,
+   D72). In the table, "an applied row" means a row with the state `applied` or `needs-credential`.
 
-| Case | Path |
-|---|---|
-| Both hashes equal | No action. The check stays inside the 100 ms budget of the hook (TV-22) |
-| `git` source, `applied` row, and a hash differs | Fork a background apply |
-| `disk` source, `applied` row, and only `skill-hash` differs | Fork a background apply |
-| No row, or `disk` source with a changed `job-hash` | Ask the user. The hook returns a message, so that Claude shows the apply plan and asks. On a yes, Claude runs `apply <job>`. The hook writes the row with the state `asked` |
-| `claude-lock.json` is missing for a job with an `applied` row | Ask the user. An apply with no lock file creates duplicates of each cloud piece, the memory store included (`cli`). The apply plan shows which pieces the recovery finds and which pieces are new (section 3.4.2) |
-| The row is `needs-credential` | Ask the user, with a reminder to run `cc-session-scribe credential set <job> <service>` for each credential that is not set (section 3.12) |
+| # | Case | Path |
+|---|---|---|
+| 1 | `claude-lock.json` is missing, and the row is an applied row | Ask the user. An apply with no lock file creates duplicates of each cloud piece, the memory store included (`cli`). The apply plan shows which pieces the recovery finds and which pieces are new (section 3.4.2). This recovery path comes before each hash case |
+| 2 | No row | Ask the user (the ask path below) |
+| 3 | `git` source, an applied row, and a hash differs | Fork a background apply. The apply writes the state again (section 3.12) |
+| 4 | `git` source, an `asked` row, and `job-hash` differs from the row | Ask the user again (coordinator's call, D64) |
+| 5 | `disk` source, an applied row, and only `skill-hash` differs | Fork a background apply |
+| 6 | `disk` source, and `job-hash` differs from the row | Ask the user |
+| 7 | A `needs-credential` row, and both hashes equal | Ask the user, with the reminder of section 3.12 |
+| 8 | Each other case, for example both hashes equal, or an `asked` row with an unchanged `job-hash` | No action. The check stays inside the 100 ms budget of the hook (TV-22) |
 
-The ask path has three rules:
+The ask path: the hook returns a message, so that Claude shows the apply plan and asks. On a yes,
+Claude runs `apply <job>`. The hook writes the row with the new `job-hash` and the state `asked`,
+under the file lock. The ask path has three rules:
 
 - When `stop_hook_active` in the hook input is true, the hook returns no message, so that the ask
   never loops.
-- After a "no", the row stays `asked`. The gate asks again only for a new `job-hash`.
+- After a "no", the row stays `asked`. The gate asks again only for a new `job-hash` (cases 4 and
+  6).
 - The exact hook output that makes Claude ask, for example `{"decision": "block", "reason": "..."}`,
   is TV-21.
 
@@ -501,13 +555,15 @@ The background apply runs under the apply lock:
 5. Add the services of the job to the exported files, and write `vault.yaml` (section 3.12).
 6. Run `ant apply --yes --lock-file ~/.cc-session-scribe/<project-id>/claude-lock.json` on each
    exported file by name (TV-2, TV-18).
-7. Write the new hashes to the `jobs` row. List the credentials of the vault. When each declared
-   credential is set, write the state `applied`. Otherwise write `needs-credential` (section 3.12).
-8. When the lock file shows a new version of the lead or of a helper, clear `session-id` (section
-   3.6).
+7. Write the new hashes to the `jobs` row, under the file lock. List the credentials of the vault.
+   When each declared credential is set, write the state `applied`. Otherwise write
+   `needs-credential` (section 3.12).
+8. When the lock file shows a new version of the lead or of a helper, run the rotation step
+   (section 3.6): take the sender lock, collect the old session one time, then clear `session-id`
+   and `last-cost` (D65).
 9. Install, update or remove the schedule entries of the job pair from `scribe-cadence` and
    `dream-schedule` (section 3.10).
-10. Remove the lock.
+10. Remove the locks.
 
 A failed background apply keeps the old row. The log holds the `ant apply` output. The next `Stop`
 hook tries again, and the old session stays in use (D39). When `ant apply` refuses after a Console
@@ -515,7 +571,8 @@ edit, the framework writes it to the log and reports it. It never adds `--force`
 
 The `apply <job>` program does steps 1 to 5. When `claude-lock.json` is missing, it runs the
 recovery (section 3.4.2). Then it runs `ant apply --dry-run` on each exported file by name and
-reports the plan. After the yes of the user, it runs again with `--yes` and does steps 7 to 10.
+reports the plan. It holds no lock while it waits for the user. After the yes of the user, it takes
+the apply lock, runs again with `--yes` and does steps 7 to 10.
 Then it runs the orphan report:
 
 - List the agents with `ant beta:agents list`, and match the `metadata` keys of the job pair.
@@ -523,8 +580,9 @@ Then it runs the orphan report:
   hold (TV-24).
 - The report never archives or deletes a piece.
 
-A job leaves the project when its job dir or its `cc-session-scribe` key goes away. Then the hook
-removes its schedule entries and its `jobs` row. Its cloud pieces stay in place.
+A job leaves the project when its job dir or its `cc-session-scribe` key goes away. Then the
+removal step of the hook removes its schedule entries and its `jobs` row (D78). Its cloud pieces
+stay in place.
 
 #### 3.4.1 Declared skills
 
@@ -545,8 +603,8 @@ skills:
   match wins.
 - A plugin skill is `<plugin>:<skill>`. Its source is the installed plugin copy in the plugin cache
   (TV-25).
-- A declared skill that resolves in no directory stops the apply of the job. The log holds the
-  missing name, and the job keeps its applied version.
+- A declared skill that resolves in no directory stops the apply of the job (coordinator's call,
+  D79). The log holds the missing name, and the job keeps its applied version.
 
 The export:
 
@@ -556,8 +614,8 @@ The export:
    (`cli`, TV-23). The user file stays unchanged.
 3. `ant apply` applies each skill directory that an agent file references (`cli`).
 
-`job-verify` reports a warning for each declared skill with a known companion that the job does not
-declare, for example `asd-ste100-skill` with no `asd-ste100-patches`.
+`job-verify` checks that each declared skill resolves in the lookup order above. It gives no
+warning about a skill that the job does not declare (D63).
 
 #### 3.4.2 Recovery after a lost lock file
 
@@ -602,12 +660,16 @@ The waiter is bash plus `ant`. It is never a `claude` process.
    has no `processed_at`, wait again (TV-9).
 4. Write the raw session status, the `stop_reason` and each `session.error` event to the log. An
    invalid vault credential does not stop the session. It gives a `session.error` event (`tools`).
-5. Collect, under the sender lock:
-   1. Read the session-level `usage.list_cost`. Add its growth since `last-cost` to the ledger row
-      of the job pair and the month. Write the new value to `last-cost` (TV-29).
+5. Collect, under the sender lock. The waiter uses the session ID that the sender passed to it as
+   an argument, never the `session-id` of the `jobs` row (D65):
+   1. Read the session-level `usage.list_cost` of that session. When `session-id` in `jobs` still
+      equals that ID, add the growth since `last-cost` to the ledger row of the job pair and the
+      month, and write the new value to `last-cost` (TV-29). When `session-id` differs, a rotation
+      already collected that session (section 3.6), and the waiter writes no cost. Each write of
+      `ledger` and of `jobs` holds the file lock of that file.
    2. List the outputs with
-      `ant beta:files list --scope-id <session-id> --beta managed-agents-2026-04-01`. Retry one or two
-      times, because the list can lag 1 to 3 seconds (`environments`).
+      `ant beta:files list --scope-id <session ID> --beta managed-agents-2026-04-01`. Retry one or
+      two times, because the list can lag 1 to 3 seconds (`environments`).
    3. Download each file that has no `down` line with the same path, file ID and size (TV-7).
    4. Run the write-back of each downloaded file, and write one `down` line for it.
 6. After a scribe send with new uploads, compare the store fingerprint with the fingerprint of the
@@ -620,32 +682,50 @@ On `stop_reason: budget_reached`, the waiter writes it to the log. The next send
 and skips the job (section 3.7).
 
 When a waiter dies, the next waiter of the job pair or the next scheduled trigger collects the
-results, because the collect depends only on the manifest (D7).
+results of the session in `session-id`, because the collect depends only on the manifest and the
+session ID (D7). A rotation clears `session-id`, so no later waiter or trigger lists the old
+session. For this reason the rotation step collects the old session one time before it clears
+`session-id` (section 3.6, D65).
 
-The write-back methods (D33). A job can use more than one:
+The write-back methods (D33, D58). A job can use more than one. The write-back does what the job
+declares:
 
-- **File copy.** The agent writes under `/mnt/session/outputs/<from>/`. The waiter copies each file
-  to the declared local path `<to>`. This works for a gitignored target.
-- **Git branch.** The agent commits in its clone and writes a bundle to
-  `/mnt/session/outputs/git/<name>.bundle`. The waiter runs
-  `git -C "<target>" fetch "<bundle>" "scribe/<job>:scribe/<job>"`. The target must also be in the
-  sync input. Git refuses a fetch into a checked-out branch, and the waiter reports that case. A
-  fetch that is not a fast-forward goes into `scribe/<job>-<date>`. The waiter never forces a ref.
-  The user reviews and merges the branch. The framework never merges it. For a dream result, this
-  method needs the approved change of `dream.md` intent 16 (section 7.3).
+- **File copy** (`method: copy`). The agent writes under `/mnt/session/outputs/<from>/`. The waiter
+  copies each file to the declared local path `<to>`. This works for a gitignored target.
+- **Git** (`method: git`). The agent commits in its clone and writes a bundle to
+  `/mnt/session/outputs/git/<name>.bundle`. The entry declares the target repository in `to` and
+  the target ref in `ref`. The framework fixes no ref name. The waiter fetches the branch of the
+  bundle into `ref`:
+  - When `ref` does not exist, the fetch creates it as a new branch.
+  - When the fetch is a fast-forward, `ref` gets the new commits of the agent.
+  - When the fetch is not a fast-forward and the entry holds `merge: true`, the waiter merges the
+    branch of the bundle into `ref`. On a merge conflict, the waiter writes the branch into
+    `<ref>-<date>` and reports the conflict.
+  - When the fetch is not a fast-forward and the entry holds no `merge: true`, the waiter writes the
+    branch into `<ref>-<date>`.
 
-The waiter writes only to declared `to` paths and declared target repositories.
+  The target must also be in the sync input. Git refuses a fetch into a checked-out branch, and the
+  waiter reports that case and writes nothing. The waiter never forces a ref.
+
+A git entry with `merge: true` is an opt-in that `job-verify` flags, per the Safety principle. The
+job may still declare it (coordinator's call, D59).
+
+The waiter writes only to declared `to` paths and declared refs of declared target repositories.
 
 ```yaml
 write-back:
   - {from: journal, to: "<project-root>/daily-journal", method: copy}
+  - {from: git/insight.bundle, to: "~/.claude", method: git, ref: scribe/insight-observer}
 ```
+
+The template defaults below are the coordinator's call (D79). Each template declares its own
+`ref`. A ref in a template is a template default, not a framework rule:
 
 | Template | Dream write-back |
 |---|---|
 | daily-journal | copy `journal` → `<project-root>/daily-journal/` (gitignored) |
-| doc-updater | copy `docs` → a declared patch dir, for example `~/.cc-session-scribe/<project-id>/doc-updater/` (a branch is the alternative) |
-| insight-observer | branch `scribe/insight-observer` in `~/.claude`, plus copy `proposals` → a declared dir |
+| doc-updater | copy `docs` → a declared patch dir, for example `~/.cc-session-scribe/<project-id>/doc-updater/` (a git entry is the alternative) |
+| insight-observer | git, `ref: scribe/insight-observer` in `~/.claude`, plus copy `proposals` → a declared dir |
 
 ### 3.6 Session lifecycle and rotation
 
@@ -655,10 +735,15 @@ write-back:
    uploads, and sets the title `<project-id>/<job>`. The roster comes from the lead, so the create
    call needs nothing for the helpers (`multiagent`). When the job declares a service, the create
    call also sets `vault_ids` to the vault of the job pair. `vault_ids` attaches only at session
-   create (`tools`, `cli`).
+   create (`tools`, `cli`). The sender writes the new ID to `session-id`, under the file lock of
+   `jobs`.
 2. **Reuse.** Each later message goes to the same session.
-3. **Rotate.** Clear `session-id` and `last-cost`. The next send creates a new session. The
-   framework rotates in these cases:
+3. **Rotate.** The rotation step runs under the sender lock (D65):
+   1. Collect the old session one time: read its cost and add the growth to the ledger, then list
+      and download its outputs and run their write-back (section 3.5, step 5).
+   2. Only then clear `session-id` and `last-cost`, under the file lock of `jobs`.
+
+   The next send creates a new session. The framework rotates in these cases:
    - An apply changes the version of the lead or of a helper. A session keeps its pinned versions
      (`overview`, `multiagent`, TV-20, TV-26).
    - The resource count nears 999. Each part file counts as one resource (`environments`, TV-28).
@@ -704,30 +789,35 @@ The sender runs the housekeeping at its start, under the sender lock (D8):
    first send of the month. When the session is at its budget, raise the budget to the current
    `usage.list_cost` plus `session-budget-usd` (TV-30). A budget change resumes the same session
    (`core`). The two monthly caps reset by themselves, because a new month has no ledger rows.
-2. **Stale locks.** Remove a lock of the job pair whose holder is no longer alive.
-3. **`dispatch` cleanup.** Remove each `dispatch` file of a Claude Code session that ended.
+2. **Stale locks.** No separate step. Each acquisition of a lock removes a stale lock first, by the
+   PID file of its holder (section 2.1, D67). So the sender lock of step 6 of section 3.1 already
+   removes a stale sender lock.
+3. **`dispatch` cleanup.** Remove the `dispatch` file of a Claude Code session that ended, only
+   when the manifest shows that a send already uploaded the transcript of that session up to its
+   current size. Otherwise keep the file, so that this send or a later send syncs the last bytes
+   first (coordinator's call, D68).
 
 The time zone of the month boundary is the local time zone of the host.
 
 ### 3.9 Compaction
 
-The job sets two triggers (D24):
+The job sets two triggers (D24, D61):
 
 - `compact-after-dream: true` compacts the dream helper thread after each dream.
 - `compact-at: 50%` compacts a helper thread when its context fill reaches the threshold. The waiter
   computes the fill from the token counts of `span.model_request_end` and the context size of the
   model of that thread (TV-14).
 
-The goal is a clean and reliable context for each dream. Managed Agents compacts by itself only near
-the maximum context (`core`, `events`). The mechanism:
+A clean context is good to have, but the dream helper must keep its context. The dream helper keeps
+one persistent thread. The mechanism:
 
-1. When a client can compact a given thread (TV-6), the waiter triggers the native compaction.
-2. Otherwise, the next message of the phase carries `compact: due` in its header. The template
-   helper writes a summary of its understanding to the memory store before it ends each turn. On
-   `compact: due`, the lead calls the helper in a new thread, which starts from that summary.
+1. When a client can compact a given thread (TV-6), the waiter triggers the native compaction per
+   `compact-after-dream` and `compact-at`.
+2. When no client can, the framework does nothing. Managed Agents compacts by itself near the
+   maximum context (`core`, `events`).
 
-The fallback has the same effect as a compaction. Each new thread counts toward the 25 child threads
-of a session, so the fallback makes a rotation due after about 20 compactions.
+The framework never starts a new thread from a summary, because a new thread drops the context
+(D61).
 
 ### 3.10 Schedule entries
 
@@ -747,7 +837,9 @@ is TV-36.
 
 | Failure | Result |
 |---|---|
-| A send or a turn fails | The cursor of the agent does not advance. The next trigger processes the same content again (D19) |
+| A send or a turn fails | The cursor of the agent does not advance. The next trigger sends a message also with no new file, so the agent processes the same content again (D19, D74) |
+| A rotation finds a turn that no waiter collected | The rotation step collects the old session one time before it clears `session-id` (section 3.6, D65) |
+| A lock holder dies | The next process that acquires the lock finds the holder not alive and removes the lock first (section 2.1, D67) |
 | The platform reschedules a turn | The session shows `session.status_rescheduled`. The waiter keeps its wait |
 | The waiter dies | The next waiter or scheduled trigger collects (section 3.5) |
 | A part upload fails | The sender writes no manifest line and sends no message. The next sync uploads the same range again |
@@ -757,7 +849,7 @@ is TV-36.
 | The lock file is lost | The gate asks. The recovery finds the existing pieces by name and writes their IDs into a new lock file. After a yes, the apply creates only the pieces that the recovery did not find. The memory store data survives (section 3.4.2) |
 | A declared credential is not set | The row is `needs-credential`. The sender skips the job, and the gate asks with a reminder (section 3.12) |
 | A vault credential is invalid | The session runs. The waiter writes the `session.error` event to the log (section 3.5) |
-| A job file changed and the user did not commit it | Nothing applies under the `git` source |
+| A job file changed and the user did not commit it | Nothing applies under the `git` source (coordinator's call, D79) |
 | The user says no to the apply question | The row stays `asked`. The user can run `apply <job>` later |
 | The container is recycled | The agent clones the bundle again and joins the transcript parts again. The memory store stays (TV-4) |
 
@@ -805,13 +897,20 @@ Credentials never go into a file. The `credential` script sets them:
 2. The script reads the secret from the Keychain or from stdin.
 3. It runs `ant beta:vaults:credentials create` on the vault of the job pair. For an `env:` form,
    the credential gets `hosts` as its own `allowed_hosts`.
-4. When each declared credential of the job is set, it writes the state `applied` to the `jobs` row.
+4. When each declared credential of the job is set, it writes the state `applied` to the `jobs` row,
+   under the file lock.
 
 `ant apply` manages the vault as a container only. It never reads or diffs a credential (`cli`).
 The vault returns only metadata, because a secret is write-only (`tools`).
 
 A declared credential that is not set gives the state `needs-credential` (section 3.4, step 7). The
-sender skips the job. The gate asks, with a reminder to run the `credential` command.
+sender skips the job. The gate asks with a reminder (coordinator's call, D73):
+
+- The reminder names `cc-session-scribe credential set <job> <service>` for each credential that is
+  not set.
+- The reminder also names `apply <job>`, for a user who changes the services of the job instead.
+- The gate evaluates the state again when the job changes. Each apply writes the state again at
+  step 7, so a removed service clears `needs-credential` at the next apply (section 3.4, case 3).
 
 The session create sets `vault_ids` (section 3.6). TV-37 checks whether a credential that the user
 adds or rotates reaches a running session. When it does not, a credential change rotates the
@@ -832,12 +931,11 @@ The export removes each of them before `ant apply`:
 | `dream-schedule` | The dream schedule, same grammar as before |
 | `worktrees` | `merge` (default) or `separate` (section 2.4) |
 | `sync` | Extra local paths to upload, for example `["~/.claude"]` |
-| `sync-uncommitted` | `true` uploads a patch of the uncommitted changes. Default `false` |
-| `write-back` | A list of `{from, to, method}` entries (section 3.5) |
+| `write-back` | A list of `{from, to, method}` entries. `method` is `copy` or `git`. A `git` entry also holds `ref`, the target ref, and can hold `merge: true` (section 3.5) |
 | `skills` | The declared skills, by name, and the helpers that get each one (section 3.4.1) |
 | `services` | The third-party services: name, optional MCP server, credential kind and name, hosts (section 3.12) |
-| `compact-after-dream` | `true` compacts the dream thread after each dream |
-| `compact-at` | The context fill that causes a compaction, for example `50%` |
+| `compact-after-dream` | `true` compacts the dream thread after each dream, when a client can trigger the native compaction (section 3.9) |
+| `compact-at` | The context fill that causes a native compaction, for example `50%` (section 3.9) |
 | `session-budget-usd` | The budget of each job session. Default 20 |
 | `monthly-budget-usd` | The monthly budget of the job pair. No default |
 | `template` | The source template and its version, for example `daily-journal@v3`. The install writes it |
@@ -867,7 +965,9 @@ on in the `tools` field. `job-verify` flags that opt-in. The `mcp_toolset` of ea
 `always_allow` (D47).
 
 `environment.yaml`: `config: {type: cloud, networking: {type: limited}}` with no `allowed_hosts`,
-unless the job opts in. The export adds the hosts of each service (section 3.12).
+unless the job opts in. This default is the coordinator's call (D79). The export adds the hosts of
+each service (section 3.12). A networking mode other than `limited` is an opt-in that `job-verify`
+flags (D71).
 
 The `multiagent` block of the lead. This example is the roster of insight-observer:
 
@@ -885,7 +985,8 @@ multiagent:
 ```
 
 A roster holds at most 20 entries. Only one level of delegation exists, so each chain goes through
-the lead (`multiagent`).
+the lead (`multiagent`). A lead that enables `workflows` or `inline_agents` makes an opt-in that
+`job-verify` flags (D71).
 
 The lead prompt holds the routing of the job: for each phase, the helpers, the order of the calls
 and what passes from one helper to the next. It sends each follow-up to the helper thread of the
@@ -902,7 +1003,7 @@ a helper sees none of the conversation of the lead (`multiagent`).
 | `--add-dir` write scope | The cloud writes only in its container and its memory store. The waiter writes only to declared paths |
 | `--permission-mode acceptEdits` | `permission_policy: always_allow` in the templates. The waiter denies each ask that a different policy causes |
 | No network rule | `limited` networking with no `allowed_hosts`. Web tools off by default |
-| `allow-bash` opt-in | Opt-ins: an `allowed_hosts` entry, web tools on, a `sync` path, a `write-back` target, a `services` entry |
+| `allow-bash` opt-in | Opt-ins: an `allowed_hosts` entry, a networking mode other than `limited`, web tools on, `workflows` or `inline_agents` on, a `sync` path, a `write-back` target, a git write-back with `merge: true`, a `services` entry |
 | No upload rule | The deny list and the redaction. No job can lift either |
 | No third-party credential rule | One vault for each job pair. No credential goes into a file. An `env:` credential reaches only its `hosts` |
 
@@ -918,7 +1019,9 @@ blocks it.
 The deny list matches paths only. The framework does not check the git history, so a sensitive
 file that a commit ever held goes to the cloud inside the bundle.
 
-**The redaction** (D31). Before an upload, the sender scans the transcript text with a fixed rule
+**The redaction** (D31). The redaction covers the transcripts only. It does not scan the repository
+bundle or the `sync` paths. Only the deny list guards those (D69). Before an upload, the sender
+scans the transcript text with a fixed rule
 list and replaces each secret-like string with `[REDACTED]`. Example rules: the prefixes `sk-ant-`,
 `ghp_`, `github_pat_` and `AKIA`, and a `-----BEGIN ... PRIVATE KEY-----` block. The sender only
 redacts. It never refuses an upload. The framework maintains the rule list, and a job cannot turn it
@@ -926,10 +1029,12 @@ off. Fixed rules miss some secrets and can redact normal text. A part name keeps
 and the manifest keeps the size and the hash of the local bytes, so the rewrite check stays correct.
 
 A secret that reaches the memory store stays in its memory versions until someone redacts them
-(`memory`). The redaction of the uploads lowers this risk.
+(`memory`). The redaction of the transcripts lowers this risk.
 
-`job-verify` reads the job dir. It flags each opt-in loudly. It rejects a job that removes a
-deny-list pattern or turns the redaction off.
+`job-verify` reads the job dir. It flags each opt-in of the table above loudly, also a networking
+mode other than `limited` and an enabled `workflows` or `inline_agents` (coordinator's call, D71).
+It rejects a job that removes a deny-list pattern. No job key turns the redaction off: section 4
+has no such key, and `job-verify` rejects a key that tries to (D77).
 
 The data leaves the Mac. The repository, all transcripts and the memory of the project go to
 Anthropic (Lei's decision, section 7.1 item 5, D53).
@@ -1007,9 +1112,11 @@ proposal process later.
    than the work requires". The sync sends all branches and each file of the project directories
    under `~/.claude/projects/`, whatever the job reads. The bundle holds each file that a commit
    ever held. Decided (D53): Lei accepts the broad sync as the cost of full agent context. Two
-   conditions apply: the redaction removes each secret before the upload, and each job runs in its
-   own private sandbox. No principle edit. The spec states the reason. A per-job narrowing key can
-   come later, when a job needs it.
+   conditions apply: the redaction removes secret-like strings from each transcript before the
+   upload, and each job runs in its own private sandbox. The redaction does not cover the
+   repository bundle or the `sync` paths. Only the deny list guards those (coordinator's call,
+   D69). No principle edit. The spec states the reason. A per-job narrowing key can come later,
+   when a job needs it.
 6. **The test: jobs stay independent.** Kept. Each job pair has its own agents, environment, memory
    store, session, manifest and budget. All projects share the cloud pieces of a global job. The
    principle asks for independence between jobs, not between projects.
@@ -1056,7 +1163,7 @@ the current specs.
   class, retry) and 18 (the recycle step becomes the lazy housekeeping).
 - `dream.md` intents 1 and 2 (one schedule, one cycle at a time: now one entry for each job pair),
   3 (`scope: global`), 4 to 7 (units and watermark), 10 (cold one-shot dream), 12 (sentinel), 13 to
-  15 (timeouts, outcome class, retry), 16 (section 7.3) and 18 (one job at a time).
+  15 (timeouts, outcome class, retry), 16 (removed, section 7.3) and 18 (one job at a time).
 - `job-agent.md` intents 2 and 3 (sentinel), 4 (class-gated retry), 12 (units registry), and 5, 7,
   14, 15, 16, 17, 18 and 20 (layouts under `~/.claude/agents/`, the `Bash` clamp, the permission
   mode, the write targets and the registration rule).
@@ -1065,16 +1172,20 @@ the current specs.
 - New items with no spec text yet: the job dir, the framework keys in the lead frontmatter and
   their removal at export, the memory store, the roster, the apply gate with its `disk` source, the
   recovery after a lost lock file, the services and the vault of each job pair, the `credential`
-  command, the schedule entries, the three budget layers and the ledger, the redaction, the
-  template drift reminder, compaction and the plugin command.
+  command, the schedule entries, the three budget layers and the ledger, the three lock kinds with
+  the stale-lock rule, the rotation step that collects the old session, the `dispatch` file of
+  each observed session, the git write-back with a declared `ref` and an optional merge, the
+  redaction of the transcripts, the template drift reminder, the native compaction with no
+  fallback and the plugin command.
 - Readings of the principles, with no principle edit. The spec revision states each reading in the
   spec set:
   - Provision 4 (section 7.1 item 3, D52): the deploy scripts (`apply`, the skill export, the
     recovery and the `credential` command) are provision-4 glue, because no pipeline runs before
     the job is in place in the cloud.
-  - Read scope (section 7.1 item 5, D53): the broad sync is the cost of full agent context. The
-    spec states this reason and the two conditions: the redaction of secrets before the upload, and
-    the private sandbox of each job.
+  - Read scope (section 7.1 item 5, D53, D69): the broad sync is the cost of full agent context.
+    The spec states this reason and the two conditions: the redaction of secret-like strings in the
+    transcripts before the upload, and the private sandbox of each job. The spec also states that
+    the redaction does not cover the repository bundle or the `sync` paths.
   - User process (section 7.1 item 7, D54): "fully owns" covers the API objects that the files of
     the user define. The files are the source, and the cloud objects are a copy in the own account
     of the user.
@@ -1083,17 +1194,19 @@ the current specs.
 - Principle edit (section 7.1 item 8, D55): the Safety principle gets the approved text through a
   3ST proposal. The spec revision does not edit `docs/principles.md`.
 
-### 7.3 Approved spec change: `dream.md` intent 16
+### 7.3 Approved spec change: remove `dream.md` intent 16
 
-Lei approved this exact change of `dream.md` intent 16: the framework may place a dream result into
-a dedicated branch, and the framework never merges it.
+Lei decided to remove `dream.md` intent 16 (D58). The framework respects what the job declares.
 
 - The current intent 16 says "The framework must never stage, branch, commit or merge the result of
-  a dream act". The git-branch write-back of section 3.5 conflicts with it, and the approved change
-  removes the conflict.
-- This plan does not edit `dream.md`. The spec phase revises intent 16 with one audit log line, in
-  the same commit as the spec.
-- The approval covers only this change.
+  a dream act". The git write-back of section 3.5 conflicts with it.
+- The spec phase removes intent 16 with one audit log line (`remove`), in the same commit as the
+  spec. This plan does not edit `dream.md`.
+- After the removal, the git write-back does what the job declares: a branch, a commit or a merge
+  (section 3.5). No spec text says that the framework never merges a write-back.
+- The job declares the target ref in the `ref` field of its git write-back entry. The framework
+  fixes no ref name. A ref in a template is a template default, not a framework rule.
+- An earlier approval allowed a dedicated branch and no merge. D58 replaces that approval.
 
 ## 8. To verify and verification spike
 
@@ -1106,7 +1219,7 @@ a dedicated branch, and the framework never merges it.
 | TV-3 | `resources.add()` accepts a file resource on a live session, and the file appears in the container with no restart |
 | TV-4 | The maximum idle time of a session and the rule of a container recycle. What survives: `/workspace`, outputs, uploads, the memory store mount |
 | TV-5 | `usage.active_seconds` does not grow while the session is idle |
-| TV-6 | A client can compact one given thread, or lower its compaction threshold |
+| TV-6 | A client can trigger the native compaction of one given thread, or lower its compaction threshold. When no client can, `compact-after-dream` and `compact-at` have no effect, and the platform compacts only near the maximum context (D61) |
 | TV-7 | The output file list: the subdirectory in the file name, the file ID after an overwrite, the size, a hash field, a removed file |
 | TV-8 | The container has `git`, and `git clone` works from a read-only bundle under `/mnt/session/uploads/` |
 | TV-9 | Queued messages that merge into one turn give one `session.status_idle`, and each `user.message` gets a `processed_at` |
@@ -1177,6 +1290,12 @@ The builder decides these items inside the design. Each choice must agree with s
 - The `git` command that finds the repository that tracks the job files.
 - How a `<n>msg` value of `scribe-cadence` maps onto the transcript line count of `dispatch`.
 - When a Claude Code session counts as ended for the `dispatch` cleanup.
+- The form of the PID file in each lock directory, and the short wait of each lock (section 2.1).
+- How the sender reads whether the last turn of the job pair failed, for example from the last
+  `stop_reason` or a `session.error` event in the event list (section 3.1, step 9).
+- How the sender finds the last complete line of a transcript range (section 3.1.1).
+- The merge form of the git write-back with no working tree of the user, for example
+  `git merge-tree --write-tree` and `git update-ref` (section 3.5).
 - The form of the store fingerprint (section 3.5).
 - The form of the redaction rules.
 - The form of the template version and of the change record of each version. `job-verify` reports a
@@ -1201,13 +1320,14 @@ The builder decides these items inside the design. Each choice must agree with s
 - The rewrite of the three templates into the job dir form, with the framework keys in the lead
   frontmatter, the default models, `always_allow`,
   no web tools and a version number. daily-journal declares `asd-ste100-skill` and
-  `asd-ste100-patches`. Each helper prompt keeps its state in the memory store and writes a summary
-  for the compaction fallback.
+  `asd-ste100-patches`. Each helper prompt keeps its state in the memory store. The insight-observer
+  template declares its git write-back with `ref: scribe/insight-observer`.
 - The routing prompt of each template lead, the insight-observer chain and the empty-pending check
   included.
-- The `job-verify` rules: the keys, the opt-ins, the deny list, the redaction, the template drift,
-  the roster (at most 20 entries, no `multiagent` in a helper), the skills (each name resolves, the
-  companion warning), the job dir (a lead `agent.md` with the `cc-session-scribe` key, no
+- The `job-verify` rules: the keys, the opt-ins (a networking mode other than `limited`, an enabled
+  `workflows` or `inline_agents`, and a git write-back with `merge: true` included), the deny list,
+  a key that tries to turn the redaction off, the template drift, the roster (at most 20 entries,
+  no `multiagent` in a helper), the skills (each name resolves), the job dir (a lead `agent.md` with the `cc-session-scribe` key, no
   `description` field, a report of a directory with cloud job files and no such lead) and the
   services (each `credential` form, a `mcp` URL for `mcp_oauth` and `static_bearer`, at least one
   host for an `env:` form, and a loud flag for each service).
@@ -1261,8 +1381,9 @@ Run each test on the VM. Each test is pass or fail.
 6. A daily-journal dream writes back into the gitignored target:
    `ls <project-root>/daily-journal/<date>.md` succeeds, and `git status --porcelain` prints no
    tracked change.
-7. A git-branch write-back leaves the working branch alone: `git -C <target> rev-parse HEAD` is the
-   same before and after, and `git -C <target> branch --list 'scribe/*'` prints the job branch.
+7. A git write-back with a new `ref` leaves the working branch alone: `git -C <target> rev-parse
+   HEAD` is the same before and after, and `git -C <target> branch --list <ref>` prints the
+   declared ref.
 8. A killed waiter loses no result. Kill the waiter during a dream turn, then run the next scheduled
    trigger. The manifest holds a `down` line for each output of that dream.
 9. A committed edit of a known job applies with no question and rotates. Commit a change of
@@ -1295,7 +1416,8 @@ Run each test on the VM. Each test is pass or fail.
     worktree.
 20. A new job asks one time. Add and commit a new job, and run one `Stop` hook. The hook output
     holds the apply message, and `jobs` holds the row with `asked`. A second hook with
-    `stop_hook_active: true` returns no message. A third hook after a "no" returns no message.
+    `stop_hook_active: true` returns no message. A third hook after a "no", with no change of a job
+    file, returns no message.
 21. A yes applies the job. After the yes, `jobs` holds `applied`, the lock file holds the agent IDs
     and the memory store ID, and the scheduler lists the schedule entries of the job.
 22. An uncommitted edit never applies. Change `scribe/agent.md` with no commit, and run one `Stop`
@@ -1308,7 +1430,7 @@ Run each test on the VM. Each test is pass or fail.
 25. The apply installs the schedule entries. For a job with `scribe-cadence: 2h` and a
     `dream-schedule`, the VM scheduler lists two entries, and `launchctl` never runs. For
     `scribe-cadence: 5msg`, it lists one entry. After the removal of the job dir and one `Stop` hook,
-    it lists none.
+    it lists none, `jobs` holds no row for the job, and the log holds the removal (D78).
 26. The insight-observer reviewer gates the staging. Seed a dream with two proposals, and make the
     reviewer drop one. The staged output under `proposals` holds only the kept proposal, and the
     thread list holds one reviewer thread.
@@ -1318,8 +1440,10 @@ Run each test on the VM. Each test is pass or fail.
 28. The project skill wins the lookup. With a skill of the same name and different content in
     `<project-root>/.claude/skills/` and `~/.claude/skills/`, the exported `<src>/skills/<name>/SKILL.md`
     has the content of the project copy.
-29. `job-verify` warns about a missing companion: a job that declares `asd-ste100-skill` with no
-    `asd-ste100-patches` gets a warning that names `asd-ste100-patches`.
+29. `job-verify` checks that each declared skill resolves. A job that declares a skill name that
+    resolves in no directory gets an error that names the skill, and the next apply of the job
+    stops with that name in the log. A job that declares `asd-ste100-skill` with no
+    `asd-ste100-patches` gets no warning (D63).
 30. `job-verify` enforces the roster limits. A lead with 21 entries fails. A helper file with a
     `multiagent` block fails.
 31. A directory with no lead `agent.md` is not a job. Create `.claude/agents/<name>/` with an
@@ -1348,8 +1472,9 @@ Run each test on the VM. Each test is pass or fail.
     with `sk-ant-`, `ghp_` and `AKIA`, and a `-----BEGIN ... PRIVATE KEY-----` block, and run the
     redaction step. The output holds `[REDACTED]` four times and none of the four strings. The
     sender uploads the part.
-40. A job cannot turn the redaction off. A job with `redaction: false` fails `job-verify`, and its
-    next upload still holds `[REDACTED]` in place of a test secret.
+40. No job key turns the redaction off. Section 4 lists no key for the redaction. A lead with an
+    extra frontmatter key that tries to turn the redaction off fails `job-verify`, and the next
+    upload of that job still holds `[REDACTED]` in place of a test secret (D77).
 41. A session at its budget pauses and resumes. Give a test session a small budget, and run scribe
     turns until `budget_reached`. A further `Stop` hook adds no `up` line. Delete the ledger rows of
     the current month, and run one send. The same session ID gets the next `user.message`, and its
@@ -1366,7 +1491,8 @@ Run each test on the VM. Each test is pass or fail.
     at `v2`, the output holds a reminder with the changes of `v2`, and the copy is unchanged.
 46. Untracked job files take the ask path. Where no repository tracks the job dir, apply a job,
     edit one job file, and run one `Stop` hook. The hook output holds the apply message, and
-    `job-hash` is unchanged. After the yes, `jobs` holds the new hash with `applied`.
+    `jobs` holds the new `job-hash` with the state `asked`. A second `Stop` hook with no change
+    returns no message. After the yes, the state is `applied` (D64).
 47. The on-demand command starts a phase early. Run `/cc-session-scribe:run <job> dream test note`
     outside the dream schedule. The event list holds one dream `user.message` whose header holds
     `test note`. Run `/cc-session-scribe:run <job> review`. The command fails, and the event list
@@ -1378,14 +1504,17 @@ Run each test on the VM. Each test is pass or fail.
 50. An empty scheduled dream calls no helper. With no pending notes, run one scheduled dream send.
     The thread list holds no new dream thread, and the event list holds no `send_to_agent` call of
     the lead.
-51. The compaction fallback starts a new thread. With `compact-after-dream: true` and no native
-    trigger, run two dream sends. The header of the second holds `compact: due`, and the thread list
-    holds two dream threads.
+51. No compaction step starts a new thread. With `compact-after-dream: true` and no native trigger
+    (TV-6), run two dream sends. No header holds a compaction field, and the thread list holds one
+    dream thread (D61).
 52. The waiter has a wall-clock bound. Set the bound to one minute, and send a long dream task. The
     waiter exits after one minute, and the log holds the raw status. The next trigger collects the
     outputs.
-53. The housekeeping runs at a send. Leave a stale lock and a `dispatch` file of an ended session,
-    and run one send. Both are gone.
+53. The housekeeping runs at a send. Leave a stale sender lock of the job pair, with a PID file that
+    names a process that is not alive. Also leave a `dispatch` file of an ended session whose
+    transcript the manifest holds up to its current size. Run one send. Both are gone. A
+    `dispatch` file of an ended session with bytes that no send uploaded is still there after
+    that send, and is gone after the next send (D67, D68).
 54. The export removes the framework keys. Run the dry run of `apply <job>`. The exported lead holds
     no framework key of section 4, and its other frontmatter fields and its body are the same as
     the committed file. The committed lead still holds the framework keys.
@@ -1393,8 +1522,9 @@ Run each test on the VM. Each test is pass or fail.
     have different names, and run `apply <job>`. The plan reports each piece as new.
 56. A declared credential that is not set takes the ask path. Apply a job with one `env:` service
     and no credential. `jobs` holds `needs-credential`, a scribe send adds no `up` line, and the
-    next hook output holds the reminder with `cc-session-scribe credential set <job> <service>`.
-    After that command, `jobs` holds `applied`.
+    next hook output holds the reminder with `cc-session-scribe credential set <job> <service>` and
+    `apply <job>`. After that command, `jobs` holds `applied`. In a second run, remove the service
+    from the job instead, commit, and run one `Stop` hook: `jobs` holds `applied` (D73).
 57. No secret goes into a file. After test 56, `grep -r` for the test secret in the job dir, in the
     temporary export directory and in `~/.cc-session-scribe/` prints nothing. The exported
     `vault.yaml` holds only `type`, `display_name` and `metadata`.
@@ -1410,9 +1540,42 @@ Run each test on the VM. Each test is pass or fail.
 61. A scheduled send of a global job syncs each session of the job. Give the global job a
     `dispatch` file of one Claude Code session in project P and one in project Q. Run the schedule
     entry of the job. The manifest holds an `up` line for the transcript of each of the two sessions.
+    Repeat with a time-form global job (`scribe-cadence: 30m`) and no `dispatch` file: run one
+    `Stop` hook in a session of P and one in a session of Q. Each session now has a `dispatch` file
+    of the job, and the next run of the schedule entry gives an `up` line for each of the two
+    transcripts (D68).
 62. Each Claude Code session writes its own `dispatch` file. Run one `Stop` hook in each of two
     Claude Code sessions of one project. `ls ~/.cc-session-scribe/<project-id>/<job>/dispatch/`
     prints the two session IDs, and each file holds one integer.
+63. A failed scribe turn is sent again with no new content. Interrupt a scribe turn, change no
+    synced file, and run one trigger. The event list holds one new scribe `user.message`, and the
+    manifest holds no new `up` line (D74).
+64. A rotation with an uncollected turn collects the old session. Run one dream turn that writes one
+    output, and kill its waiter before the collect. Commit a change of `dream/agent.md`, and run one
+    `Stop` hook. The manifest holds a `down` line for the output of the old session. The ledger row
+    of the month grew by the `usage.list_cost` of the old session, within one cent, and the ledger
+    holds one row for the job pair and the month. `jobs` holds an empty `session-id` and an empty
+    `last-cost` (D65).
+65. A git write-back with `merge: true` merges into the declared ref. Give the declared `ref` in the
+    target a commit that the bundle does not hold, and run one dream turn. `git -C <target> log -1
+    --format=%P <ref>` prints two parents, and the output of `job-verify` flags the merge opt-in
+    (D58, D59).
+66. A `git` source asks again for a new `job-hash`. Add and commit a new job, run one `Stop` hook,
+    and answer "no". Commit a change of `scribe/agent.md`, and run one `Stop` hook. The hook output
+    holds the apply message, and `jobs` holds the new `job-hash` with `asked` (D64).
+67. The file lock keeps `jobs` whole. Run the `credential` script and a waiter collect of a
+    different job of the same project at the same time, 20 times. After each run, `jobs` holds each
+    row with each column, and the two new values are both present (D57).
+68. A skipped trigger keeps the old count. Hold the sender lock of the job pair, and run one `Stop`
+    hook that makes a count-form job due. The `dispatch` file holds the old count. Remove the lock,
+    and run one `Stop` hook. The sender sends one message, and the `dispatch` file holds the new
+    count (D75).
+69. Each transcript part ends at a line boundary. Append one complete line and one half line with
+    no newline, and run one scribe send. The new part ends with a newline and holds no byte of the
+    half line (D76).
+70. `job-verify` flags the networking and the agent opt-ins. A job with a networking mode other than
+    `limited`, and a lead with `workflows` or `inline_agents` enabled, each get a loud flag in the
+    `job-verify` output (D71).
 
 ## Appendix A. Decision log
 
@@ -1435,15 +1598,15 @@ Run each test on the VM. Each test is pass or fail.
 | D13 | Worktrees | Merge into the main repository. Separate projects | Key `worktrees: merge \| separate`, default `merge`. The main-root copy is authoritative under `merge` | Lei | A feature branch is part of the project. In dot-claude, each worktree is the config of a different project. Fixes 3ST-15 |
 | D14 | Helpers | A fixed scribe and dream pair. A roster that the job defines | Roster. The framework knows only the two entry points | Lei | The order and the helpers are the design of the job |
 | D15 | insight-observer review | A. Reviewer helper in the roster. B. Outcomes grader. C. Self-review by the dream helper | A. The dream helper stages, so the lead writes no file | Lei | B fits one deliverable for each session. C is not independent |
-| D16 | Skills | A. Copy into the job. B. Declare by name and upload at each apply | B. Companion warning in `job-verify` | Lei (the warning: coordinator) | A skill update reaches the cloud agent with no job edit |
+| D16 | Skills | A. Copy into the job. B. Declare by name and upload at each apply | B. Companion warning in `job-verify`. Partly superseded by D63: no companion warning | Lei (the warning: coordinator) | A skill update reaches the cloud agent with no job edit |
 | D17 | Sync transport | A. Files API, incremental. B. A tunnel from the cloud to the Mac | A | Lei | The container cannot reach the Mac, and a tunnel exposes the Mac |
 | D18 | Completion | The `SCRIBE_RESULT` and `DREAM_RESULT` sentinels, relayed by the lead, with a `progress=` field. `session.status_idle` | `session.status_idle` | Lei | The platform reports completion. The relay was a failure point |
 | D19 | Failure handling | Outcome classes, watchdogs, retry rules and time caps. Platform rescheduling plus catch-up | The platform reschedules (`session.status_rescheduled`). A failed turn does not advance the cursor, so the next trigger catches up. Log the raw status and `stop_reason`. One wall-clock bound on the waiter, about 30 minutes. When TV-33 shows hangs, add an interrupt rule | Lei | The cloud model makes the local machinery unnecessary |
 | D20 | Dream due-ness | The units ledger and the dream watermark. The lead checks the pending notes | The lead checks, and ends with no helper call when pending is empty. The dream removes or marks each note it processes | Lei | The pending notes in the cloud are the state. A failed dream leaves them for the next trigger |
 | D21 | Cursor | A local cursor at dispatch (old). The agent cursor in the outputs dir, with a format and a location that the framework fixes (earlier pick). The own cursor of the agent in the memory store | The own cursor of the agent. The framework reads only the `content_sha256` list of the store for the advance check | Lei. The earlier fixed format was a coordinator's call, now deleted | A failed turn loses no content. The framework chooses no location and no format |
 | D22 | Local state | Separate files: `assets`, `sessions`, `sync-list`, `resources`, `events`, `units`, `watermarks`, `progress/`, `pending/`, `projects`. One `jobs` TSV | One `jobs` TSV for each project. The sync list is computed in memory. Each other fact comes from the API or the lock file. Rotation clears `session-id` | Lei | Duplicate and derivable state goes |
-| D23 | Locks and dispatch | Many locks, a `dispatch` row with several columns. Two locks and one integer | The sender lock and the apply lock. `dispatch` holds one integer for each Claude Code session × job, with a cleanup of ended sessions. The scribe header no longer names the triggering session | Lei | The sender lock protects the manifest, which the old plan did not do |
-| D24 | Dream context | A new thread for each dream. One persistent dream thread with compaction | Persistent thread. `compact-after-dream: true` and `compact-at: 50%`. Native compaction when a client can trigger it, else a summary in the memory store and a new thread that starts from it | Lei | The dream helper must keep its understanding of the repository to read the notes. A new thread each time loses it |
+| D23 | Locks and dispatch | Many locks, a `dispatch` row with several columns. Two locks and one integer | The sender lock and the apply lock (superseded in part by D57: three lock kinds, and by D67: the stale-lock rule). `dispatch` holds one integer for each Claude Code session × job, with a cleanup of ended sessions. The scribe header no longer names the triggering session | Lei | The sender lock protects the manifest, which the old plan did not do |
+| D24 | Dream context | A new thread for each dream. One persistent dream thread with compaction | Persistent thread. `compact-after-dream: true` and `compact-at: 50%`. Native compaction when a client can trigger it, else a summary in the memory store and a new thread that starts from it. Revised by D61: no fallback, and no new thread from a summary | Lei | The dream helper must keep its understanding of the repository to read the notes. A new thread each time loses it |
 | D25 | Budgets | A session budget only. A monthly cap only. Both | Three layers: `session-budget-usd` (default $20), `monthly-budget-usd` (no default), total `monthly-cap-usd` (default $150). A reached budget pauses the job until next month. The reset raises the session budget at the first send of the month | Lei | A runaway session and the month total need separate guards |
 | D26 | Untracked job files | Option A: read the files on the disk, and each change takes the ask path. The other options of the review are not recorded here | A | Lei | Without git, the framework cannot tell a finished edit from a half edit |
 | D27 | Job location | A local subagent `.claude/agents/<job>.md` plus a cloud job dir `.claude/cc-session-scribe/agents/<job>/`. One job dir `.claude/agents/<job>/` | One job dir. D45 replaces its `job.yaml` with the frontmatter of the lead. No `cc-session-scribe` dir in `.claude`. Disabled global jobs: the plain file `.claude/agents/disabled-jobs` | Lei. The `disabled-jobs` location: coordinator | One place for each job. Claude Code registers only `.md` files with `name` and `description`, so it ignores `disabled-jobs` and each cloud `agent.md` |
@@ -1452,11 +1615,11 @@ Run each test on the VM. Each test is pass or fail.
 | D30 | Tool policy | Not recorded | `always_allow`, web tools off by default | Lei | The container is isolated, and the write-back is the only step that affects the Mac |
 | D31 | Upload safety | Deny list. Redaction. A git-history check | Deny list (coordinator, per the Safety principle). Redaction that no job can turn off (Lei). No git-history check (Lei) | Lei and coordinator | Paths and text need separate guards. The history check was rejected |
 | D32 | Rules for job file content | A rule, a check or a README warning. None | None | Lei | What a user writes and publishes is the business of the user |
-| D33 | Write-back | Copy, git branch, both | Both, as the job declares. Never force a ref. Never merge | Lei | A gitignored target needs a copy. A reviewable change needs a branch |
+| D33 | Write-back | Copy, git branch, both | Both, as the job declares. Never force a ref. Never merge. Superseded in part by D58: the "never merge" part goes, and the job declares the ref | Lei | A gitignored target needs a copy. A reviewable change needs a branch |
 | D34 | Template default models | Not recorded | Haiku 5.5 lead, Sonnet 5.5 scribe and reviewer, Opus 5.5 dream | Lei | Cost for each role |
 | D35 | Platform | Not recorded | Both, through one scheduling command and one credential step | Lei | The test VM runs Linux |
 | D36 | Test budget | Not recorded | At most $20 for all VM test sessions | Lei | The test spend uses the same credit |
-| D37 | Dispatch idempotence | Not recorded | A trigger with no new or changed file sends nothing. The manifest gives this | Coordinator | A double hook or a union cadence must not send twice |
+| D37 | Dispatch idempotence | Not recorded | A trigger with no new or changed file sends nothing. The manifest gives this. Exception: D74 | Coordinator | A double hook or a union cadence must not send twice |
 | D38 | Old sessions | Archive. Keep | Keep as a debug record. Cleanup only on a request of the user | Lei | Archive is permanent |
 | D39 | Failed background apply | Not recorded | Retry at the next hook. The old session stays in use | Lei | A transient failure needs no user step |
 | D40 | Lock file location | In the repository. Outside | `~/.cc-session-scribe/<project-id>/claude-lock.json` | Lei | The framework repository is public |
@@ -1468,7 +1631,7 @@ Run each test on the VM. Each test is pass or fail.
 | D46 | Third-party credentials | A. One vault for each job pair. B. One vault that the jobs share by name | A. Credentials only through the `credential` command, never in a file. A credential that is not set takes the ask path | Lei | Isolation: with B, a leak affects all jobs. Accepted cost: the user sets the same key one time for each job |
 | D47 | Permission of the service tools | A. `always_allow` on each `mcp_toolset`. B. An allow list for each service | A | Lei | The same policy as the agent toolset (D30). Accepted risk: a wrong decision of the agent acts on the external service, and nothing blocks it |
 | D48 | `dispatch` file grain | Accept or reject the proposal: one `dispatch` file for each Claude Code session, written by atomic rename | Accepted. The hook needs no lock | Lei | Two hooks of different Claude Code sessions never write the same file |
-| D49 | Scheduled send of a global job | Accept or reject the proposal: the send syncs the transcript of each Claude Code session that has a `dispatch` file of the job | Accepted | Lei | Lei accepted the proposal of section 3.1. The `dispatch` files of the job name the Claude Code sessions that it observes |
+| D49 | Scheduled send of a global job | Accept or reject the proposal: the send syncs the transcript of each Claude Code session that has a `dispatch` file of the job | Accepted. Extended by D68: each send of a global job, from a hook or a schedule entry | Lei | Lei accepted the proposal of section 3.1. The `dispatch` files of the job name the Claude Code sessions that it observes |
 | D50 | On-demand dream with no pending notes | Accept or reject the proposal: the template lead runs the dream helper also when the pending notes are empty | Accepted. Prompt text of the template lead, not a framework mechanism. Each job can change it. D20 stays true for a scheduled dream | Lei | The user asked for the turn |
 | D51 | Service MCP servers and the helpers | A. An optional `helpers` field on a service entry. B. No field: each MCP server goes to each helper | B. The `helpers` field is rejected | Lei | Lei's words: "There is no need. They are already in a private sandbox." |
 | D52 | Deploy scripts and provision 4 | A. The deploy scripts count as provision-4 glue. B. They do not fit provision 4 | A: `apply`, the skill export, the recovery and the `credential` command. No principle edit. The spec states the reading | Lei | No pipeline runs before the job is in place in the cloud |
@@ -1476,3 +1639,26 @@ Run each test on the VM. Each test is pass or fail.
 | D54 | "Fully owns" and the API objects | A. It covers the API objects that the files of the user define. B. It does not | A. No principle edit. The spec states the reading | Lei | The files are the source. The cloud objects are a copy of them in the own account of the user |
 | D55 | Safety principle wording | Keep the example `allow-bash`. Replace the example and add the deny-list rule | The approved text of section 7.1 item 8. `docs/principles.md` changes later through a 3ST proposal, not in this plan | Lei | `allow-bash` is gone. No opt-in lifts the deny list or the secret redaction |
 | D56 | Output opacity and the advance check | A. Accept the reading. B. Reject it | A: the advance check reads only the paths and the `content_sha256` list of the memory store, never content. No principle edit. The spec states the reading | Lei | The check reads no output content |
+| D57 | Writers of the shared files `ledger` and `jobs` | A. One short `mkdir` file lock for each shared file. B. No lock | A. A writer holds the file lock only around its read-modify-write of that file. Three lock kinds: the sender lock and the apply lock of each job pair, and the file lock of each shared file. Each writer takes it: the hook (`asked`), the apply, the waiter, the sender and the `credential` script for `jobs`, and the waiter and the rotation step for `ledger`. Supersedes the "two locks" part of D23 | Lei | Lei's words: "A." Two writers of one shared file must never write it at the same time |
+| D58 | `dream.md` intent 16 and the git write-back | A. Keep intent 16 with a dedicated branch and no merge (the earlier approval). B. Remove intent 16 | B. The spec phase removes intent 16. The git write-back does what the job declares: a branch, a commit or a merge. The git entry declares its target ref in `ref`. The framework fixes no ref name, and a template ref is a template default. Supersedes the "never merge" part of D33 and the earlier approval of section 7.3 | Lei | Lei's words: "I think we should remove it. We should respect what is written in the job. Some jobs will create a branch and make changes there but never merge. But I think we should allow them to merge or to do whatever the job says." |
+| D59 | A write-back that merges into an existing branch | A. An opt-in that `job-verify` flags. B. No flag | A. The job may still declare it | Coordinator | The Safety principle asks for a `job-verify`-flagged opt-in for each lift of the envelope |
+| D60 | `sync-uncommitted` | A. Remove the key. B. Keep it | A. The cloud sees committed content only, through the bundle. The key, the patch upload and the worktree and main-root rule of the patch go | Lei | Lei's words: "A." |
+| D61 | Compaction when no client can trigger it | A. The summary fallback with a new thread (D24). B. No fallback | B. Keep the persistent dream thread. Trigger the native compaction per `compact-after-dream` and `compact-at` when a client can. Otherwise do nothing, and rely on the automatic compaction of the platform near the maximum context. Never start a new thread from a summary. A dream summary, when a job keeps one, is job-owned state. Revises D24 | Lei | Lei's words: "B. A clean context is good to have. If we need to drop the context to get a clean context, then don't." |
+| D62 | `last-dream` | A. Remove it. B. Keep it | A. The `jobs` column, the waiter write and the dream header field go. The dream header holds the date and the time, as the scribe header does. A job that needs the time of its last dream keeps it in its own memory store state | Lei | Lei's words: "A." |
+| D63 | The companion-skill warning | A. Remove it. B. Keep it | A. `job-verify` gives no companion warning. It still checks that each declared skill resolves. Supersedes the warning part of D16 | Lei | Lei's words: "A." |
+| D64 | The `asked` state of the apply gate | Not recorded | After an ask, `jobs` holds the new `job-hash` with `asked`. A `git` source with an `asked` row and a new `job-hash` asks again. Test 46 follows this rule | Coordinator | The review found that test 46 and the gate table disagreed, and that the table had no case for a `git` source with an `asked` row |
+| D65 | Rotation and the waiter | Not recorded | The sender passes the session ID to the waiter as an argument. The waiter lists the outputs and reads the cost of that ID. It writes `last-cost` only when `session-id` in `jobs` still equals that ID. The rotation step takes the sender lock, collects the old session one time, and only then clears `session-id` and `last-cost` | Coordinator | Without it, a rotation loses the outputs and the cost of a turn that no waiter collected, and a late waiter writes a wrong `last-cost` |
+| D66 | Lock order | Not recorded | A sender waits only a short time for the apply lock, then removes the sender lock and exits. A process that holds a file lock takes no other lock. A hook that finds a file lock held skips its write | Coordinator | The rotation step of the apply takes the sender lock while it holds the apply lock, so a sender that waited for ever for the apply lock would cause a deadlock |
+| D67 | Stale locks | A lazy housekeeping step (section 3.8). A check at each acquisition | Each acquisition of any lock removes the lock first when its holder is not alive. The holder writes a PID file inside the lock directory. Supersedes the stale-lock part of D23 and of the housekeeping | Coordinator | The housekeeping ran under the sender lock, so it could never remove a stale sender lock |
+| D68 | `dispatch` files and the sessions that a global job observes | Not recorded | The hook creates the `dispatch` file of a session for each job, count form and time form. Each send of a global job uploads the transcript of each session that has a `dispatch` file of the job, from whichever project, the triggering session included. The housekeeping removes the `dispatch` file of an ended session only after a send uploaded the last bytes of that session. Extends D49 | Coordinator | A time-form global job had no `dispatch` file, and the cleanup could drop the last bytes of a session |
+| D69 | Scope of the redaction | Not recorded | The redaction covers the transcripts only. It does not scan the repository bundle or the `sync` paths. Only the deny list guards those. Section 7.1 item 5 and D53 state it | Coordinator | The earlier text said that the redaction removes each secret before the upload, which claimed more than the design does |
+| D70 | Wording of the scribe message | Not recorded | The framework text says only that new files are synced, and never names a cursor. The lead prompt of the job holds each instruction about the cursor | Coordinator | The cursor is the own state of the agent (D21), so the framework text must not assume it |
+| D71 | More `job-verify` opt-ins | Not recorded | `job-verify` also flags a networking mode other than `limited`, and an enabled `workflows` or `inline_agents` | Coordinator | The job files can set these, and each one widens the envelope or the cost (D42) |
+| D72 | Precedence of the apply gate | Not recorded | The gate checks the cases in table order. A missing lock file comes first, before each hash case. "Both hashes equal: no action" applies only when the lock file exists | Coordinator | Two rows of the old table could match one state |
+| D73 | `needs-credential` | Not recorded | The gate evaluates the state again when the job changes, so a removed service clears it at the next apply. The reminder names the `credential set` command and `apply <job>` | Coordinator | A state that only the `credential` command clears blocks a job that drops its service |
+| D74 | A failed scribe turn | A. The sender sends also with no new bytes when the last turn of the pair failed. B. The next send waits for new content | A | Coordinator | With B, a failed turn waits for new content, and a quiet project never processes it |
+| D75 | When the `dispatch` count advances | Not recorded | Only after the sender sent a message. A skipped or locked-out trigger keeps the old count | Coordinator | When the hook advanced the count, a skipped trigger lost the lines until the cadence came again |
+| D76 | Boundary of a transcript part | Not recorded | Each part ends at a line boundary | Coordinator | A split line can hide a secret from the redaction rules |
+| D77 | A job key for the redaction | Not recorded | No job key turns the redaction off. `job-verify` rejects a key that tries to. Test 40 checks this, in place of an undefined `redaction: false` key | Coordinator | Section 4 never defined a redaction key |
+| D78 | Removal of a job from the project | Not recorded | An explicit removal step of the hook. A job dir that is gone, or a lead with no `cc-session-scribe` key, has its schedule entries and its `jobs` row removed, and the log holds the removal. A global job in `disabled-jobs` only leaves the job set of that project | Coordinator | Test 25 needs the step. A global job keeps its entries, because other projects still use it |
+| D79 | Earlier coordinator's calls, now marked | Not recorded | No change of behavior. The template write-back defaults of section 3.5. An on-demand run obeys the budget caps. `limited` networking with no extra hosts is the default. A declared skill that resolves in no directory stops the apply of that job. The `worktrees` precedence rule of section 2.4. An uncommitted edit of a tracked job never applies (D11, D26) | Coordinator | The review asked that each of these show as a call that Lei can reverse |
