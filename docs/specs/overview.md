@@ -21,359 +21,613 @@ related:
 ### Purpose
 
 This document is the implementation map of the plugin. It describes the plugin as an artifact: the
-files, the install, the hook wiring, the bash glue and the runtime state. It implements
-[[cc-session-scribe/docs/core|the core design]], and [[cc-session-scribe/docs/principles|the
-principles]] govern it.
+files, the install, the hook wiring, the bash glue, the local state, the cloud pieces of each job,
+the apply of a job and the budgets. It implements [[cc-session-scribe/docs/core|the core design]],
+and [[cc-session-scribe/docs/principles|the principles]] govern it.
 
 ### Intent
 
-1. *(proposed)* The plugin must ship only glue and authoring aids. The workers must be the job-agents of the user, never agents that the framework owns.
-2. *(proposed)* The example jobs must ship only as templates that never register as live agents.
-3. *(proposed)* A user must install the plugin through the Claude Code plugin system, as a marketplace plugin.
+1. *(proposed)* The plugin must ship only glue, one plugin command and authoring aids. The agents of each job must come from the job files of the user, never from agents that the framework owns.
 4. *(proposed)* The scripts must find the plugin root from their own path, and must never depend only on `${CLAUDE_PLUGIN_ROOT}`.
-5. *(proposed)* The dream trigger must be one platform-agnostic entry point that each platform scheduler only starts.
-6. *(proposed)* The `Stop` hook must return exit 0 in less than 100 ms and must never block the turn of the user.
-7. *(proposed)* The hook must never observe a session that the framework itself started.
-8. *(proposed)* The glue must run on macOS bash 3.2, with BSD-safe forms and `mkdir`-based locks.
-9. *(proposed)* The framework must keep its state in line-oriented TSV files under `~/.cc-session-scribe/`, and must never persist job definitions.
-10. *(proposed)* The framework must read no output bytes of a job and must never scan the store. The `units` ledger must be the only source of dirtiness.
-11. *(proposed)* The framework must grant a worker only the store subtree of its unit, never the full store root.
-12. *(proposed)* The scribe cursor must advance at dispatch, so that an aborted scribe turn drops its diff slice.
-13. *(proposed)* The dream watermark must advance only when a dream turn succeeds, so that the unit of an aborted dream turn stays due for the next cycle.
-14. *(proposed)* Scribe and dream must drive each worker through one headless drive primitive.
-15. *(proposed)* A scribe worker must resume one warm Claude session for each pair of observed session and job, and must fall back to a cold turn when that session is missing. A dream worker must always run cold.
-16. *(proposed)* Each turn must end in exactly one outcome class, and the `run:` log line must record that class. A turn must get the class `success` only when the process exits 0, `.is_error` is false, and the bare sentinel is the last line of `.result`.
-17. *(proposed)* The drive must cancel a turn that makes no progress and must stop each turn at a hard cap. It must never cancel a turn that still makes progress, before the hard cap.
-18. *(proposed)* The framework must retry only a `hang` and a CLI-exhausted `transient-api` turn, within an attempt cap and a total-time guard. It must never retry an `over-budget` or a `genuine-error` turn.
-19. *(proposed)* Only one turn for each pair of session and job must run at a time.
-20. *(proposed)* The driving must never depend on the `claude` version or on the TUI rendering.
+5. *(proposed)* Each time trigger must be a schedule entry of one job pair that runs the platform-agnostic sender. The apply must install, update and remove the entries through one scheduling command that picks the scheduler of the platform.
+7. *(proposed)* The framework must never run a local `claude` process for a turn, so that the hook never observes a session that the framework started.
+8. *(proposed)* The glue must run on macOS bash 3.2 and on Linux, with forms that work with both the BSD tools and the GNU tools, and with `mkdir`-based locks.
+9. *(proposed)* The framework must keep its local state under `~/.cc-session-scribe/`, outside each repository. The state must hold no job definition and no fact that the API or the lock file can give.
+14. *(proposed)* Each trigger must send through one sender path, and each send must collect through one waiter. The sender and the waiter must run only bash and `ant`.
+19. *(proposed)* Two senders of one job pair must never write one manifest at the same time, and two writers must never write one shared state file at the same time. A lock whose holder is not alive must never block a process.
+21. *(proposed)* Only the apply gate of the `Stop` hook and the `apply` program must run `ant apply`. A new job, a changed job that no repository tracks, and a lost lock file must ask the user first. A committed change of an applied job must apply with no question. An uncommitted edit of a tracked job must never apply.
+22. *(proposed)* After a lost lock file, the `apply` program must find the existing cloud pieces of the job pair by their names before it creates any piece, so that the memory store data survives.
+23. *(proposed)* The project of a Claude Code session must be the Claude Code encoding of its project root. Under `worktrees: merge`, the default, a linked worktree must belong to the project of its main repository. Under `worktrees: separate`, a linked worktree must be a project of its own. The job set of a session must hold the jobs of its project and the global jobs of the `~/.claude` project, minus each name in `disabled-jobs`. A project job must win on a name clash.
+24. *(proposed)* The plugin command `/cc-session-scribe:run <job> scribe|dream [note]` must run one of the two phases early, for one job. It must skip only the time gate, and it must accept no other phase and no free-form request.
+25. *(proposed)* Each send must check three budget layers: the session budget (default $20), the monthly budget of the job pair (no default) and the total monthly cap (default $150). A job at a reached budget must pause, with no upload and no message. When it resumes, it must process the content that it did not process during the pause.
+27. *(proposed)* The framework must never archive or delete a session, an agent, an environment or a memory store without an explicit request of the user.
 
 ## Design
 
+### Terms
+
+| Term | Meaning |
+|---|---|
+| project | One git repository, identified by its main repository root, or one worktree under `worktrees: separate`. `~/.claude` is also a project |
+| job | One unit of work that the user defines, for example `daily-journal` |
+| job dir | `<repo>/.claude/agents/<job>/`: all files of one job |
+| job pair | One (project × job) combination. Each job pair has its own cloud pieces |
+| job session | The one always-on Managed Agents session of a job pair |
+| global job | A job of the `~/.claude` project. It observes the Claude Code sessions of all projects |
+| lead agent | The agent that the job session runs. It routes each message to the helpers that its prompt names |
+| helper agent | An agent in the roster of the lead |
+| framework key | A key in the frontmatter of the lead `agent.md` that only the framework reads. The export removes it before `ant apply` |
+| export | The copy of the job files to a temporary directory before each apply |
+| sender | The background bash process that uploads the changed inputs and sends one message |
+| waiter | The background bash process that waits for the job session to go idle, then collects |
+| collect | Read the cost, download the new or changed outputs and run the write-back |
+| apply gate | The check in the `Stop` hook that compares the job files and the declared skills with the applied hashes |
+| schedule entry | One entry of the OS scheduler (launchd, cron or a systemd timer) that runs the sender for one job pair |
+
 ### What the plugin ships
 
-Serves intent 1.
+Serves intent 1, 7 and 14.
 
-The plugin is a **thin bash layer + headless `claude -p` workers** that run the two pipelines —
-scribe workers run **warm via `--resume`** (one persistent Claude session per `(observed-session,
-job)`, 1-hour prompt cache), dream workers run **cold**. It ships only glue and authoring aids —
-the **workers are the user's job-agents** in `~/.claude/agents/`, never framework-owned.
-Concretely it ships:
+The plugin is a thin bash layer on the machine of the user. The workers are Managed Agents
+sessions in the cloud. No local `claude` process runs a turn. The plugin ships only glue and
+authoring aids:
 
-- a **`Stop` hook** (the scribe trigger) and the **dream trigger** `dream-trigger.sh` — the
-  platform-agnostic cycle entry point, fired by launchd on macOS (production) or invoked
-  directly on Linux / the test VM;
-- the **bash glue** under `scripts/` (the four arrows: trigger → gate → dispatch → persist);
-- a **`job-author` agent** + **`job-author` skill** (with example jobs bundled in the skill)
-  to author and verify a job;
+- a **`Stop` hook**, the scribe trigger and the apply gate.
+- the **bash glue** under `scripts/`, for the four arrows: trigger, gate, dispatch and persist.
+- **one plugin command**, `/cc-session-scribe:run`, that runs a phase early.
+- the **`job-author` skill**, with `job-verify` and the three templates.
 - these design docs.
 
-Everything job-specific — what to observe, where to write, how to analyze, what to act on — is
-in the user's job-agent. The framework owns only the arrows. See
-[[cc-session-scribe/docs/principles|the principles]]. Phase mechanics live in
-[[cc-session-scribe/docs/specs/job-agent|job-agent]] /
-[[cc-session-scribe/docs/specs/scribe|scribe]] / [[cc-session-scribe/docs/specs/dream|dream]]
-and are **referenced, not restated**.
+Each piece of job work is in the job files of the user: what to observe, where to write, how to
+analyze and what to act on. The cloud agents of a job are a copy of these files. The phase
+mechanics are in [[cc-session-scribe/docs/specs/job-agent|job-agent]],
+[[cc-session-scribe/docs/specs/scribe|scribe]] and [[cc-session-scribe/docs/specs/dream|dream]].
+This spec cites them and does not repeat them.
 
 ### Plugin file structure
 
-Serves intent 1 and 2.
-
-One concrete tree (recognized component dirs marked ⚙; everything else is plain shipped files
-reached via `${CLAUDE_PLUGIN_ROOT}`):
+Serves intent 1 and 24.
 
 ```
 cc-session-scribe/
-  .claude-plugin/plugin.json              # manifest
-  .claude-plugin/marketplace.json         # directory-marketplace entry (for `marketplace add <path>`)
-  hooks/hooks.json                     ⚙  # Stop hook → ${CLAUDE_PLUGIN_ROOT}/scripts/hook.sh
-  scripts/                                 # the GLUE (plain files; the hook invokes them)
-    lib.sh                                 # shared: plugin-root discovery, paths, state, locks
-    hook.sh                                # fast Stop front-end (self-exclusion; hand off)
-    hook-dispatcher.sh                     # backgrounded: diff → gate → drive the headless worker per job
-    recycle.sh                             # prune stale cursor/unit lines, sweep locks/temp
-    dream-trigger.sh                       # platform-agnostic dream cycle (launchd on Mac; run directly on Linux/VM)
-  agents/
-    job-author.md                       ⚙  # the ONE framework agent; reads the job-author skill
-  skills/
-    job-author/                         ⚙  # authoring + verification guidance
-      SKILL.md
-      examples/                            # the 3 example jobs (templates — NOT registered)
-        daily-journal.md
-        doc-updater/{main,scribe,dream}.md
-        insight-observer/{main,scribe,dream,reviewer}.md
+  .claude-plugin/plugin.json               # manifest
+  .claude-plugin/marketplace.json          # directory-marketplace entry
+  hooks/hooks.json                         # Stop hook → scripts/hook.sh
+  scripts/hook.sh                          # apply gate, count cadence, fork sender
+  scripts/send                             # the sender
+  scripts/wait                             # the waiter
+  scripts/apply                            # the apply program
+  scripts/credential                       # cc-session-scribe credential set <job> <service>
+  commands/run.md                          # /cc-session-scribe:run <job> scribe|dream [note]
+  skills/job-author/                       # authoring and job-verify
+    examples/                              # the 3 templates (NOT registered)
+      daily-journal/
+      doc-updater/
+      insight-observer/
   docs/                                    # this design-doc set
 ```
 
-Why this shape (vs. a framework that owns workers):
+The builder picks the names of the shared bash code and the split of the scripts. Each script
+keeps the responsibility that the table gives:
 
-- **No framework worker agents.** Scribe/dream workers *are* the user's job-agents; reviewers
-  and reporters are a job's own helpers (job-agent → *Beyond the minimum*), not framework
-  machinery.
-- **Glue ships as plain files, not components.** Only `agents/`, `skills/`, `hooks/` (and a few
-  others) auto-load; `scripts/` is ordinary files the hook runs by path. (Verified against the
-  CC plugins reference.)
-- **Examples live inside the skill.** Placing them under `skills/job-author/examples/` keeps
-  them with the authoring guidance and — crucially — a non-`agents/` dir **does not register**
-  them as live agents. They are templates the user copies into `~/.claude/agents/`.
-- **No `commands/` yet.** Dream runs from `dream-trigger.sh` — fired by launchd on macOS or
-  invoked directly on Linux / the test VM; a manual force-run command is a later addition.
+| Piece | Responsibility | Why it cannot go |
+|---|---|---|
+| `hook.sh` | Runs the removal step and the apply gate, applies a count-form `scribe-cadence` and forks the sender | The `Stop` hook is the only event that sees a Claude Code turn and a job file change |
+| `send` | Runs the checks, uploads the changes, sends one message and forks the waiter | One send path serves the hook, the schedule entries and the plugin command |
+| `wait` | Waits for `session.status_idle`, then collects | Output files and cost exist only in the cloud until a local process reads them |
+| `apply` | Exports the job files, recovers the cloud pieces after a lost lock file, runs `ant apply`, installs the schedule entries and reports orphans | `ant apply` is the only path that creates or changes a cloud piece |
+| `credential` | Reads one secret from the Keychain or stdin, adds it to the vault of the job pair, then runs the rotation step | A credential must never go into a file, and `ant apply` never manages a credential |
+| `/cc-session-scribe:run` | Runs one of the two phases early, for one job | The user needs a way to run a phase outside its schedule |
+| `job-author` skill | Helps the user write a job and runs `job-verify` | Principle provision 3 |
 
-### Install & enable
+The plugin ships no agent. The templates live under `skills/job-author/examples/`, outside an
+`agents/` dir. Why no template runs as a job is in
+[[cc-session-scribe/docs/specs/distribution|distribution]] → *Jobs from templates*.
 
-Serves intent 3, 4 and 5.
+### Plugin root
 
-- **Install** is via the Claude Code plugin system, as a marketplace plugin. Register the
-  marketplace, then install the plugin from it:
-  ```bash
-  claude plugin marketplace add <path|git-url>
-  claude plugin install cc-session-scribe@<marketplace>
-  ```
-  A directory-marketplace (`add <path>`) reads the working tree directly — the proven dev-Mac
-  path. The git-URL specifics (pinning a ref, private-repo auth) are **deferred to
-  distribution**. A marketplace plugin is copied into the plugin cache at
-  **`~/.claude/plugins/cache/<plugin-id>/`**; a `--plugin-dir` install runs in place.
-- **`${CLAUDE_PLUGIN_ROOT}`** resolves to the plugin's install dir and is available to the hook
-  command, so `hooks.json` can invoke `${CLAUDE_PLUGIN_ROOT}/scripts/hook.sh`.
-- **Plugin-root discovery fallback (load-bearing).** The backgrounded dispatcher and the
-  spawned `claude` workers do **not** reliably inherit `${CLAUDE_PLUGIN_ROOT}`, so `lib.sh`
-  derives the root from its own path:
+Serves intent 4.
+
+The install and the project-scope enable are in
+[[cc-session-scribe/docs/specs/distribution|distribution]] → *Install at project scope*.
+
+- **`${CLAUDE_PLUGIN_ROOT}`** resolves to the install dir of the plugin, and the hook command can
+  read it. So `hooks.json` runs `${CLAUDE_PLUGIN_ROOT}/scripts/hook.sh`.
+- **Plugin-root discovery (load-bearing).** A forked sender, a forked waiter and a schedule entry
+  do not reliably get `${CLAUDE_PLUGIN_ROOT}`. So the shared bash code finds the root from its own
+  path:
   ```bash
   SS_LIB_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
   SS_PLUGIN_ROOT="${SS_PLUGIN_ROOT:-$(dirname "$SS_LIB_DIR")}"
   ```
-- **Dream scheduler setup.** `dream-trigger.sh` is the **platform-agnostic** cycle entry point
-  (due-check → window → spawn → watermark); the scheduler only has to invoke it. On macOS the
-  **launchd** timer is the production scheduler, and it must be registered out-of-band (a plugin
-  cannot auto-install a `LaunchAgent`). On Linux / the test VM there is no launchd: invoke
-  `dream-trigger.sh` **directly** (it *is* the "forced cycle"). A cross-platform installer
-  (launchd on Mac / systemd-timer or cron on Linux) is **deferred to M3 / distribution**; until
-  then the registration step (and whether the `job-author` agent or a small installer drives it)
-  is an open detail below.
 
 ### Hook wiring
 
-Serves intent 6 and 7.
+Serves intent 7 and 21.
 
-- `hooks/hooks.json` registers a **`Stop`** hook whose command runs
-  `${CLAUDE_PLUGIN_ROOT}/scripts/hook.sh`.
-- **`hook.sh` is the front-end:** fast (<100 ms), returns **exit 0** (never blocks the user's
-  turn — exit 2 would block, which we never want here), and hands off to a **backgrounded**
-  `hook-dispatcher.sh`.
-- **Self-exclusion (first line):** workers are spawned with `CC_SESSION_SCRIBE_WORKER=1`;
-  `hook.sh` exits immediately if that marker is set, so the framework's own sessions aren't
-  observed. (Safe because Task sub-agents fire `SubagentStop`, not `Stop` — job-agent V-notes.)
-- **cwd caveat:** a hook runs in the *user's* cwd, not the plugin root — hence every script
-  path goes through `${CLAUDE_PLUGIN_ROOT}` / `SS_PLUGIN_ROOT`, never a relative path.
-- Mechanism of the diff/gate/dispatch that follows is in
-  [[cc-session-scribe/docs/specs/scribe|scribe]].
+- `hooks/hooks.json` registers a **`Stop`** hook that runs `${CLAUDE_PLUGIN_ROOT}/scripts/hook.sh`.
+- The hook steps, the 100 ms rule and the cadence are in
+  [[cc-session-scribe/docs/specs/scribe|scribe]] → *Triggers and the hook*. The removal step and
+  the apply gate are in *Apply gate*.
+- A hook runs in the cwd of the user, not in the plugin root. So each script path goes through
+  `${CLAUDE_PLUGIN_ROOT}` or `SS_PLUGIN_ROOT`, never a relative path.
+- The framework runs no local `claude` process, so no `Stop` event comes from a session of the
+  framework. The hook needs no self-exclusion marker.
 
-### Bash glue
+### Local state
 
-Serves intent 2, 8, 10, 12 and 14.
+Serves intent 9.
 
-The shared `lib.sh` + five scripts implement the principles' four arrows. macOS bash 3.2,
-BSD-safe forms, `mkdir`-based locks (proven M1 forms — preserved, not reinvented).
+The local state is under one directory, `~/.cc-session-scribe/`, outside each repository. No
+commit ever holds it.
 
-| script | arrow(s) | role |
+```
+~/.cc-session-scribe/
+  config                                   # global config: monthly-cap-usd (default 150)
+  ledger                                   # TSV: month  project-id  job  cost
+  log
+  locks/                                   # sender lock and apply lock of each job pair,
+                                           # file lock of ledger and of each jobs file
+  <project-id>/
+    claude-lock.json                       # ant apply --lock-file: IDs of all cloud pieces
+    jobs                                   # TSV: one row for each job
+    <job>/
+      manifest                             # TSV: direction  path  size  hash  file-id
+      dispatch/<cc-session-id>             # one integer: transcript line count at the last send
+```
+
+| Piece | Responsibility | Why it cannot go |
 |---|---|---|
-| `lib.sh` | (shared) | plugin-root discovery; path/state constants; TSV-state + `mkdir`-lock helpers |
-| `hook.sh` | **trigger + gate** | fast Stop front-end; self-exclusion; discover the registered jobs; per due `(session, job)`: apply the cadence gate, cut the diff slice, advance the cursor **at dispatch**, and fork one backgrounded dispatcher with that slice |
-| `hook-dispatcher.sh` | **dispatch + persist** | per forked `(session, job)`: drive the turn via **`ss_run_worker`** — run the scribe worker **headless** (`claude -p "<dispatch>" --agent <job> --output-format stream-json --verbose --include-partial-messages`, **warm via `--resume <worker-session-id>`**; the first turn mints the id with `--session-id <uuid>`), **idle + hard-cap watchdog-bound**, then **parse the bare `SCRIBE_RESULT: wrote\|noop` sentinel** from the final `type:result` event's `.result` (exit 0 + `.is_error==false` — the contract's completion signal); touch the `units` ledger on a `wrote`, and persist/reuse the worker-session-id. No `send-keys`, no nonce, no window to kill |
-| `dream-trigger.sh` | **trigger (dream)** | platform-agnostic dream cycle (due-check → window → drive → watermark); drives the **cold** dream worker via the same **`ss_run_worker`** primitive (`claude -p --agent <job>`, **no `--resume`**); launchd-fired on macOS, run directly on Linux/VM |
-| `recycle.sh` | **persist (hygiene)** | prune stale `cursors` and `units` rows (old, fully-consumed); `watermarks` is never GC'd (the crash-safe ledger must survive); sweep locks/temp. **No worker-window GC** — there are no windows (the headless worker is a child process the dispatcher owns) |
+| `config` | Holds the total monthly cap | The total cap has no job to hold it |
+| `ledger` | Records the cost of each job pair for each month | The two monthly caps need the spend of the month, and the platform gives only a total for each session |
+| `log` | Records each send, each collect, each raw session status and `stop_reason`, and each skip reason | The user and the builder need a record of what ran |
+| `locks/` | Holds the three lock kinds | See *Locks* |
+| `claude-lock.json` | Maps each job file to its cloud ID | Without it, `ant apply` creates a second copy of each piece |
+| `jobs` | Holds the apply state and the session of each job | The apply gate and the sender need them on each turn |
+| `manifest` | Records each upload and download of the job pair | The sender uploads only changes, and the waiter downloads only changes |
+| `dispatch/` | Names each Claude Code session that the job observes, with its transcript line count at the last send | The count-form cadence needs a count inside 100 ms. A send of a global job needs the list of the sessions to sync |
 
-"**Persist**" proper is split: the *worker* writes its output (the framework imposes no
-layout), and the framework tracks only three ledgers — **`cursors`** (scribe), the **`units`**
-dirtiness registry, and **`watermarks`** (dream, keyed by `committed_through`) — and reads **no
-output bytes**.
-Details in [[cc-session-scribe/docs/specs/scribe|scribe]] /
-[[cc-session-scribe/docs/specs/dream|dream]].
+The `jobs` TSV has one row for each job of the project:
 
-### Runtime state & paths
-
-Serves intent 9, 10, 11, 12, 13 and 15.
-
-The framework keeps **minimal, line-oriented state** — no JSON, and **job definitions are never
-persisted** (they're re-scanned from `~/.claude/agents/` each dispatch). Progress lives in
-**three line-oriented TSV files** — `cursors` (scribe), `watermarks` (dream), and `units`
-(dirtiness) — and the framework reads **no output bytes**; the table below enumerates them.
-Everything lives under **one directory**, `~/.cc-session-scribe/`, in a namespace isolated from
-the pre-plugin M1 system's paths (`.claude/CLAUDE.md` → transform 2):
-
-| path | what |
+| Column | Meaning |
 |---|---|
-| `~/.cc-session-scribe/cursors` | **scribe progress** — TSV, one line per `(session, job)`: `session  job  cursor  last-run-ts`. The non-derivable bit: where each job last read the transcript (for the next diff + the message-count gate). Advances **at dispatch** (not coupled to worker success) — **lossy by design** and **not crash-safe**; contrast the `watermarks` row |
-| `~/.cc-session-scribe/watermarks` | **dream progress** — TSV, one line per `(unit, job)` — `unit` is the resolved session cwd (per-project) or `__all__` for a `scope: global` job: `unit  job  committed_through  last_run  status`. `committed_through` advances **only on success**, to the **frontier** (the max `last_wrote_ts` consumed), clearing the unit's dirtiness — crash-safe, incremental ledger |
-| `~/.cc-session-scribe/units` | **dirtiness registry** — TSV, one line per `(unit, job)`: `unit  job  cwd  project_label  last_wrote_ts`. `unit` is the dirtiness key (the resolved session cwd for a per-project job, or `__all__` for a `scope: global` job); `cwd` is **always** the writing session's resolved cwd (so even a `global` unit records which project produced the signal); `project_label` is that cwd's human-readable project name (e.g. the repo basename). A scribe **wrote** signal sets `last_wrote_ts`; the `(unit, job)` is **due** for dream when `last_wrote_ts` exceeds its `committed_through`. This ledger is the **sole** dirtiness source — the dream learns what is dirty from it and **never scans the store**. The `cwd` is carried so the dream can grant the project-root without re-deriving or reading any output |
-| `~/.cc-session-scribe/locks/` | transient `mkdir`-based per-key locks (atomic line rewrites; BSD/bash-3.2 safe) |
-| `~/.cc-session-scribe/store/` | the **store root** — a base directory jobs *may* write under (the `<store>` component). The framework grants only the relevant **subtree** as the worker's store scope — `<store>/<project>` for a per-project job, `<store>/_global` for a `scope: global` job — forming just that subtree prefix (from the `<store>` base + the project/`_global` component) and **never** the `<date>/<session>/<job>.md` leaf. Within that subtree it stays **blind to the layout**: it never resolves, stats, scans, or GCs anything — *where* and *what* a job writes is the **contract's** call (see [[cc-session-scribe/docs/specs/job-agent|job-agent]] → *Output & write-scope*). The subtree grant is tighter than the whole store root (no cross-project reach). No framework-owned partition; no store GC |
-| `~/.cc-session-scribe/log` | **debug log** — always-on (no rotation/GC) |
-| `~/.cc-session-scribe/worker-sessions` | **scribe worker session-id** — TSV, one line per `(session, job)`: `session  job  worker-session-id`. The per-`(observed-session, job)` Claude session UUID a warm scribe **resumes** (`--resume <worker-session-id>`). **Minted** on the first turn (passed as `--session-id <uuid>`), **reused** every subsequent turn, and **fallback** to a fresh cold turn + a new id if the session is missing/pruned — graceful degrade, never breaks. No worker→window map, no tmux session. Dream is always **cold** and keeps no session-id |
-| `~/.claude/agents/` | the **user's job-agents** — re-scanned each dispatch for `cc-session-scribe`-tagged jobs (never persisted) |
-| `~/.claude/plugins/cache/<plugin-id>/` | the **installed plugin** (glue, `job-author` agent, skill + examples). Plugin agents register from here, *outside* `~/.claude/agents/`, so they're never mistaken for user jobs |
+| `job` | The job name |
+| `job-hash` | The hash of the job files at the last apply or ask |
+| `skill-hash` | The hash of the declared skills at the last apply |
+| `state` | `applied`. `asked` when the gate asked the user and no apply followed. `needs-credential` when the apply succeeded and a declared credential is not set |
+| `session-id` | The live job session. Empty means "create a new session at the next send" |
+| `last-cost` | The session-level `usage.list_cost` of the session in `session-id` at its last collect |
 
-**Deliberately *not* stored:** job definitions (re-scanned each dispatch). There is **no
-worker→window map and no tmux session** — the warm-scribe `worker-session-id` (above) is the only
-worker identity kept, and the headless worker is a child process the dispatcher
-owns for the duration of one turn. The session's cwd/`project` *is* recorded — in the `units`
-ledger — so the dream resolves the project-root from the ledger, never by scanning the store. The
-three irreducible progress markers (`cursors`, `watermarks`, `units`) plus the warm-scribe
-`worker-sessions` map persist; everything else is derived.
+The agent IDs, the versions and the memory store ID stay in `claude-lock.json` only. The framework
+reads each other fact from the API, for example the session status and the session budget. The
+manifest and the `dispatch` files are in [[cc-session-scribe/docs/specs/scribe|the scribe spec]].
+The builder picks the exact form of the `jobs`, `manifest`, `ledger` and `config` files.
 
-### Driving a turn
+This repository is public. No document and no committed file of this repository holds an agent ID,
+a session ID, a workspace ID or a key.
 
-Serves intent 13, 14, 15, 16, 17, 18, 19 and 20.
+### Locks
 
-Both pipelines share **one** drive primitive, **`ss_run_worker`**. It runs the worker
-**headless** — `claude -p "<dispatch>" --agent <job> --output-format stream-json --verbose
---include-partial-messages` — bounds the turn with **two** portable bash-watchdog conditions (no GNU
-`timeout` dependency; kill the child on expiry) — an **IDLE watchdog** (cancel on no-progress >
-`SS_*_IDLE_TIMEOUT`) **and a HARD CAP** (`SS_*_TURN_TIMEOUT`, the absolute ceiling) — then
-reads the worker's **final message** from the final `type:result` event's `.result` and **parses the
-bare sentinel off its last line**. The **progress signal** is the stream: any token-level delta is
-progress, and an `api_retry` / `rate_limit_event` event counts as **alive** (so a slow-but-working
-turn is never killed; only a stalled one). The two phases differ only in warmth:
+Serves intent 8 and 19.
 
-- **Scribe runs warm** via `--resume <worker-session-id>` (one persistent Claude session per
-  `(observed-session, job)`, resumed each turn so it receives only the new transcript delta and
-  reuses the 1-hour prompt cache); the **first** turn mints the id with `--session-id <uuid>`.
-- **Dream runs cold** — `claude -p --agent <job>`, **no `--resume`** (cycles are hours apart,
-  always past the cache TTL).
+Each lock is a `mkdir` directory under `~/.cc-session-scribe/locks/`. The three lock kinds:
 
-The **dispatch** is the header (with **no `nonce:` field**) + the transcript diff (capped
-by `SS_DIFF_CAP`), passed as the positional prompt — the **user-turn tail**, after the cached prefix
-(see [[cc-session-scribe/docs/specs/scribe|scribe]] for the caching discipline). The spawn carries
-the permission/write-scope envelope (`--add-dir`, `--permission-mode`, the per-phase `Bash`/spawn-tool
-clamp via `--disallowed-tools`) plus `ENABLE_PROMPT_CACHING_1H=1` and the `CC_SESSION_SCRIBE_WORKER=1`
-self-observation marker (see [[cc-session-scribe/docs/specs/job-agent|job-agent]] → *Output &
-write-scope*).
+- **The sender lock** of a job pair. The sender, the waiter and the rotation step take it before
+  they write the manifest. A sender that finds the lock held waits a short time, then exits. The
+  next trigger sends the changes. A waiter that finds the lock held waits for it, and never exits
+  before its collect, because no other process collects its turn.
+- **The apply lock** of a job pair. The background apply and the `apply` program take it. A sender
+  that holds the sender lock and finds the apply lock held waits a short time. Then it removes the
+  sender lock and exits, so that it never sends to a session of an old version.
+- **The file lock** of each shared file: one for `ledger`, and one for each `jobs` file. A writer
+  holds it only around its read-modify-write of that file:
+  - The writers of `jobs` are the hook (an `asked` row, a removed row), the apply, the sender (a new
+    `session-id`), the collect of the waiter (`last-cost`), the rotation step (it clears
+    `session-id` and `last-cost`) and the `credential` script (the state).
+  - The writers of `ledger` are the waiter and the rotation step.
 
-**Completion = process exit 0 AND `.is_error == false` AND the sentinel present.** The outcome is
-the contract's own `SCRIBE_RESULT: wrote|noop` (scribe) / `DREAM_RESULT: wrote|noop` (dream — see
-[[cc-session-scribe/docs/specs/dream|dream]]) — **bare, no nonce** — on the **last line of
-`.result`**. There is no start-gate and no pane-activity phase: the framework reads a value the
-**job** prints, not Claude's chrome. The enforcement envelope is **re-passed on every turn**
-(3ST-8 Gate-2), and `--include-partial-messages` is part of the **CONSTANT** flag set (byte-identical-prefix cache
-discipline; see [[cc-session-scribe/docs/specs/scribe|scribe]] → *Caching*).
+**Lock order.** The apply holds the apply lock when its rotation step takes the sender lock. A
+sender holds the sender lock when it checks the apply lock. The sender waits only a short time for
+the apply lock, then removes its own lock, so these two never wait for ever. A process that holds a
+file lock takes no other lock. A hook that finds a file lock held waits a short time, then skips its
+write. The next hook runs the same check again.
 
-**Outcome classification (`class=`).** Every turn ends in exactly one **outcome class** —
-`success | genuine-error | transient-api | hang | over-budget` — logged as `class=<…>` with a
-secondary `reason=<…>` on the `run:` line. `success` = clean exit + `.is_error == false` + the bare
-sentinel; `hang` = the idle watchdog fired; `over-budget` = the hard cap fired; `transient-api` = the
-CLI exhausted its own internal API retries; `genuine-error` = a real failure (non-zero exit,
-`.is_error`, or an absent sentinel on a clean exit). The framework then does **class-gated retry**,
-**layered ABOVE the CLI's own internal retry** (it does **not** duplicate the CLI's transient
-backoff): a **`hang`** retries **fresh-mint**; a **CLI-exhausted `transient-api`** retries **fresh,
-bounded**; **`over-budget`** and **`genuine-error`** **abort** with no retry. The
-**resume-fallback-to-cold-mint** (a `--resume` against a missing/pruned session degrades to one
-cold-mint retry) is **preserved**. On a final miss the dispatch is **ABORTED** and progress state is
-**left untouched**.
+The rotation step can hold the sender lock, and in an apply also the apply lock, for up to the
+waiter bound, while it waits for the current turn of the old session. This causes no deadlock:
 
-> **No nonce.** A per-turn nonce guards a polled *shared pane* against a dispatch echoing the
-> literal token, a stale prior-turn line, or mid-turn narration.
-> Headless reads the **stdout of a process the framework owns** — there is **no shared pane and no
-> echo surface** — so that entire false-match class disappears and the sentinel carries **no
-> nonce**. The sentinel is the **bare** token.
+- A sender that finds the sender lock held waits a short time, then exits.
+- The waiter of the old session holds no lock while it waits for `session.status_idle`. When it
+  then waits for the sender lock, it holds no other lock.
+- The rotation step holds no file lock while it waits.
 
-Because the sentinels are mandatory and gating:
+**Stale locks.** Each lock directory holds a PID file of its holder. A process that takes any lock
+first reads that PID file. When the holder is not alive, the process removes the lock directory,
+then takes the lock. The builder picks the form of the PID file and the short wait of each lock.
 
-- **`SCRIBE_RESULT: wrote|noop` / `DREAM_RESULT: wrote|noop` are the primary completion signals.**
-  Each MUST be the worker's **last** line, read from `.result`; a miss feeds the outcome class and
-  the class-gated retry above. The scribe `cursor` was already
-  advanced **at dispatch** (lossy by design), so an ABORTED scribe turn simply drops that diff
-  slice. The dream **watermark gates on `DREAM_RESULT`**: it advances **only when the sentinel is
-  detected** (success); an ABORTED dream turn leaves `committed_through` untouched, so the
-  `(unit, job)` stays dirty and is **re-dispatched next cycle** — a crashed worker cannot
-  false-advance the watermark.
-- **Per-`(session, job)` try-once lock.** The lock is **keyed off the `(session, job)`
-  identity**, not a window name — one turn per `(session, job)` at a time; a concurrent Stop for the
-  same pair is dropped.
-- **Version-independent driving.** Driving matches the job's printed sentinel and the process exit,
-  **not** any TUI rendering, so it does not gate on the `claude` version. The framework keeps only a
-  plain version **log** line per spawn (no known-good gating).
+A `dispatch` file needs no lock. The hook and the sender write it with an atomic rename, and each
+Claude Code session has its own `dispatch` file.
 
-The sentinel is a **control-plane** line in the process's stdout / `.result` — the framework owns
-that process — **never** the job's output file, so promoting it to the primary completion signal
-keeps output-opacity intact (see [[cc-session-scribe/docs/principles|the principles]]).
+### Per-job tree
 
-#### The `run:` log line & timeout env vars
+Serves intent 1.
 
-Each driven turn emits one **`run:`** line to `~/.cc-session-scribe/log` summarizing the outcome.
-Besides the diagnostic fields (process exit, `.is_error`, `denials=` the per-turn
-`permission_denials` count — the only per-turn visibility into out-of-scope `--add-dir` write
-attempts — `model=` the per-spawn `claude` model/version, session-id prefix) it carries the
-**outcome class**:
+A job is one job dir in the `.claude/agents/` dir of a project. The job dir, its files, the
+framework keys and `disabled-jobs` are in [[cc-session-scribe/docs/specs/job-agent|job-agent]] →
+*The job dir*. The framework never passes a directory to `ant apply`. It names each exported job
+file.
 
-| field | meaning |
-|---|---|
-| `class=<…>` | the turn's **outcome class** — one of `success`, `genuine-error`, `transient-api`, `hang`, `over-budget` |
-| `reason=<…>` | a secondary free-form reason (e.g. which watchdog fired, the transient subtype) |
+### Cloud pieces
 
-On a **non-success** class the framework also logs a short `tail`-of-stderr line so a failure's
-reason survives (the chatty `--verbose` stderr is kept off the shared log only on success).
+Serves intent 1 and 27.
 
-The drive timeouts are env-tunable. The turn is bounded by an **idle watchdog** *and* a **hard cap**
-(both portable bash-watchdogs, no GNU `timeout`):
+Each job pair has its own cloud pieces. `ant apply` creates the agents, the environment, the memory
+store and the custom skills from the exported job files. The vault exists only when the job
+declares a service. The sender creates the session.
 
-| env | role | default |
+| Piece | Responsibility | Why it cannot go |
 |---|---|---|
-| `SS_SCRIBE_IDLE_TIMEOUT` | scribe **idle watchdog** — cancel on no-progress beyond this many seconds | `90` (provisional — see *Open questions*) |
-| `SS_DREAM_IDLE_TIMEOUT` | dream **idle watchdog** — cancel on no-progress beyond this many seconds | `300` (provisional — see *Open questions*) |
-| `SS_SCRIBE_TURN_TIMEOUT` | scribe **HARD CAP** (the absolute ceiling, not the turn budget) | `240` |
-| `SS_DREAM_TURN_TIMEOUT` | dream **HARD CAP** (the absolute ceiling) | `900` |
+| Lead agent | Routes each message to the helpers | The job sets its roster, and the framework knows only two entry points |
+| Helper agents | Do the job work of one role each | Each role needs its own prompt and model |
+| Environment | Sets a cloud container with `limited` networking | A session needs one |
+| Memory store | Holds the pending notes, the cursor and the other state of the agent, mounted at `/mnt/memory/<store>/` | The state must survive a session rotation with no download and no upload again |
+| Custom skills | Carry the declared skills to the helpers | A cloud agent cannot read the local skills |
+| Vault | Holds the credentials of the services of the job, one vault for each job pair | A credential must never go into a file, a prompt or a message, and the sandbox must never see it |
+| Job session | Runs the lead and the helper threads, and queues the messages | One context for each job pair, and the server queue replaces a local queue |
+| Uploaded files | Give the agent the repository bundle, the transcripts and the declared sync paths, read-only under `/mnt/session/uploads/` | The agent has no other path to the local data |
+| Output files | Carry each result that must land locally, under `/mnt/session/outputs/` | The write-back has no other source |
 
-The **class-gated retry** of a retryable class (`hang` / `transient-api`) is bounded by **both** an
-attempt cap and a wall-clock total-time guard:
+The memory store holds the own files of the agent. The job prompts set their paths and their
+format inside the store. The framework reads only the list of the memory paths and their
+`content_sha256` values, for the advance check. It never reads the content of a memory (core
+intent 4).
 
-| env | role | default |
+The memory store API uses its own beta header. `ant` sends the correct header itself. A user who
+wants to read the notes downloads them with `ant beta:memory-stores:memories`.
+
+Each cloud piece that the framework creates carries the project ID and the job name in its name
+and its `metadata`:
+
+- The name form is `cc-session-scribe/<project-id>/<job>` for the lead, the environment and the
+  memory store, and `cc-session-scribe/<project-id>/<job>/<helper>` for a helper.
+- A vault file accepts no `name`. The export writes the same form into the `display_name` and the
+  `metadata` of `vault.yaml`.
+- Each committed cloud file holds a project-ID placeholder in its `name` and its `metadata`. The
+  export writes the project ID of the job pair in place of the placeholder. So one set of job files
+  gives a correct name in the main repository, in each worktree and in `~/.claude`.
+
+The builder picks the exact name form, the `metadata` keys and the form of the placeholder.
+
+**Keep the pieces.** The framework never archives or deletes a cloud piece. A rotated session stays
+in the Console as a debug record. A job that leaves the project keeps its cloud pieces. A cleanup
+command runs only on an explicit request of the user.
+
+### Project identity and job set
+
+Serves intent 23.
+
+The project ID is the Claude Code encoding of a project root. The framework key `worktrees` of a
+job sets the root:
+
+1. Run `git rev-parse --path-format=absolute --git-common-dir` in the cwd of the hook. The parent
+   directory of the result is the main repository root.
+2. Run `git rev-parse --show-toplevel`. The result is the worktree root.
+3. Under `worktrees: merge` (the default), the project root is the main repository root.
+4. Under `worktrees: separate`, the project root is the worktree root.
+5. Replace each `/` and each `.` of the root with `-`.
+
+A cwd outside a git repository uses the cwd as the root. Example: `/Users/<user>/wip/cc-session-scribe`
+becomes `-Users-<user>-wip-cc-session-scribe`.
+
+The authoritative copy of the job files:
+
+- Under `merge`, the copy in the main repository root wins. The framework never reads or applies
+  the copy of a worktree for that job.
+- Under `separate`, each worktree uses its own job dir.
+- The framework reads the `worktrees` key from the copy in the main root first. A job whose
+  main-root copy says `merge`, or has no key, uses the main-root copy. Each other job of a worktree
+  uses the worktree copy when that copy says `separate`.
+
+The job set of a Claude Code session:
+
+1. The jobs of the project of its cwd.
+2. The global jobs, minus each name in `<repo>/.claude/agents/disabled-jobs`.
+3. For a job name in both parts, the project job wins. `job-verify` reports a warning.
+
+A global job is a job of the `~/.claude` project, at `~/.claude/agents/<job>/`. All projects share
+its cloud pieces and its session. Its results and its state belong to the `~/.claude` project. Its
+`jobs` row is in the `jobs` file of the `~/.claude` project. A job for the work of one project, for
+example daily-journal, belongs in that project. A job that observes all projects, for example
+insight-observer, belongs in `~/.claude`.
+
+The jobs stay independent of each other. Each job pair has its own agents, environment, memory
+store, session, manifest and budget. A global job shares its pieces between projects, not between
+jobs.
+
+### Send and collect
+
+Serves intent 7 and 14.
+
+Each trigger runs the same sender: the `Stop` hook for a count-form `scribe-cadence`, a schedule
+entry, and the plugin command. In short, the sender:
+
+1. takes the sender lock and runs the lazy housekeeping.
+2. waits a short time while the apply lock of the job pair is held.
+3. runs the checks: the `jobs` row is `applied`, and no budget is reached (see *Budgets and the
+   ledger*).
+4. retrieves the session in `session-id`. When the session is `terminated`, or its resource count
+   nears 999, or its child thread count nears 25, it runs the rotation step first. Then it creates
+   a session when `session-id` is empty. The rotation step is in
+   [[cc-session-scribe/docs/specs/dream|dream]] → *Session lifecycle and rotation*.
+5. uploads only the changed inputs.
+6. sends one `user.message` with a header that names the phase.
+7. forks one waiter, with the session ID of the send as an argument, and exits.
+
+On a failed check, the sender writes the reason to the log and exits. The scribe flow, the sync and
+the housekeeping are in [[cc-session-scribe/docs/specs/scribe|the scribe spec]]. The dream flow is in
+[[cc-session-scribe/docs/specs/dream|the dream spec]].
+
+The waiter is bash plus `ant`. It is never a `claude` process. It waits for the turn, then
+collects. The collect, its wall-clock bound and the write-back are in
+[[cc-session-scribe/docs/specs/dream|dream]] → *Collect* and *Write-back*.
+
+The platform queues the messages, reschedules a failed turn and reports completion. The framework
+has no outcome class, no watchdog and no retry rule.
+
+### Session lifecycle
+
+Serves intent 27.
+
+The job session, its create call, its rotation and the cases that cause a rotation are in
+[[cc-session-scribe/docs/specs/dream|dream]] → *Session lifecycle and rotation*. A rotated session
+stays in the Console (see *Keep the pieces* under *Cloud pieces*).
+
+### Apply gate
+
+Serves intent 21 and 27.
+
+Two paths run `ant apply`: the apply gate of the `Stop` hook, for a changed job that has an
+applied row, and the `apply` program, after a yes of the user. No other process runs it. A
+scheduled send and a send of the plugin command never run it.
+
+**The removal step.** On each turn, the hook first compares the rows of the `jobs` file of the
+project with the job set:
+
+- For each row whose job dir is gone, or whose lead no longer holds the `cc-session-scribe` key,
+  the hook removes the schedule entries of the job pair and removes the row under the file lock. It
+  writes the removal to the log. The cloud pieces stay in place.
+- A global job that `disabled-jobs` lists has no row in the `jobs` file of this project. The hook
+  leaves it out of the job set of this project only. Its schedule entries and its row stay, because
+  the other projects still use it.
+
+**The gate.** Then the hook runs these steps for each job of the job set:
+
+1. Find the job dir in the authoritative copy (see *Project identity and job set*).
+2. Find the source of the job files with a `git` command in the job dir:
+   - **`git` source.** A repository holds each job file in `HEAD`. Hash the committed version with
+     `git show HEAD:<path>`. Never hash the working tree of a job file, so an uncommitted edit of a
+     tracked job never applies.
+   - **`disk` source.** No repository holds all job files in `HEAD`. Hash the files on the disk.
+     Each change of a job file takes the ask path, because the framework cannot tell a finished
+     edit from a half edit.
+3. Hash each declared skill from its current directory, for both sources. A skill is not job
+   content, and a deployed skill can be gitignored.
+4. Compare the two hashes with `job-hash` and `skill-hash` of the `jobs` row. Check the cases in
+   the order of the table, and take the path of the first case that matches. In the table, "an
+   applied row" means a row with the state `applied` or `needs-credential`.
+
+| # | Case | Path |
 |---|---|---|
-| `SS_RETRY_MAX` | max **fresh-mint retries** per turn for a retryable class (the first drive is not counted) | `2` |
-| `SS_SCRIBE_RETRY_TOTAL` | scribe **retry total-time guard** — stop retrying once cumulative elapsed since the first drive exceeds this | `480` (~2× the hard cap; VM-tunable) |
-| `SS_DREAM_RETRY_TOTAL` | dream **retry total-time guard** — stop retrying once cumulative elapsed since the first drive exceeds this | `1800` (~2× the hard cap; VM-tunable) |
+| 1 | `claude-lock.json` is missing, and the row is an applied row | Ask the user. The apply plan shows which pieces the recovery finds and which pieces are new (see *Recovery after a lost lock file*) |
+| 2 | No row | Ask the user |
+| 3 | `git` source, an applied row, and a hash differs | Fork a background apply |
+| 4 | `git` source, an `asked` row, and `job-hash` differs from the row | Ask the user again |
+| 5 | `disk` source, an applied row, and only `skill-hash` differs | Fork a background apply |
+| 6 | `disk` source, and `job-hash` differs from the row | Ask the user |
+| 7 | A `needs-credential` row, and both hashes equal | Ask the user, with the credential reminder |
+| 8 | Each other case | No action. The check stays inside the 100 ms of the hook |
 
-The progress signal that resets the idle watchdog is the stream itself — any token-level delta from
-`--include-partial-messages`, including an `api_retry` / `rate_limit_event` event (which counts as
-**alive**). The hard cap is the upper bound a forever-progressing turn is allowed (→ `over-budget`);
-a watchdog cancel (idle or hard-cap) that fires while a fresh `api_retry` is in flight is classified
-`transient-api` (retryable) rather than `hang`/`over-budget` — the cap value itself is unchanged.
+**The ask path.** The hook returns a message, so that Claude shows the apply plan and asks. On a
+yes, Claude runs `apply <job>`. When the `Stop` event holds `stop_hook_active: true`, the hook
+returns no message, so that the ask path never starts a loop of `Stop` events. The hook never waits
+for a send, a collect or an apply. The hook writes the row with the new `job-hash` and the state
+`asked`, under the file lock. After a "no", the row stays `asked`, and the gate asks again only for
+a new `job-hash` (cases 4 and 6).
+
+The credential reminder names `cc-session-scribe credential set <job> <service>` for each declared
+credential that is not set. It also names `apply <job>`, for a user who changes the services of the
+job instead. The services and the vault are in [[cc-session-scribe/docs/specs/job-agent|the
+job-agent spec]].
+
+**The background apply** runs under the apply lock:
+
+1. Export each job file to a temporary directory: `git show HEAD:<path>` for the `git` source, a
+   copy for the `disk` source.
+2. Write the project ID in place of the placeholder in each exported `agent.md`,
+   `environment.yaml` and `memory_store.yaml`.
+3. Read the framework keys from the exported lead. Then remove each framework key from the
+   exported lead. The file of the user stays unchanged.
+4. Export each declared skill.
+5. Add the services of the job to the exported files, and write `vault.yaml`.
+6. Run `ant apply --yes --lock-file ~/.cc-session-scribe/<project-id>/claude-lock.json` on each
+   exported file by name.
+7. Write the new hashes to the `jobs` row, under the file lock. List the credentials of the vault.
+   When each declared credential is set, write the state `applied`. Otherwise write
+   `needs-credential`.
+8. When the lock file shows a new version of the lead or of a helper, run the rotation step (see
+   [[cc-session-scribe/docs/specs/dream|the dream spec]], section *Session lifecycle and rotation*).
+9. Install, update or remove the schedule entries of the job pair (see *Schedule entries*).
+10. Remove the locks.
+
+A failed background apply keeps the old row. The log holds the `ant apply` output. The next `Stop`
+hook tries again, and the old session stays in use. When `ant apply` refuses after a Console edit,
+the framework writes the refusal to the log and reports it. It never adds `--force`.
+
+**The `apply <job>` program** does steps 1 to 5. When `claude-lock.json` is missing, it runs the
+recovery. Then it runs `ant apply --dry-run` on each exported file by name and reports the plan. It
+holds no lock while it waits for the user. After the yes of the user, it takes the apply lock, runs
+again with `--yes` and does steps 7 to 10. Then it runs the orphan report:
+
+- List the agents with `ant beta:agents list`, and match the `metadata` keys of the job pair.
+- Report each agent, memory store and custom skill of the job pair whose ID the lock file does not
+  hold.
+- The report never archives or deletes a piece.
+
+The export of the skills, the framework keys and the vault file are in
+[[cc-session-scribe/docs/specs/job-agent|the job-agent spec]].
+
+### Recovery after a lost lock file
+
+Serves intent 22.
+
+A lost lock file takes the ask path (case 1). Before it creates any piece, the `apply` program
+searches for the existing pieces of the job pair:
+
+1. List the agents, the environments, the memory stores and the vaults with the `ant` list
+   commands.
+2. Match each piece by its name form `cc-session-scribe/<project-id>/<job>`. For a vault, match the
+   `display_name` and the `metadata`.
+3. For each piece that it finds, write the ID into a new lock file in the temporary directory.
+4. For each piece that it does not find, write nothing. The apply creates that piece.
+5. Run the dry run with the new lock file. The plan reports each recovered piece and each new
+   piece.
+6. After the yes of the user, move the new lock file to
+   `~/.cc-session-scribe/<project-id>/claude-lock.json`, and continue the apply.
+
+A recovered memory store keeps its data, so the agent continues from its cursor and its pending
+notes. A recovered vault keeps its credentials.
+
+When the lock file cannot hold the IDs that the framework writes, the recovery falls back:
+
+- Recover only the memory store, because it holds the data.
+- Create the agents, the environment and the vault again. A new vault needs each credential again.
+- The export leaves `memory_store.yaml` out of `ant apply`, and the session create attaches the
+  found store ID. The builder picks where the framework records that ID.
+- The orphan report lists the old agents, the old environment and the old vault.
+
+### Budgets and the ledger
+
+Serves intent 25.
+
+| Layer | Key | Default | Scope |
+|---|---|---|---|
+| Session budget | `session-budget-usd` in the lead frontmatter | $20 | One session. It guards against a runaway session |
+| Job monthly budget | `monthly-budget-usd` in the lead frontmatter | none | The month total of one job pair, from the ledger |
+| Total monthly cap | `monthly-cap-usd` in `~/.cc-session-scribe/config` | $150 | The sum of all ledger rows of the month |
+
+The check of the sender, in this order:
+
+1. Read the session. When it is at its budget, skip the job.
+2. Sum the ledger rows of the job pair for the month. At `monthly-budget-usd`, skip the job.
+3. Sum all ledger rows of the month. At `monthly-cap-usd`, skip each job.
+
+A skipped job counts as a dead session. The sender uploads nothing and sends nothing, and the
+cursor of the agent does not advance. When the budget allows again, the next trigger sends all
+content that the agent did not process, and the agent processes it together. Each skip writes its
+reason to the log. The plugin command obeys the same checks.
+
+**The ledger.** The waiter reads the session-level `usage.list_cost` of its session at each
+collect. When `session-id` in `jobs` still equals that session ID, it adds the growth since
+`last-cost` to the ledger row of the job pair and the month, and writes the new value to
+`last-cost`. When `session-id` differs, a rotation already collected that session, and the waiter
+writes no cost. Each write of `ledger` and of `jobs` holds the file lock of that file.
+
+**The monthly reset.** When the ledger has no row for the job pair in the current month, the send
+is the first send of the month. When the session is then at its budget, the sender raises the
+budget to the current `usage.list_cost` plus `session-budget-usd`. A budget change resumes the same
+session. The two monthly caps reset by themselves, because a new month has no ledger rows. The
+month boundary uses the local time zone of the host.
+
+The list cost is an estimate, not the exact bill. While a cap stops the work, the framework
+observes nothing for the jobs that it stops.
+
+### Schedule entries
+
+Serves intent 5.
+
+Each job pair has at most two schedule entries:
+
+- One for `dream-schedule`.
+- One for a time-form `scribe-cadence`, for example `30m` or `2h`. A count-form cadence, for
+  example `5msg`, has no entry, because the hook applies it. A union form uses both. The first
+  trigger uploads the changes, so the second trigger finds no change and sends nothing.
+
+Each entry runs `send <project-root> <job> scribe|dream`. The apply installs, updates and removes
+the entries. The removal step of the hook removes the entries of a job that leaves the project.
+One framework scheduling command picks the scheduler of the platform: launchd on macOS, cron or a
+systemd timer on Linux. The scripts never call `launchctl` directly. A clock time of
+`dream-schedule` uses the local time zone of the host (dream → *Time zone*). The builder picks the scheduler units behind the scheduling command.
+
+### Plugin command
+
+Serves intent 24.
+
+`/cc-session-scribe:run <job> scribe|dream [note]` is one plugin command for all jobs. Claude can
+run it when the user asks in plain words.
+
+- `scribe` runs the scribe sender at once.
+- `dream` runs the dream sender at once. The dream header also holds the trigger `on-demand`.
+- The optional note goes into the message header as one field. The lead passes it on, as its
+  prompt says.
+- The command skips only the time gate. Each other check applies, the three budget layers
+  included.
+- The command accepts no other phase and no free-form request.
+
+The command runs one of the two phases early, so it is not a third pipeline. What the lead does
+with an on-demand dream is prompt text of the job (see [[cc-session-scribe/docs/specs/dream|the
+dream spec]]).
+
+### Compaction
+
+The compaction triggers and the rule that no new thread starts from a summary are in
+[[cc-session-scribe/docs/specs/dream|dream]] → *Compaction*.
+
+### Read scope
+
+The read scope of the sync, the deny list, the redaction and the principle reading of the read
+scope are in [[cc-session-scribe/docs/specs/scribe|scribe]] → *Sync in*, *Upload safety: the deny
+list and the redaction* and *Principle reading: read scope*.
 
 ## Acceptance criteria
 
-- [ ] The plugin tree holds no agent file other than `agents/job-author.md`. (Intent 1)
-- [ ] After an install, no example job from `skills/job-author/examples/` shows as a registered agent. (Intent 2)
-- [ ] `claude plugin marketplace add <path>` and then `claude plugin install cc-session-scribe@<marketplace>` install a plugin whose `Stop` hook fires. (Intent 3)
-- [ ] With `CLAUDE_PLUGIN_ROOT` unset, `lib.sh` sets `SS_PLUGIN_ROOT` to the plugin root. (Intent 4)
-- [ ] A direct run of `dream-trigger.sh` on Linux completes one dream cycle with no launchd. (Intent 5)
-- [ ] `hook.sh` exits 0 in less than 100 ms, also when a dispatch starts. (Intent 6)
-- [ ] With `CC_SESSION_SCRIBE_WORKER=1` set, `hook.sh` exits and starts no dispatcher. (Intent 7)
-- [ ] The scripts run under `/bin/bash` 3.2 on macOS, and they use no `flock` binary and no GNU-only flag. (Intent 8)
-- [ ] Each state file under `~/.cc-session-scribe/` is TSV, and no state file holds a job definition. (Intent 9)
-- [ ] No framework script reads a file under the store, and a dream turn is due only from a `units` row. (Intent 10)
-- [ ] The `--add-dir` value of a worker spawn is `<store>/<project>` or `<store>/_global`, never `<store>` itself. (Intent 11)
-- [ ] After an aborted scribe turn, the `cursors` row of that pair has the value that the dispatch set. (Intent 12)
-- [ ] After an aborted dream turn, `committed_through` of that unit does not change, and the next cycle dispatches that unit again. (Intent 13)
-- [ ] `hook-dispatcher.sh` and `dream-trigger.sh` both drive their worker through `ss_run_worker`, and neither uses tmux. (Intent 14)
-- [ ] A second scribe turn of one pair passes `--resume` with the id that the first turn minted. A dream spawn passes no `--resume`. (Intent 15)
-- [ ] With a missing or pruned worker session, the scribe turn retries one time as a cold mint with a new id. (Intent 15)
-- [ ] A turn that exits 0 with no sentinel on the last line of `.result` gets the class `genuine-error`. (Intent 16)
-- [ ] A stub worker that sends no stream line for longer than `SS_SCRIBE_IDLE_TIMEOUT` gets the class `hang`. A stub worker that sends stream lines past `SS_SCRIBE_TURN_TIMEOUT` gets the class `over-budget`. (Intent 16, 17)
-- [ ] A `hang` turn retries at most `SS_RETRY_MAX` times, and an `over-budget` or `genuine-error` turn does not retry. (Intent 18)
-- [ ] A second `Stop` for a pair that has a turn in progress starts no second turn. (Intent 19)
-- [ ] A spawn on a `claude` version that the framework has no record of drives the turn to its outcome class, and the log holds one version line for that spawn. (Intent 20)
+- [ ] The plugin tree holds no `agents/` dir and no registered Claude Code agent: outside `skills/job-author/examples/`, no `.md` file has frontmatter with both `name` and `description`. The template `agent.md` files under `skills/job-author/examples/` are allowed. (Intent 1)
+- [ ] With `CLAUDE_PLUGIN_ROOT` unset, the shared bash code sets `SS_PLUGIN_ROOT` to the plugin root. (Intent 4)
+- [ ] For a job with `scribe-cadence: 2h` and a `dream-schedule`, the scheduler lists two entries after the apply, and `launchctl` never runs from a script. For `scribe-cadence: 5msg`, it lists one entry, and that entry runs `send <project-root> <job> dream`. After the removal of the job dir and one `Stop` hook, it lists none, `jobs` holds no row for the job, and the log holds the removal. (Intent 5)
+- [ ] `grep -rn 'claude ' scripts/` finds no command that starts a Claude Code session, and `pgrep -f 'claude -p'` prints nothing while a job session is `running`. (Intent 7)
+- [ ] The scripts run under `/bin/bash` 3.2 on macOS and under bash on Linux. They use no `flock` binary, and no flag that only the BSD tools or only the GNU tools accept. (Intent 8)
+- [ ] `find ~/.cc-session-scribe` lists only `config`, `ledger`, `log`, `locks/`, for each project `claude-lock.json`, `jobs` and the job dirs with `manifest` and `dispatch/`, and the write-back targets that a job declares under `~/.cc-session-scribe/`. No state file holds a job definition. (Intent 9)
+- [ ] The hook, a schedule entry and the plugin command each run `send`. The waiter of each send is a bash process, and `pgrep -f 'claude -p'` prints nothing during the collect. (Intent 14)
+- [ ] Run the `credential` script and a waiter collect of a different job of the same project at the same time, 20 times. After each run, `jobs` holds each row with each column, and the two new values are both present. (Intent 19)
+- [ ] Leave a sender lock with a PID file that names a process that is not alive, and run one send. After the send, the stale lock is gone, and the log holds the send. (Intent 19)
+- [ ] Change `job-hash` in `jobs` by hand, and run one scheduled scribe send and one scheduled dream send with no `Stop` hook. The lock file is unchanged (`shasum`), and the log holds no `ant apply` line. (Intent 21)
+- [ ] Commit a change of `scribe/agent.md` of an applied job, and run one `Stop` hook. The hook returns no message, the lock file shows a new helper version, and the next send goes to a new session ID in `jobs`. (Intent 21)
+- [ ] Add and commit a new job, and run one `Stop` hook. The hook output holds the apply message, and `jobs` holds the row with `asked`. A second hook with `stop_hook_active: true` returns no message. A third hook after a "no", with no change of a job file, returns no message. After a yes, `jobs` holds `applied`, and the lock file holds the agent IDs and the memory store ID. (Intent 21)
+- [ ] After a "no" to a new job, commit a change of `scribe/agent.md`, and run one `Stop` hook. The hook output holds the apply message, and `jobs` holds the new `job-hash` with `asked`. (Intent 21)
+- [ ] Change `scribe/agent.md` of a tracked job with no commit, and run one `Stop` hook. The hook returns no message, and `job-hash` is unchanged. (Intent 21)
+- [ ] Where no repository tracks the job dir, apply a job, edit one job file, and run one `Stop` hook. The hook output holds the apply message, and `jobs` holds the new `job-hash` with `asked`. A second `Stop` hook with no change returns no message. (Intent 21)
+- [ ] Remove the lock file, commit a change of `scribe/agent.md`, and run one `Stop` hook. The hook output holds the apply message, and `ant beta:agents list` shows no new agent of the job pair. (Intent 21)
+- [ ] Apply a job, copy its lock file, remove the lock file, and run `apply <job>`. The plan reports each piece as recovered and none as new. After the yes, the new lock file holds the same agent IDs, environment ID, memory store ID and vault ID as the copy. `ant beta:agents list` shows no new agent of the job pair, and the orphan report is empty. (Intent 22)
+- [ ] Remove the lock file of a job pair whose pieces have different names, and run `apply <job>`. The plan reports each piece as new. (Intent 22)
+- [ ] Under `worktrees: merge`, a hook in a linked worktree uses the project ID of the main repository, and no other project ID directory appears. After a committed change of a job file in the linked worktree only, a `Stop` hook there leaves `jobs` unchanged. (Intent 23)
+- [ ] Under `worktrees: separate`, a hook in a linked worktree uses the project ID of that worktree. (Intent 23)
+- [ ] A `Stop` hook in project P sends a global job to the session in `~/.cc-session-scribe/<claude-id>/jobs`, and `~/.cc-session-scribe/<P-id>/jobs` holds no row for that job. With the job name in `<P>/.claude/agents/disabled-jobs`, the hook in P sends nothing for that job. (Intent 23)
+- [ ] With a project job and a global job of the same name, the hook sends only to the session of the project job, and `job-verify` reports a warning. (Intent 23)
+- [ ] Run `/cc-session-scribe:run <job> dream test note` outside the dream schedule. The event list holds one dream `user.message` whose header holds `test note` and `on-demand`. Run `/cc-session-scribe:run <job> review`. The command fails, and the event list holds no new `user.message`. (Intent 24)
+- [ ] Set `monthly-cap-usd` below the month total of the ledger, and run `/cc-session-scribe:run <job> dream`. The job session gets no new `user.message`, and the log holds the cap reason. (Intent 24)
+- [ ] Each new session has a budget: `ant beta:sessions retrieve` prints the `budget.max_list_cost` from `session-budget-usd`. (Intent 25)
+- [ ] Set `monthly-cap-usd` below the month total of the ledger, and run one `Stop` hook and one dream trigger. No job session gets a new `user.message`, and the log holds the cap reason. Change the month of the ledger rows to the previous month, and run one `Stop` hook. The job session gets one new `user.message`. (Intent 25)
+- [ ] Set `monthly-budget-usd` of job A below its ledger total, and run one `Stop` hook. Job A gets no new `user.message`, and job B gets one. (Intent 25)
+- [ ] Give a test session a small budget, and run scribe turns until `budget_reached`. A further `Stop` hook adds no `up` line. Delete the ledger rows of the current month, and run one send. The same session ID gets the next `user.message`. (Intent 25)
+- [ ] After two scribe turns, the ledger row grew by the growth of the session `usage.list_cost`, within one cent. (Intent 25)
+- [ ] After a rotation and after an orphan report, `ant beta:sessions list` and `ant beta:agents list` still show each old session and each old agent of the job pair, not archived. (Intent 27)
 
 ## Open questions
 
-- **Dream-scheduler registration** — how the platform scheduler that fires the agnostic
-  `dream-trigger.sh` gets installed on enable (a plugin can't auto-install one). On macOS this
-  is a launchd `LaunchAgent`; on Linux a systemd-timer or cron entry; on the test VM there is no
-  installer at all — `dream-trigger.sh` is invoked directly. A cross-platform installer is
-  **deferred to M3 / distribution**. Candidates for it: the `job-author` agent walks the user
-  through it, a small `bin/` installer, or a documented manual step. Resolve when drafting
-  distribution / M2–M3.
-- **Idle-timeout defaults** — the `SS_SCRIBE_IDLE_TIMEOUT` (90 s) and `SS_DREAM_IDLE_TIMEOUT`
-  (300 s) defaults are provisional starting points, to be tuned on the VM. What are the final
-  values?
-- **Definition of `transient-api`** — this spec defines `transient-api` as a turn where the CLI
-  exhausted its own internal API retries. The scribe spec also counts a watchdog cancel (idle or
-  hard cap) during an active `api_retry` as `transient-api`. Which definition holds?
+- **The ask output of the hook.** Which hook output makes Claude show the apply plan and ask? A
+  form such as `{"decision": "block", "reason": "..."}` makes Claude continue the turn.
+- **How the user runs `credential set` and `apply <job>`.** The plugin puts no program on the
+  `PATH`. Does the user, or Claude through the `job-author` skill, run each program by its path in
+  the plugin root, for example `<plugin-root>/scripts/credential set <job> <service>`? Or does the
+  plugin give a different entry point? The plugin command accepts only the two phases (intent 24).
+- **A missed schedule slot.** Intent 5 does not say whether a missed `dream-schedule` slot runs
+  after the host wakes. Must the schedule entry run a missed slot after a wake, on launchd, cron
+  and a systemd timer?

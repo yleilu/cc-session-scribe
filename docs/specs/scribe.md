@@ -9,7 +9,9 @@ type: spec
 related:
   - "[[cc-session-scribe/docs/core]]"
   - "[[cc-session-scribe/docs/principles]]"
+  - "[[cc-session-scribe/docs/specs/overview]]"
   - "[[cc-session-scribe/docs/specs/job-agent]]"
+  - "[[cc-session-scribe/docs/specs/dream]]"
 ---
 
 # cc-session-scribe Spec — Scribe
@@ -18,357 +20,321 @@ related:
 
 ### Purpose
 
-This spec defines the mechanism of the scribe phase. On each Stop hook of an observed session, the
-framework gives each due job the new transcript content and runs the warm worker of that job. The
-job-agent contract, the flow and the principles are in other documents, and this spec does not
-repeat them.
+This spec defines the mechanism of the scribe phase. When a Claude Code session of the user ends a
+turn, or when a schedule entry runs, the framework uploads the new local data of each due job and
+sends one scribe message to the job session in the cloud. The collect, the write-back and the
+session lifecycle are in the dream spec. The job files, the apply gate, the locks and the budgets
+are in other specs, and this spec does not repeat them.
 
 ### Intent
 
-1. *(proposed)* The Stop hook must return in less than 100 ms and must do the scribe work in a background process.
-2. *(proposed)* The framework must never observe a session that the framework itself started.
-3. *(proposed)* The gate must skip a job until its session reaches the `scribe-cadence` of that job. A skip must start no worker.
-4. *(proposed)* Each due job must get only the transcript content after its own `(session, job)` cursor, up to `SS_DIFF_CAP` bytes. A cut slice must carry a visible mark.
-5. *(proposed)* The scribe phase must keep exactly one worker for each `(observed session, job)` pair, and must never mix two sessions in one worker.
-6. *(proposed)* A scribe worker must continue its own conversation from turn to turn and must get only the new delta. A missing worker session must cause one cold turn, never a failure.
-7. *(proposed)* The framework must limit the scope of a scribe worker to its store subtree, its project cwd and its declared `dirs`, on each turn.
-8. *(proposed)* The framework must never set, read or parse the location or the format of the scribe output, and must never scan the store.
-9. *(proposed)* The framework must end a scribe turn only on exit 0 of its own child process, a false `.is_error` and the `SCRIBE_RESULT` sentinel as the last line of `.result`. Text in the observed transcript must never end a turn.
-10. *(proposed)* The framework must mark a `(unit, job)` as dirty only when a turn completes with `SCRIBE_RESULT: wrote`.
-11. *(proposed)* The scribe cursor must advance at dispatch, so that a failed or dropped turn never blocks the observation of later turns.
-12. *(proposed)* Two dispatchers must never drive one `(session, job)` pair at the same time. A new dispatch must never interrupt a running turn.
-13. *(proposed)* A scribe turn that makes progress must run to its end. A stalled turn must stop after the idle timeout. Each turn must stop at the hard cap.
-14. *(proposed)* Each scribe turn must end in exactly one outcome class, and the framework must write that class to the log.
-15. *(proposed)* The framework must retry a failed scribe turn only as its outcome class permits, and must never repeat the transient retry of the CLI.
-16. *(proposed)* The scribe drive must never depend on the Claude Code version. The framework must write the version to the log on each spawn.
-17. *(proposed)* The cached prompt prefix must stay byte-identical from turn to turn, and all volatile content must go in the user-turn tail.
-18. *(proposed)* The recycle step must remove the scribe state of dead sessions, and stale locks, temp files and TSV lines.
-19. *(proposed)* The framework must own no worker process between two scribe turns.
+1. *(proposed)* The `Stop` hook must return exit 0 in less than 100 ms, must never wait for a send or a collect, and must do the scribe work in a background process.
+3. *(proposed)* The framework must send a scribe message for a job only when the `scribe-cadence` of that job is due. A trigger that is not due, or that finds no new or changed file, must send no message, except the resend of intent 11.
+4. *(proposed)* Each scribe send must give the job session the sync input of the job pair and nothing else. It must upload only the new or changed parts of that input.
+5. *(proposed)* Each scribe message of a job pair must go to the one job session of that job pair, from each Claude Code session that the job observes.
+8. *(proposed)* The advance check must read only the paths and the `content_sha256` values of the memory store, never the content of a memory.
+11. *(proposed)* The framework must keep no scribe cursor, and a failed scribe turn must lose no content. After a failed turn, the next trigger must send a message also when no file is new or changed.
+12. *(proposed)* A new trigger must never interrupt a running turn of the job session.
+18. *(proposed)* The sender must remove the `dispatch` file of an ended Claude Code session only after a send uploaded the transcript of that session up to its current size.
+20. *(proposed)* Each send of a global job must sync the transcript of each Claude Code session that has a `dispatch` file of that job, from each project.
+21. *(proposed)* The sender must never upload a file of the Claude Code data or of a `sync` path that matches the deny list. A job can add a deny-list pattern, but it can never remove one.
+22. *(proposed)* Before each upload, the sender must replace each secret-like string in a transcript with `[REDACTED]`. No job can turn the redaction off.
 
 ## Design
 
 ### Summary
 
-Serves intents 5, 6, 8 and 9.
+Serves intents 1, 4 and 5.
 
-This doc specifies the **scribe-phase mechanism**. The job-agent contract (identification,
-layouts, frontmatter, spawn clamps, write-scope, safety) lives in
-[[cc-session-scribe/docs/specs/job-agent|job-agent]]; the flow in
-[[cc-session-scribe/docs/core|core]]; the governing principles in
-[[cc-session-scribe/docs/principles|the principles]]. This doc does **not** restate
-them — only what's unique to the scribe phase.
+The scribe flow is `trigger → due check → sender → upload → scribe message → waiter → collect`. A
+bash sender uploads the changed local data of a job pair and sends one `user.message` to the job
+session. The lead of the job routes the message to its helpers, as its prompt says. A bash waiter
+then waits for the turn and collects it. The waiter, the collect and the write-back are in
+[[cc-session-scribe/docs/specs/dream|dream]] → *Collect* and *Write-back*. The create, the reuse and
+the rotation of the job session are in [[cc-session-scribe/docs/specs/dream|dream]] → *Session
+lifecycle and rotation*.
 
-`hook → gate → per-job warm headless worker → store`. On each Stop hook of an observed
-Claude Code session, a fast bash front-end computes the transcript **diff**, applies the
-**gate**, and for each due job drives a **headless `claude -p --agent` worker** — resumed
-**warm** per `(observed-session, job)` via `--resume <worker-session-id>` (a fresh
-`--session-id <uuid>` mints it on the first turn) — that writes the job's output and exits. The
-worker continues its own conversation and receives only the new transcript **delta**, giving
-genuine continuity **and** 1-hour prompt-cache reuse. Spawn flags + clamps are per the job-agent
-spawn mechanism; this spec adds the front-end, diff/gate, the warm-resume lifecycle, the headless
-drive primitive, and the output (the framework imposes no file layout — see Output).
+Terms of this spec:
 
-### Trigger & front-end
+| Term | Meaning |
+|---|---|
+| job pair | One combination of a project and a job. Each job pair has its own cloud pieces and its own job session |
+| job session | The one always-on Managed Agents session of a job pair |
+| global job | A job of the `~/.claude` project. It observes the Claude Code sessions of all projects |
+| sender | The background bash process that uploads the changed files and sends one message |
+| waiter | The background bash process that waits for the job session to go idle, then collects |
+| manifest | The TSV record of each upload and each download of a job pair |
+| sync input | The local data that a send uploads (see *Sync in*) |
 
-Serves intents 1 and 2.
+No local `claude` process runs for a turn. The sender and the waiter are bash plus the `ant` CLI.
 
-- Stop hook → `hook.sh` — fast (<100 ms), returns immediately, hands off to a backgrounded
-  `hook-dispatcher.sh`.
-- **Self-exclusion (first line):** workers are spawned with `CC_SESSION_SCRIBE_WORKER=1`;
-  `hook.sh` exits early if that marker is set, so the framework's own sessions aren't
-  observed (no feedback loop). Confirmed safe because Task subagents fire `SubagentStop`,
-  not `Stop` (see job-agent V-notes / the M6 spike).
+### Triggers and the hook
 
-### Diff & gate
+Serves intents 1 and 3.
 
-Serves intents 3, 4 and 11.
+The `scribe-cadence` key of the job sets the trigger. Its grammar is in
+[[cc-session-scribe/docs/specs/job-agent|job-agent]]. With no key, the cadence is `5msg`.
+`scribe-cadence: off` gives no scribe trigger.
 
-- **Cursor:** the `cursors` file holds a per-`(session, job)` transcript cursor. The cursor unit
-  is a **JSONL line offset** (`awk NR`); each dispatch reads the new content since the cursor
-  (capped at `SS_DIFF_CAP` bytes, default 4000; an over-cap slice is truncated to the cap and a
-  visible `[diff truncated …]` marker is appended so the contract knows it saw a prefix, not the
-  whole window), then advances it. The `<n>msg` cadence counts **user turns only** (matches the
-  proven counter `ss_count_new_user_msgs`).
-- **Gate:** per-job `scribe-cadence` (default `5msg`; grammar + cost stance in job-agent).
-  Below threshold → skip (cheap, no worker touched). The transcript is read and parsed
-  **once per dispatch** (jobs never re-read the file); each **due** job is then handed the
-  slice since **its own** `(session, job)` cursor, and only that job's cursor advances.
+- **Count form**, for example `5msg`. The `Stop` hook applies it.
+- **Time form**, for example `30m` or `2h`. A schedule entry of the job pair runs the sender. The
+  schedule entries are in [[cc-session-scribe/docs/specs/overview|overview]] → *Schedule entries*.
+- **Union form.** Both triggers apply. The first trigger uploads the changes, so the second trigger
+  finds no change and sends nothing.
 
-### Per-(session × job) warm workers
+The hook steps:
 
-Serves intents 5, 6, 7, 9, 10, 11, 12, 13, 14, 15, 18 and 19.
+1. The `Stop` hook runs `hook.sh` in the cwd of the Claude Code session.
+2. `hook.sh` finds the project ID and the job set of the session. The project identity and the job
+   set are in [[cc-session-scribe/docs/specs/overview|overview]] → *Project identity and job set*.
+3. `hook.sh` runs the apply gate for each job. The apply gate is in
+   [[cc-session-scribe/docs/specs/overview|overview]] → *Apply gate*.
+4. For each job, `hook.sh` reads the `dispatch` file of the session (see *The `dispatch` files*).
+   For each job with a count-form cadence, `hook.sh` also reads the line count of the transcript.
+   When the count minus the value of the `dispatch` file reaches the cadence, the job is due.
+5. `hook.sh` forks one sender for each due job, with the new line count as an argument. Then
+   `hook.sh` exits 0.
 
-- **Keying:** one **warm, resumable** worker per **(observed-session, job)** — scribe is **always
-  per-session** (no cross-session bleed in observation). Each dispatch resumes that pair's own
-  Claude session, so the worker continues its own conversation and receives only the new transcript
-  **delta**. `scope` **never changes scribe keying** (always exactly one worker per session×job);
-  at scribe time it **does** select the store-subtree grant (`<store>/_global` for `scope: global`
-  vs `<store>/<project>` otherwise). *Cost note:* the load is bounded by the user's working rate,
-  not N·M — a human drives one session at a time; idle sessions fire no Stop (and the gate skips
-  near-empty turns), so most pairs cost nothing per turn. Warm resume makes a delta turn cheaper
-  still: the prior conversation is re-read from the **1-hour prompt cache** (~0.1×) and only the new
-  diff is processed (see *Caching*).
-- **The worker writes its CONTRACT's scribe-out from the component set:** the framework imposes
-  **no** output layout. At spawn it **grants** the scope — the `<store>/<project>` subtree (or
-  `<store>/_global` for a `scope: global` job), the project cwd (read-context), and the
-  contract's declared `dirs` — and **hands the worker the components** — `<store>`, `<project>`,
-  `<project-root>`, `<date>`, `<now>` (the dispatch time `HH:MM`, since a worker has no wall clock
-  of its own — **scribe-phase only**; the dream payload carries `since_epoch`, not `<now>`),
-  `<session>`, `<job>` — but where, within that grant, the worker
-  writes is the **contract's** call, opaque to the framework (job-agent → *Output & write-scope*).
-  `scope` **does** make one decision at scribe time — it selects which store-subtree the spawn
-  grants (`<store>/_global` for `scope: global`, else `<store>/<project>`) — but it never changes
-  scribe keying and the framework still dictates no partition **within** that grant. The agreed
-  contract layout lives with the job — see
-  [[cc-session-scribe/docs/specs/job-agent|job-agent]] → *Output & write-scope* and the fixtures
-  — not here.
-- **Spawn (headless, warm via `--resume`):** every qualifying signal drives the pair's worker as a
-  **headless `claude -p "<dispatch>" --agent <worker> --output-format stream-json --verbose --include-partial-messages`** process the framework
-  owns — **resumed warm** via `--resume <worker-session-id>`, or, on the **first** turn for the
-  pair, minted with `--session-id <uuid>` (we generate the id; `.session_id` from the JSON is a
-  cross-check). It is granted the **full allowlist via `--add-dir` at spawn** and **nothing
-  broader** — (1) the `<store>/<project>` subtree (or `<store>/_global` for a `scope: global` job),
-  formed from the `<store>` base + the `<project>` component, so the worker can reach the scribe-out
-  it writes there; (2) the session's **project cwd** (read-context; omitted for `scope: global`);
-  (3) the contract's declared `dirs` — plus `--disallowed-tools "Bash"`, the marker env, and
-  **`ENABLE_PROMPT_CACHING_1H=1`** (all per the job-agent spawn mechanism). The framework forms
-  **only** this subtree prefix; it never forms or knows the `<date>/<session>/<job>.md` leaf (that
-  stays the contract's). There is **no tmux session, no window, and no send-keys** — the framework
-  runs the process, captures its stdout, and the process exits when the turn is done; there is
-  **nothing to kill** and no worker→window map (the per-`(session, job)` handle is the
-  **worker-session-id**, below — not a derived name).
-- **Worker-session-id (this doc owns it):** the per-`(session, job)` handle is a **worker session
-  UUID**, persisted alongside the `cursors`/`watermarks` TSV state (see *State*). Lifecycle: **mint** a fresh UUID on the first turn and pass
-  `--session-id <uuid>`; **reuse** it via `--resume <uuid>` on every subsequent turn; **fall back**
-  to a cold turn (no `--resume`) and mint a new id if the session is missing or pruned — graceful
-  degrade, never a break (the worst case is one cold delta turn). The id is opaque and matched
-  whole, never parsed back; nothing keys off a name derived from the job/session.
-- **State:** the framework persists, per `(session, job)`, the `cursors` line
-  (`~/.cc-session-scribe/cursors`, TSV: one line per `(session, job)` → `cursor` + `last-run-ts`)
-  and the **worker-session-id** in `~/.cc-session-scribe/worker-sessions` (TSV: one line per
-  `(session, job)` → the resumable Claude session UUID — minted on the first turn, reused via
-  `--resume`, re-minted on a missing-session fallback). On a **`wrote`**
-  signal it also **touches the `units` ledger** (`~/.cc-session-scribe/units`) — recording the
-  writing session's resolved cwd, its `project_label`, and `last_wrote_ts` against the `(unit,
-  job)`. These are the only persisted scribe state; **no `.project` marker is written** (the cwd
-  lives in `units`). The `cursor` is advanced to the transcript's line count **at dispatch** and is
-  **not coupled** to worker success (a dropped/failed turn still moves it forward — the
-  lossy-by-design contract above). `project` is re-derived from cwd each dispatch; the worker is
-  resumed under its stored worker-session-id (or minted fresh on the first/fallback turn); job
-  definitions are re-scanned. Atomic line rewrites under per-key `mkdir` locks
-  (`~/.cc-session-scribe/locks/`) — BSD/bash-3.2 safe.
-- **Driving (`ss_run_worker` — the headless drive primitive; shared by dream):** the dispatcher
-  builds the **dispatch** — the existing header (date, cursor bounds, the COMPONENT SET, phase)
-  **minus the `nonce:` field**, plus the transcript diff — and passes it as the **positional `-p`
-  prompt** (the user-turn **tail**, after the cached prefix). It then **runs the worker headless**
-  (`claude -p`, resumed via `--resume <worker-session-id>` or minted on the first turn) with
-  **`--output-format stream-json --verbose --include-partial-messages`** (token-level deltas, so a
-  long-but-working answer is never silent), captures the stream, and reads the outcome from the
-  final `type:result` event's `.result` — the worker's final message.
-  **Completion = process exit 0 AND `.is_error == false` AND the bare sentinel
-  `SCRIBE_RESULT: wrote|noop` as the LAST line of `.result`** (dream reads `DREAM_RESULT: wrote|noop`
-  the same way). **The sentinel IS completion:** there is **no start-gate**, **no quiescence /
-  pane-checksum phase**, and **no ready-detection** — the framework matches a control line the
-  **job** prints in the stdout of a process **it owns**. **No nonce:** there is no shared pane and no
-  echo surface, so a diff that itself contains a literal `SCRIBE_RESULT` (e.g. observing a
-  cc-session-scribe session) **cannot false-complete the turn** — the framework never reads a pane,
-  only `.result` of its own child. The entire false-match class is gone, so the per-turn nonce is
-  **removed entirely**. A clean exit + `.is_error==false` + the sentinel ends the turn (success);
-  anything else (non-zero exit, `.is_error==true`, a watchdog cancel (`hang`/`over-budget`), or a missing sentinel) means the turn
-  failed (see *Turn liveness — idle watchdog + hard cap*). The full allowlist was granted via `--add-dir`
-  **at spawn**, so in-scope writes auto-approve under `acceptEdits` (no prompt); an **out-of-scope**
-  write does not stall the headless worker (no interactive prompt to hang on) and is refused — so there is **no**
-  runtime prompt to resolve, **no** path parsing, **no** runtime `/add-dir`, **no** runtime
-  allowlist-membership logic (job-agent → *Granting*). Because
-  each turn is a single resumed exchange, scribe is **lossy by design** (a sampling per-turn
-  observer, not a ledger): a per-`(session, job)` turn lock — **re-keyed off the `(session, job)`
-  identity, not a window name** — guards against two dispatchers driving the same pair at once. The
-  dispatcher acquires the `(session, job)` turn lock before the spawn and **holds it across the whole
-  drive** — from before the `claude -p` run through the JSON capture **and** the failure retry —
-  releasing it in a trap on exit. A second dispatcher for the same key (a Stop firing while a turn is
-  still running) attempts the lock with a **try-once** acquire; finding a **live** holder (its
-  recorded PID answers `kill -0`) it logs `DROPPED` and **exits 0** without spawning — the running
-  worker is never interrupted mid-turn. This is safe because the cursor is advanced **at dispatch**,
-  not on worker success (the lossy contract above), so a dropped dispatch leaves no gap to close. (A
-  **dead** holder PID means a crashed prior dispatcher, and the lock is reclaimed; see lib.sh's
-  PID-aware lock primitive.) Contrast the dream `committed_through` watermark, which is the crash-safe
-  ledger (advance-only-on-success); the scribe cursor is not.
-- **Completion signal (`SCRIBE_RESULT: wrote|noop`, primary & mandatory):** the scribe worker ends
-  its turn with a **bare** sentinel line `SCRIBE_RESULT: wrote|noop` (**no nonce**) as its **last
-  line** — both the **primary completion signal** the framework reads from `.result` *and* its
-  self-report of whether it actually produced output this turn. Emitting it is **mandatory**: it is
-  what tells the framework the turn is done (there is no other completion signal). The framework
-  reads the last line of `.result` (the worker's final message, from the final `type:result` event of the `--output-format stream-json` output) and matches the bare token leniently — `SCRIBE_RESULT[: =]+(wrote|noop)`. **No nonce is
-  needed:** the framework reads the stdout of a process it owns, never a shared pane, so the diff
-  echoing a literal `SCRIBE_RESULT` (e.g. observing a cc-session-scribe dev session) cannot
-  false-complete the turn — the whole false-match class is gone. The dispatcher touches the `units`
-  ledger **only on `wrote`** (a turn that wrote nothing leaves the `(unit, job)` clean — no dream
-  wake-up). A **non-zero exit, `.is_error == true`, a watchdog cancel (`hang`/`over-budget`), or an
-  absent sentinel** means the turn never completed on script — it is treated as **suspect**, not
-  `wrote`, and assigned its outcome **class** (above). The dispatcher then does **class-gated retry**
-  (above) — fresh-mint on `hang`, bounded fresh on a CLI-exhausted `transient-api`, abort on
-  `over-budget`/`genuine-error` — preserving the missing-session **resume-fallback-to-cold-mint**;
-  on a final miss it **ABORTS** the dispatch: it does **NOT** touch `units` (touching would
-  manufacture phantom dirtiness for output that never existed) — it logs the aborted observation
-  instead. This is the framework's sole dirtiness input; it reads the sentinel, never the output the
-  worker wrote.
-- **Turn liveness — idle watchdog + hard cap (not a fixed wall-clock budget):** the headless run is
-  bounded by **two** portable bash-watchdog conditions (no GNU `timeout` dependency), not a single
-  fixed elapsed budget:
-  1. an **IDLE watchdog** — the turn is cancelled when there has been **no progress for longer than
-     `SS_SCRIBE_IDLE_TIMEOUT`**. The **progress signal** is the stream itself: any token-level delta
-     from `--output-format stream-json --verbose --include-partial-messages` is progress, and an
-     `api_retry` / `rate_limit_event` event also counts as **alive** (the CLI is handling a transient
-     error, not hung). A slow-but-working turn that keeps streaming therefore runs to completion; only
-     a genuinely stalled turn is killed.
-  2. a **HARD CAP** — `SS_SCRIBE_TURN_TIMEOUT` (default **240s**, env-tunable), **demoted** from "the
-     turn budget" to the **absolute ceiling**: the turn is cancelled when total elapsed exceeds the
-     cap regardless of streaming, so a worker that progresses forever (continuous output, no sentinel)
-     still terminates.
-  The **3ST-8 enforcement-envelope re-pass is UNCHANGED** — `--permission-mode` and the
-  `--add-dir` / `--disallowed-tools` clamp ride **every** turn (mint AND resume); the new
-  `--include-partial-messages` joins the **CONSTANT** flag set, so the byte-identical-prefix cache
-  discipline (below) is preserved.
-- **Outcome classification (`class=`):** every turn ends in exactly one **outcome class** —
-  `success | genuine-error | transient-api | hang | over-budget` — logged as `class=<…>` with a
-  secondary `reason=<…>`. `success` = clean exit + `.is_error == false` + the bare sentinel;
-  `hang` = the idle watchdog fired (no progress past the idle timeout); `over-budget` = the hard cap
-  fired (progress never stopped, but the turn never finished within the ceiling); `transient-api` =
-  a `result` error after `api_retry` activity, **or** a watchdog cancel (idle or hard-cap) that fired
-  **while the CLI was actively retrying a transient error** (a fresh `api_retry` event
-  within the idle window; a `rate_limit_event` is normal status — it counts as *alive* but is NOT a retry signal) — the hard cap itself is unchanged; only the *class* of the cancel differs
-  when a transient retry is in flight; `genuine-error` = a real failure (non-zero exit, `.is_error`
-  with no transient signal, or an absent sentinel on a clean exit).
-- **Class-gated retry (layered ABOVE the CLI's own internal retry):** the framework does **not**
-  duplicate the CLI's transient backoff — that is the CLI's job and an `api_retry` counts as alive.
-  Above it, the dispatcher retries by class: a **`hang`** retries with a **fresh mint** (the stalled
-  session is abandoned); a **`transient-api`** (a cancel that fired while the CLI was actively
-  retrying, or a transient `result` error) retries **fresh, bounded** by **both** a small attempt cap
-  (`SS_RETRY_MAX`) **and** a wall-clock total-time guard (`SS_SCRIBE_RETRY_TOTAL`);
-  **`over-budget`** and **`genuine-error`** **abort** with no
-  retry. The existing **resume-fallback-to-cold-mint** is **preserved**: a `--resume` against a
-  missing/pruned session degrades to one cold-mint retry exactly as before. An ABORTED scribe turn
-  **does not touch `units`** (touching would manufacture phantom dirtiness); the cursor, advanced at
-  dispatch, still moves forward, so that `(session, job)` is observed on the next qualifying signal
-  (resumed if its session survives, else minted cold).
-- **Honest cost of cancellation:** any output the worker writes **after** a cancel/abort loses its
-  dirtiness signal until a **later** `wrote` on the same `(unit, job)` re-touches `units` — a
-  permanent loss only if that turn held the unit's **final** write (no later turn ever re-dirties it).
-  Likewise, if the dispatcher cannot take the `units` lock within its own short timeout it **drops**
-  the `units` touch (the same final-write residual applies). None of these touch `units`, so none
-  manufacture phantom dirtiness.
-- **Lifecycle:** workers are **warm and resumable** — each dispatch resumes the pair's own Claude
-  session (`--resume <worker-session-id>`) for a single exchange, then the headless process exits.
-  There are **no tmux windows to kill or garbage-collect** — the framework owns no long-lived
-  process between turns; a resumable session is server-side state addressed by the worker-session-id,
-  and a missing/pruned session degrades to a cold mint (above). `recycle.sh` therefore reclaims **no
-  windows**; it keeps only **state pruning** — a **cursor-line-prune** for **dead sessions**
-  (transcript gone / long-idle ≥ 7 d — nothing left to replay), which **preserves nothing to
-  replay** and drops that pair's stale **worker-session-id** with it, plus sweeping stale **temp /
-  locks / TSV** lines. Dream idempotency (keyed entries overwrite) is the backstop against any replay
-  duplicate.
+The hook never waits for a send or a collect. On the ask path of the apply gate, the hook returns a
+message that makes Claude show the apply plan and ask the user. That message is the only output of
+the hook to the turn of the user.
 
-### Output (feeds the dream phase)
+The framework starts no Claude Code session and runs no local `claude` process
+([[cc-session-scribe/docs/specs/overview|overview]] → *What the plugin ships*). So each `Stop`
+event that `hook.sh` gets comes from a session of the user.
 
-Serves intents 8 and 10.
+### The `dispatch` files
 
-The worker writes/append its file(s) per its scribe workflow, into its granted scope (the
-`<store>/<project>` subtree — or `<store>/_global` — ∪ the project cwd ∪ the contract's declared
-`dirs`) — **the framework imposes no layout**; daily, hourly, or one append file is the job's
-choice. By **recommended convention** (the contract's to follow, not the framework's to enforce),
-a scribe leaf is named `<job>.md` so the job's own dream phase can glob and locate its output;
-`job-verify` *advises* on this, it does not reject, and a contract that deviates owns the
-coherence consequence. The convention is described in
-[[cc-session-scribe/docs/specs/job-agent|job-agent]] (its SSOT) — this doc only references it.
-The framework never parses the output format, and **never scans the store** to find dirtiness. Instead, dirtiness
-flows through the **`units` registry**: on a scribe **`wrote`** signal the dispatcher touches
-`~/.cc-session-scribe/units` for the `(unit, job)` — advancing its `last_wrote_ts`. That ledger
-is the **sole** dirtiness source; the (cold) dream trigger reads it, never the store bytes and
-never the store's directory listing. For the dream phase to process **incrementally**, the *job*
-should make its output windowable by time (e.g. timestamped entries, or time-named files); the
-framework only tracks the `committed_through` watermark (advanced to the consumed `last_wrote_ts`
-frontier on success) and hands it to the dream-worker, which windows by the job's own layout
-(see [[cc-session-scribe/docs/specs/dream|dream]]).
+Serves intents 3, 18 and 20.
 
-### Caching (1-hour, deterministic — scribe-only)
+Each job has one `dispatch` file for each Claude Code session that it observes:
+`~/.cc-session-scribe/<project-id>/<job>/dispatch/<cc-session-id>`. The file holds one integer: the
+transcript line count at the last send that a hook started.
 
-Serves intents 7 and 17.
+- The hook creates a missing `dispatch` file with the value 0, for a count-form cadence and for a
+  time-form cadence.
+- A sender that the hook forked writes the new line count to the `dispatch` file of the triggering
+  session, after it sent the message.
+- A sender that skips the job, exits at a held lock or sends no message keeps the old count. So a
+  skipped trigger loses no transcript lines.
+- The hook and the sender each write the file with an atomic rename. Each Claude Code session has
+  its own file, so two hooks never write the same file, and the file needs no lock.
+- The scribe message does not name the triggering session.
 
-Warm resume gives the scribe phase **1-hour prompt-cache reuse**: each delta turn re-reads the
-prior conversation (system prompt + agent definition + prior turns) from cache at ~0.1× and
-processes only the new diff. The discipline that keeps it firing:
+The `dispatch` cleanup. At its start, the sender checks each `dispatch` file of a Claude Code
+session that ended (see *Open questions*). It removes the file only when the manifest shows that a send already uploaded
+the transcript of that session up to its current size. Otherwise it keeps the file, so that this
+send or a later send uploads the last bytes first. The other steps of the housekeeping at the start
+of a send, the monthly reset and the stale-lock rule, are in
+[[cc-session-scribe/docs/specs/overview|overview]] → *Budgets and the ledger* and *Locks*.
 
-- **`ENABLE_PROMPT_CACHING_1H=1` at spawn** pins the 1-hour TTL deterministically (subscription auth
-  auto-selects it, but the framework sets it explicitly so it never depends on auth detection). Never
-  set `FORCE_PROMPT_CACHING_5M` / `DISABLE_PROMPT_CACHING`.
-- **Re-pass the enforcement envelope every turn (safety + cache).** `--permission-mode` and the
-  `--add-dir` / `--disallowed-tools` clamp are re-passed **identically on every turn — mint AND
-  resume**, never only on the first mint. They are **process-level enforcement, NOT stored in the
-  session**: a bare `--resume` reverts to the no-deny default and an out-of-scope write SUCCEEDS, so
-  the `--add-dir` write boundary (the **safety principle**) must be re-asserted every turn. Re-passing
-  the **identical** flags restores the boundary *and* keeps the cache — they do not change the cached
-  prompt prefix (the prompt content is already in the resumed session).
-- **Byte-identical-prefix discipline.** The cached prefix — the system prompt, the agent definition,
-  the prior conversation, and the re-passed (identical) spawn flags — must not change turn-to-turn.
-  The stream flags `--output-format stream-json --verbose --include-partial-messages` are part of
-  that **CONSTANT** re-passed flag set — passed identically on mint AND resume — so they do not
-  perturb the cached prefix. **All volatile content** (the date, the cursor bounds, the diff) lives
-  in the **user-turn tail** (the positional `-p` dispatch, *after* the cached prefix); with the nonce
-  gone there is nothing else volatile to leak into the prefix. A drifted prefix only costs **one cold
-  write** (1.0×) that turn — degradation, never breakage.
-- **Refresh-on-use** keeps the entry warm for free as long as consecutive scribe turns are **< 1h
-  apart** (1h is the ceiling — Anthropic offers only 5-min and 1-hour ephemeral tiers). Scribe turns
-  are minutes apart, so they stay inside the window → cheap delta turns. (The cache is **server-side,
-  prefix-hash-keyed, and process-independent**, and the Messages API is stateless — so a warm
-  long-lived process would give **no** caching advantage over `--resume`; that is why nothing keeps
-  tmux. **Dream** runs **cold**, always past the TTL — no `--resume`, no cache reliance — see
-  [[cc-session-scribe/docs/specs/dream|dream]].)
+### The sender
 
-### Headless transport
+Serves intents 3, 4, 11 and 12.
 
-Serves intents 7, 9, 16 and 19.
+1. The sender takes the sender lock of the job pair and runs the housekeeping (see *The `dispatch`
+   files*). The lock rules are in [[cc-session-scribe/docs/specs/overview|overview]] → *Locks*.
+2. While the apply lock of the job pair is held, the sender waits a short time only. Then it runs
+   the checks: the `jobs` row of the job is `applied`, and no budget layer is reached. On a failed
+   check, the sender writes the reason to the log and exits. The `jobs` states and the budget
+   layers are in [[cc-session-scribe/docs/specs/overview|overview]] → *Local state* and *Budgets and the ledger*.
+3. The sender retrieves the session in `session-id`. When the session is `terminated`, or a limit
+   of the session is near, the sender runs the rotation step first. When `session-id` is empty,
+   the sender creates a job session. The rotation cases and the create are in dream → *Session
+   lifecycle and rotation*.
+4. The sender computes the sync list in memory and uploads only the changes (see *Sync in*). When
+   no file is new or changed, it sends no message and exits. The one exception is the resend of
+   *A failed turn*.
+5. The sender records the store fingerprint (see *The advance check*).
+6. The sender sends one `user.message`. The header holds the phase `scribe`, the new mount paths,
+   the date and the time. The text says that new files are synced.
+7. A sender that the hook forked writes the new line count to the `dispatch` file of the
+   triggering session.
+8. The sender forks a waiter, with the session ID of the send as an argument, and exits.
 
-- **No ready-detection, no tmux, no panes.** The headless transport has no pane-driving subsystem:
-  no `cc-session-scribe` tmux session, no `send-keys`, no pane capture/polling, no
-  `(-- INSERT --|❯ )` ready pattern, no trust-dialog false-match handling, no cksum / quiescence
-  pane-watch, and no per-turn nonce. The framework runs `claude -p` and
-  reads the process's `--output-format stream-json` stdout (the final `type:result` event) — there is no chrome to recognize and no shared
-  surface to misread.
-- **The headless drive primitive is `ss_run_worker`** (run
-  `claude -p` resumed/minted, bound by the **idle + hard-cap watchdog**, capture the stream-json output, parse the bare
-  sentinel from the final `type:result` event's `.result`, mint/reuse + persist the worker-session-id). It is **shared with the dream
-  phase** (dream calls it cold; see [[cc-session-scribe/docs/specs/dream|dream]]).
-- **Version handling** — driving is **version-INDEPENDENT**: completion is process exit + a control
-  line in `.result` (a string the **job** prints), not Claude's TUI chrome, so there is **no
-  known-good version gate**. The framework keeps only a plain **version LOG line** per spawn for
-  diagnostics — it never gates a dispatch on the claude version.
-- **Permission handling needs no driver code.** With the full allowlist granted via `--add-dir`
-  **at spawn**, in-scope writes auto-approve under `acceptEdits` and an out-of-scope write **does not
-  stall** the headless worker and is refused. There is **no**
-  `/add-dir` relay and **no** off-script-prompt to deny at runtime.
+A schedule entry runs steps 1 to 8 for its job pair. After step 1, it first collects the earlier
+results of the job pair (dream → *Collect*).
+
+The framework text of the message never names a cursor. The lead prompt of the job holds each
+instruction about the cursor, because the cursor is the own state of the agent.
+
+The sender lock protects the manifest. What a second sender does when it finds the lock held is in
+overview → *Locks*. A send never interrupts a running turn. Several
+Claude Code sessions of one project send to the same job session. The server queues the messages
+and processes them in order, and it can merge queued messages into one turn.
+
+### Sync in
+
+Serves intents 4 and 20.
+
+The sync input of a job pair holds these inputs, and nothing else:
+
+1. **The repository**, as `git bundle create <file> --all`, with all branches and the unpushed
+   commits. After a new commit, the sender uploads one incremental bundle. The agent clones the
+   bundle into `/workspace/repo`. The cloud sees committed content only. No uncommitted change goes
+   up.
+2. **The Claude Code data of the project**: each directory of the project under
+   `~/.claude/projects/`, minus the deny list. Under `worktrees: merge`, that is the directory of the
+   main repository root and of each worktree that `git worktree list` shows. Under
+   `worktrees: separate`, it is only the directory of that worktree. The sender computes this list
+   at each sync, so a new worktree joins with no user step.
+3. **For a global job, the transcript of each observed session**: each Claude Code session that
+   has a `dispatch` file of the job, the triggering session included, from each project. This rule
+   applies to a send that a hook starts and to a scheduled send, for a count-form and for a
+   time-form cadence.
+4. **Each extra path of the `sync` key**.
+
+Each job pair keeps its own manifest and uploads its own copy of each file. No upload is shared
+between the jobs of a project. An upload costs no tokens, because tokens count only when the agent
+reads a file.
+
+The manifest is `~/.cc-session-scribe/<project-id>/<job>/manifest`, with one line for each upload
+and each download of the job pair:
+
+| Column | Meaning |
+|---|---|
+| `direction` | `up` or `down` |
+| `path` | The local path of an upload, or the output path of a download. A part file has its offset in its name |
+| `size` | The byte count. For a transcript part, the byte count of the local byte range, before the redaction |
+| `hash` | The hash of the file. For a part file, the hash of the transcript from byte 0 to the end of the part |
+| `file-id` | The cloud file ID |
+
+The upload rules:
+
+1. Read each file of the sync list, minus the deny list. Compare it with the manifest.
+2. A transcript is append-only. For a known transcript, upload only the new byte range as one part
+   file, for example `<name>.jsonl.part-<offset>`. The first upload is the part at offset 0.
+3. Each part ends at a line boundary. The sender cuts the range after the last complete line, and
+   the next part starts at the rest. So the redaction never sees a split line.
+4. Upload each other file whole when its hash differs from the manifest.
+5. Write one manifest line for each upload.
+6. Add each upload as a resource of the job session, with `resources.add()`.
+
+The rewrite check. The uploaded size of a transcript is the offset plus the size of its last part.
+The transcript was rewritten when its current size is smaller than the uploaded size, or when the
+hash of its bytes from 0 to the uploaded size differs from the manifest. Then the sender uploads the
+whole transcript again as a new base and writes the reason to the log.
+
+In the container, each upload mounts read-only under `/mnt/session/uploads/`. The agent copies the
+parts of a transcript into `/workspace/`, joins them in offset order from the newest base, and reads
+the result as the full transcript. The agent tells a new base from an older one by its name.
+
+A failed part upload writes no manifest line and sends no message. The next sync uploads the same
+range again. A lost manifest makes each file count as new, so each transcript goes up as a new base,
+and the agent uses only the newest base.
+
+### Upload safety: the deny list and the redaction
+
+Serves intents 21 and 22.
+
+The deny list and the redaction run before each upload. They apply to each upload of the sender,
+for a scribe send and for a dream send.
+
+**The deny list** matches paths only. The base list is `.env*`, `*.pem`, `*.key`, `credentials*`,
+`id_rsa*` and `*.p12`. A job adds patterns with its `deny` key. No key removes a base pattern, and
+`job-verify` rejects a job that tries to remove one.
+
+The deny list applies to the Claude Code data of the project and to the `sync` paths. It does not
+apply to the repository bundle. The bundle holds each committed file as it is, and the framework
+does not check the git history. So a sensitive file that a commit ever held goes to the cloud
+inside the bundle. *Principle reading: read scope* accepts this broad sync.
+
+**The redaction** covers each transcript file, also a transcript file that a `sync` path reaches.
+It does not scan the repository bundle or the other files of the `sync` paths. For those other
+`sync` files, only the deny list guards the upload.
+
+1. Before an upload, the sender scans the transcript text with a fixed rule list.
+2. The sender replaces each secret-like string with `[REDACTED]`. Example rules: the prefixes
+   `sk-ant-`, `ghp_`, `github_pat_` and `AKIA`, and a `-----BEGIN ... PRIVATE KEY-----` block.
+3. The sender only redacts. It never refuses an upload.
+
+The framework maintains the rule list. No job key turns the redaction off, and `job-verify` rejects
+a key that tries to. The fixed rules miss some secrets and can redact normal text. A part name keeps
+the local offset, and the manifest keeps the size and the hash of the local bytes, so the rewrite
+check stays correct after a redaction.
+
+A secret that reaches the memory store stays in its memory versions until someone redacts them. The
+redaction of the transcripts lowers this risk.
+
+### Principle reading: read scope
+
+Serves intents 4, 21 and 22.
+
+The principles reject a design that "grants the framework broader permission or read scope than the
+work requires". The sync input holds all branches and each file of the project directories under
+`~/.claude/projects/`, whatever the job reads. The bundle holds each file that a commit ever held.
+
+This spec accepts the broad sync as the cost of full agent context, with two conditions:
+
+1. The redaction removes secret-like strings from each transcript before the upload.
+2. Each job pair runs in its own private sandbox.
+
+The redaction does not cover the repository bundle or the files of the `sync` paths that are not
+transcripts. The deny list guards the Claude Code data and the `sync` paths. Nothing guards the
+committed files of the bundle.
+The repository, the transcripts and the memory of the project go to Anthropic.
+
+### A failed turn
+
+Serves intent 11.
+
+The framework keeps no scribe cursor. The scribe helper keeps its own cursor in the memory store
+of the job pair. It reads the cursor, writes its notes, and then advances the cursor. The job
+prompts set the path and the format of the cursor.
+
+A failed turn needs no other handling:
+
+1. The agent did not advance its cursor.
+2. The next sender reads from the job session whether the last turn of the job pair failed.
+3. When it failed, the sender sends the scribe message also when no file is new or changed.
+4. The agent processes the same content again, together with any new content.
+
+The platform reschedules a failed turn by itself. The framework adds no retry and no outcome
+class.
+
+### The advance check
+
+Serves intent 8.
+
+1. Before the message (step 5 of *The sender*), the sender lists the memory store and records the
+   store fingerprint: one hash over the list of the memory paths and their `content_sha256` values.
+2. After the collect of a scribe send with new uploads, the waiter lists the store again and
+   computes the fingerprint.
+3. When the fingerprint did not change, the waiter writes a warning to the log. The cursor of the
+   agent did not advance, and the next turn continues from it.
+
+The check uses only the memory list. It never reads the content of a memory. The principle
+reading of output opacity is in [[cc-session-scribe/docs/core|core]] → *Principle readings*.
 
 ## Acceptance criteria
 
-- [ ] `hook.sh` returns in less than 100 ms and starts `hook-dispatcher.sh` in the background — intent 1.
-- [ ] With `CC_SESSION_SCRIBE_WORKER=1` in the environment, `hook.sh` exits before it starts a dispatcher — intent 2.
-- [ ] A job with `scribe-cadence: 5msg` gets no worker until its session has 5 new user turns after its cursor — intent 3.
-- [ ] A slice of more than `SS_DIFF_CAP` bytes reaches the worker cut to the cap, with the `[diff truncated …]` marker at its end — intent 4.
-- [ ] When two jobs are due in one dispatch, each job gets the slice after its own cursor, and only the cursor of a due job advances — intent 4.
-- [ ] When one job observes two sessions, `~/.cc-session-scribe/worker-sessions` holds two different worker-session-ids for that job — intent 5.
-- [ ] The second turn of a pair runs with `--resume <worker-session-id>` — intent 6.
-- [ ] After the removal of the worker session of a pair, the next turn mints a new id and ends with `class=success` — intent 6.
-- [ ] A worker write outside its store subtree, its project cwd and its declared `dirs` fails, on a mint turn and on a resume turn — intent 7.
-- [ ] No framework script reads, lists or stats a file under `<store>` — intent 8.
-- [ ] A diff that holds a literal `SCRIBE_RESULT: wrote` line does not end the turn — intent 9.
-- [ ] A turn that exits 0 with no sentinel as the last line of `.result` gets a class other than `success` — intent 9.
-- [ ] A turn that ends with `SCRIBE_RESULT: noop`, or that aborts, leaves `~/.cc-session-scribe/units` unchanged — intent 10.
-- [ ] After a failed turn, the `cursors` line of the pair holds the transcript line count at dispatch — intent 11.
-- [ ] A second dispatch for a pair with a live turn lock writes `DROPPED` to the log, exits 0 and starts no worker — intent 12.
-- [ ] A worker that streams no event for longer than `SS_SCRIBE_IDLE_TIMEOUT` stops with `class=hang` — intent 13.
-- [ ] A worker that streams for longer than `SS_SCRIBE_TURN_TIMEOUT` stops with `class=over-budget` — intent 13.
-- [ ] Each turn writes exactly one `class=` value to the log: `success`, `genuine-error`, `transient-api`, `hang` or `over-budget` — intent 14.
-- [ ] A `hang` turn retries with a fresh mint. An `over-budget` turn or a `genuine-error` turn does not retry — intent 15.
-- [ ] Each spawn writes the Claude Code version to the log, and no dispatch stops because of the version — intent 16.
-- [ ] A resume turn within 1 hour of the previous turn shows `cache_read` greater than 0 in the usage of its `type:result` event — intent 17.
-- [ ] After `recycle.sh` runs, no `cursors` line and no `worker-sessions` line remains for a session whose transcript is gone or idle for 7 days or more — intent 18.
-- [ ] After a turn ends, no `claude` process of that turn is alive — intent 19.
+- [ ] A `Stop` hook in a project with two due jobs and one global job exits 0 in less than 100 ms on the "both hashes equal" path: `time bash scripts/hook.sh < stop-event.json` prints less than 0.1 s — intent 1.
+- [ ] Run one `Stop` hook, then a second one with no change of a synced file. The event list holds one new `user.message`, and the manifest holds no new `up` line — intent 3.
+- [ ] Hold the sender lock of the job pair, and run one `Stop` hook that makes a count-form job due. The `dispatch` file holds the old count. Remove the lock, and run one `Stop` hook. The sender sends one message, and the `dispatch` file holds the new count — intent 3.
+- [ ] Run one scribe send while a turn of the job session runs. The event list holds no `user.interrupt` event, and the new `user.message` gets its `processed_at` after the running turn ends — intent 12.
+- [ ] Record the size `S` of a synced transcript, append one line of `N` bytes, and run one scribe send. The last `up` line of the transcript ends in `.part-<S>` with the size `N` — intent 4.
+- [ ] Cut a synced transcript to half, and run one scribe send. The manifest holds a new base with the full current size, and the log holds the reason — intent 4.
+- [ ] Under `worktrees: merge`, run `git worktree add`, run one Claude Code session there, and run one `Stop` hook. The manifest holds an `up` line from the `~/.claude/projects/` directory of the new worktree — intent 4.
+- [ ] Under `worktrees: separate`, a hook in a linked worktree gives a manifest that holds only transcripts from the `~/.claude/projects/` directory of that worktree — intent 4.
+- [ ] Run one `Stop` hook in each of two Claude Code sessions of one project. The event list of the one job session of the job pair holds both scribe messages, and `ls ~/.cc-session-scribe/<project-id>/<job>/dispatch/` prints the two session IDs, each file with one integer — intents 5 and 20.
+- [ ] Use a test scribe helper that never writes to the store, and run one scribe send with new bytes. The log holds the advance warning, and the waiter made no memory retrieve call — intent 8.
+- [ ] Interrupt a scribe turn, change no synced file, and run one trigger. The event list holds one new scribe `user.message`, and the manifest holds no new `up` line — intent 11.
+- [ ] Interrupt a scribe turn, append one transcript line, and run one scribe send. The notes of the second turn cover the lines of the interrupted turn and the new line. The test may read the store. The framework never does — intent 11.
+- [ ] Leave a `dispatch` file of an ended session whose transcript the manifest holds up to its current size, and run one send. The file is gone. A `dispatch` file of an ended session with bytes that no send uploaded is still there after that send, and is gone after the next send — intent 18.
+- [ ] Give a global job a `dispatch` file of one Claude Code session in project P and one in project Q. Run the schedule entry of the job. The manifest holds an `up` line for the transcript of each of the two sessions — intent 20.
+- [ ] For a time-form global job with no `dispatch` file, run one `Stop` hook in a session of P and one in a session of Q. Each session now has a `dispatch` file of the job, and the next run of the schedule entry gives an `up` line for each of the two transcripts — intent 20.
+- [ ] The manifest holds no `up` path that matches `.env*`, `*.pem`, `*.key` or `credentials*`. A bundle whose history holds such a path still uploads, and the log holds no refusal — intent 21.
+- [ ] A job whose `deny` key tries to remove a base pattern fails `job-verify` — intent 21.
+- [ ] Append a transcript line with strings that start with `sk-ant-`, `ghp_` and `AKIA`, and a `-----BEGIN ... PRIVATE KEY-----` block, and run the redaction step. The output holds `[REDACTED]` four times and none of the four strings. The sender uploads the part — intent 22.
+- [ ] A lead with an extra frontmatter key that tries to turn the redaction off fails `job-verify`, and the next upload of that job still holds `[REDACTED]` in place of a test secret — intent 22.
+- [ ] Append one complete line and one half line with no newline, and run one scribe send. The new part ends with a newline and holds no byte of the half line — intent 22.
+
+## Open questions
+
+- **Part files or one archive.** The part-file upload of *Sync in* is provisional. Each part file
+  counts as one resource of the session, against the limit of 999. A measurement must first show the
+  file rate: the part files that an active project adds in one day, and the file count of the
+  project directories of a large project. Must each sync then use part files or one archive?
+- **An ended Claude Code session.** When does a Claude Code session count as ended for the
+  `dispatch` cleanup? A candidate rule: its transcript got no write for a set time, and no live
+  process holds the session.

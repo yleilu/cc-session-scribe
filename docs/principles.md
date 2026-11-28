@@ -72,8 +72,9 @@ Question — and justify or reject — anything that:
 Safety guarantees are enforced by the framework's **glue and the permission/tools model —
 never by instructions in a job's text** — so user-authored behavior can't weaken them
 through prose. This structural envelope is the **default**; a user may lift it only by an
-**explicit, declarative, `job-verify`-flagged opt-in** (e.g. `allow-bash`), never by what a
-job's text says or does. *How* it's enforced is a design decision; *that* it's
+**explicit, declarative, `job-verify`-flagged opt-in** (e.g. a `services` entry or enabled web
+tools), never by what a job's text says or does. No opt-in lifts the deny list or the secret
+redaction. *How* it's enforced is a design decision; *that* it's
 structural-by-default and lifted only by explicit opt-in is the principle.
 
 ## Output-opacity principle

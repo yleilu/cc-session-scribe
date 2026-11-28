@@ -16,545 +16,466 @@ related:
 ## Requirements
 
 ### Purpose
-This spec defines the job-agent contract, which is the program of the user. The scribe spec and the dream spec tell how the framework works with a job-agent. This spec tells what a job-agent is.
+This spec defines the job contract, which is the job-agent of the principles and the program of the user. It defines the files of a job dir, the framework keys and the cloud fields in them, and the checks of `job-verify`. The other specs tell how the framework runs a job. This spec tells what a job is.
 
 ### Intent
-1. *(proposed)* A job must provide at least one entry worker: a scribe-worker, a dream-worker or both. The framework must spawn only these entry workers.
-2. *(proposed)* Each worker must end its turn with the bare completion sentinel of its phase as the last line of its final message.
-3. *(proposed)* The framework must treat a turn as complete only when the process exits 0, `.is_error` is false and the sentinel is present.
-4. *(proposed)* When a turn does not complete after class-gated retry, the framework must abort the turn. It must never touch the units registry for a scribe turn, and it must never advance the dream watermark for a dream turn.
-5. *(proposed)* A job must use one of two layouts: one single-mode agent file, or a folder with a `main.md` manifest and agents named `<name>--<type>`.
+1. *(proposed)* A job must take part in the scribe pipeline, the dream pipeline or both. A job must take part in the scribe pipeline unless its lead sets `scribe-cadence: off`, and `scribe-cadence` must default to `5msg`. A job must take part in the dream pipeline only when its lead declares `dream-schedule`. A lead with `scribe-cadence: off` and no `dream-schedule` must fail `job-verify`. The framework must send to the lead only a scribe message or a dream message.
+5. *(proposed)* A job must be one job dir `.claude/agents/<job>/`. The job dir must hold a lead `agent.md`, an `environment.yaml`, a `memory_store.yaml` and one dir with an `agent.md` for each helper.
 6. *(proposed)* The job-agent contract must stay readable both by plain bash and by an LLM, from the same plain-text frontmatter.
-7. *(proposed)* The framework must identify a job only by the `cc-session-scribe: <name>` key in the single file or in `main.md`. A role file must never carry this key.
+7. *(proposed)* The framework must identify a job only by the `cc-session-scribe: <job>` key in the frontmatter of the lead `agent.md` of a job dir. A helper `agent.md` must never carry this key. The framework must ignore each other directory.
 8. *(proposed)* Bash must act only on the keys in the key table, and it must ignore each extra key that a user adds.
 9. *(proposed)* `job-verify` must reject a malformed `scribe-cadence` or `dream-schedule` value, and bash must never silently coerce a value.
-10. *(proposed)* The framework must form only the `<store>/<project>` or `<store>/_global` prefix. It must never resolve, form, stat or scan an output leaf.
-11. *(proposed)* The framework must grant each worker, at spawn, only the default dirs and the union of the `dirs` that the job declares.
-12. *(proposed)* The framework must find dirtiness only in its units registry. It must never list, stat or scan the store.
-13. *(proposed)* The framework must require no output leaf convention. `job-verify` must only warn when a contract does not follow the recommended convention.
-14. *(proposed)* The framework must remove `Bash` from each worker at spawn, unless `allow-bash` lifts the clamp for that phase. An edit of `tools:` must never lift it.
-15. *(proposed)* The framework must select the permission mode for each phase at the top-level spawn: `acceptEdits` for a safe-write spawn, `bypassPermissions` for an `allow-bash` spawn.
-16. *(proposed)* A worker must keep the spawn tool only when its `tools:` list names it. This guard must stop accidental worker misbehavior. It is not a sandbox against a hostile job author.
-17. *(proposed)* Under `acceptEdits`, an out-of-allowlist write must never run, and it must never stall the worker.
-18. *(proposed)* The store and each write target must be outside `~/.claude`.
-19. *(proposed)* The framework must prescribe no job structure past the entry workers. A job that uses helpers must use the multi-agent layout.
-20. *(proposed)* Bash must check that an agent is registered before it spawns that agent with `--agent`.
+19. *(proposed)* The framework must prescribe no helper, no helper name, no model and no call order. The lead prompt of the job must route each scribe message and each dream message to the helpers that the job chooses.
+20. *(proposed)* A cloud `agent.md` of a job must never hold a `description` field, so that Claude Code never registers it as a local agent.
+21. *(proposed)* The framework keys must live only in the frontmatter of the lead `agent.md`. The export must remove each framework key from its copy of the lead before `ant apply`, and it must leave each job file unchanged.
+22. *(proposed)* A job must declare each skill by name in its `skills` key. The framework must resolve a name in `<project-root>/.claude/skills/` first, then in `~/.claude/skills/`. A name that resolves in no directory must stop the apply of that job.
+23. *(proposed)* A credential of a declared service must never go into a job file, an exported file, a prompt or a message. Each job pair must have its own vault for the credentials of its services.
+24. *(proposed)* `job-verify` must flag loudly each opt-in that widens the safety envelope: an `allowed_hosts` entry, a networking mode other than `limited`, web tools on, `workflows` or `inline_agents` on, a `sync` path, a `write-back` entry, a git write-back entry with `allow: [merge]` and a `services` entry.
+25. *(proposed)* A roster must hold at most 20 helpers, and a helper `agent.md` must never hold a `multiagent` block. `job-verify` must reject a job that breaks either rule.
+26. *(proposed)* The framework must set no rule, no check and no warning about what a user writes in a job file, or about whether the user publishes it. The checks of this spec are the only exception.
 
 ## Design
 
-### What a job-agent is
+### What a job is
 
-Serves intents 5 and 6.
+Serves intents 5, 6 and 26.
 
-A user-authored program under `~/.claude/agents/`. It describes a workflow for the two
-pipelines; the user owns everything inside it, the framework only runs it. The contract is
-**dual-readable** — plain bash parses the frontmatter and locates what it needs, *and* an
-LLM reading the files understands them directly. (Single-file jobs need no registration;
-multi-mode jobs are built from registered Claude Code agents — see Layouts.)
+A job is a program that the user writes. It is one job dir under `.claude/agents/` of a project.
+The user owns each file in it. The framework only runs the job. The cloud pieces of a job are a
+copy of its files in the own account of the user. The core design reads the principle "a
+job-agent the user fully owns" in this way (core → *Principle readings*).
 
----
+- A project job lives at `<repo>/.claude/agents/<job>/`.
+- A global job lives at `~/.claude/agents/<job>/`, in the `~/.claude` project. The job set of a
+  session, `disabled-jobs` and the name-clash rule are in
+  [[cc-session-scribe/docs/specs/overview|overview]] → *Project identity and job set*.
+- A user installs a job as a copy of a template (distribution → *Jobs from templates*).
 
-### The required core: the workers
+The job contract stays plain text. Bash reads the framework keys from the lead frontmatter, the
+block between the first two `---` lines. An LLM, for example the `job-author` skill, reads the same
+files with no tool.
 
-Serves intents 1, 2, 3 and 4.
+What a user writes in a job file, and whether the user publishes the file, is the business of the
+user. The framework adds no rule, no check and no warning about it, outside the checks of
+*job-verify*. The checks of *job-verify* cover only the framework keys, the cloud fields and the
+structure of the job dir.
 
-A job provides a **scribe-worker and/or a dream-worker** — **at least one** (scribe-only,
-dream-only, or both). These are the **only** things the framework spawns:
+### The job dir
 
-| worker | phase | does |
+Serves intents 5, 7 and 20.
+
+```
+<repo>/.claude/
+  agents/
+    disabled-jobs                 # optional: one global job name per line
+    <job>/
+      agent.md                    # the lead: framework keys, cloud fields,
+                                  # roster and routing prompt
+      environment.yaml            # the cloud environment of the job pair
+      memory_store.yaml           # the memory store of the job pair
+      <helper>/agent.md           # one dir for each helper, for example
+                                  # scribe/, dream/, reviewer/
+```
+
+| File | Holds |
+|---|---|
+| `agent.md` (lead) | The framework keys in the frontmatter, next to the cloud fields of the lead. The roster in `multiagent`. The routing prompt in the body |
+| `<helper>/agent.md` | The cloud fields of one helper in the frontmatter. The prompt of that helper in the body |
+| `environment.yaml` | The cloud container and its networking |
+| `memory_store.yaml` | The definition of the memory store that holds the state of the agent across sessions |
+
+Rules:
+
+1. A job is a job dir whose lead `agent.md` holds the `cc-session-scribe` key in its frontmatter.
+   The value is the job name. The framework ignores each other directory in `.claude/agents/`.
+2. A helper `agent.md` never holds the `cc-session-scribe` key.
+3. No cloud `agent.md` holds a `description` field. Claude Code registers a file in
+   `.claude/agents/` only when it has `name` and `description`. So Claude Code skips each job
+   file, also a lead with framework keys. Claude Code also ignores `disabled-jobs`, because it is
+   not a `.md` file.
+4. A job dir holds no skill. The `skills` key names each declared skill (see *Declared skills*).
+5. A job dir holds no `vault.yaml` and no credential. The export writes `vault.yaml` (see
+   *Services and the vault*).
+6. Each `agent.md`, `environment.yaml` and `memory_store.yaml` holds a project-ID placeholder in
+   its `name` and its `metadata`. The export writes the project ID of the job pair in place of the
+   placeholder. So one set of job files gives a correct name in the main repository, in each
+   worktree and in `~/.claude`. The name form and the export steps are in
+   [[cc-session-scribe/docs/specs/overview|overview]] → *Cloud pieces* and *Apply gate*.
+7. The framework never passes a directory to `ant apply`, because `.claude/agents/` also holds
+   the own agents of the user. It names each exported job file.
+
+### The two entry points and the lead
+
+Serves intents 1, 19 and 25.
+
+The framework knows only two entry points. Each is one message kind that the framework sends to
+the lead of a job:
+
+- **A scribe message**, when the `scribe-cadence` of the job is due
+  ([[cc-session-scribe/docs/specs/scribe|scribe]]).
+- **A dream message**, on the `dream-schedule` of the job
+  ([[cc-session-scribe/docs/specs/dream|dream]]).
+
+The lead frontmatter declares which pipelines the job takes part in:
+
+- A job takes part in the scribe pipeline unless its lead sets `scribe-cadence: off`. With no
+  `scribe-cadence` key, the cadence is `5msg`.
+- A job takes part in the dream pipeline only when its lead declares `dream-schedule`.
+- A dream-only job sets `scribe-cadence: off` and declares `dream-schedule`.
+- A lead with `scribe-cadence: off` and no `dream-schedule` fails `job-verify`.
+
+The framework sends no other message kind. The plugin command starts one of the same two kinds early
+([[cc-session-scribe/docs/specs/overview|overview]] → *Plugin command*).
+
+**The lead** routes each message to the helpers that its prompt names. The job sets the roster: which
+helpers exist, their names, their models and their prompts. The framework knows no helper name.
+For each phase, the lead prompt holds:
+
+- The helpers that the phase calls, and the order of the calls.
+- What passes from one helper to the next.
+- The task, the mount paths and the output paths of each task. A helper sees none of the
+  conversation of the lead, so each task gives them.
+
+The lead sends each follow-up task to the helper thread of the earlier turns. Only one level of
+delegation exists, so each chain goes through the lead. A job can check a condition before it
+calls a helper, for example empty pending notes before a dream. Such a check is prompt text of the
+lead. It is not a framework mechanism.
+
+**The roster** is the `multiagent` block of the lead. This example is the roster of
+insight-observer:
+
+```yaml
+multiagent:
+  type: multiagent_20261001
+  subagents:
+    type: enabled
+    predefined_agents:              # relative paths, ant 1.40.0 or later
+      - ./scribe/agent.md
+      - ./dream/agent.md
+      - ./reviewer/agent.md
+    inline_agents: {type: disabled} # only the listed helpers
+  workflows: {type: disabled}       # cost: a workflow run starts many agents
+```
+
+A roster holds at most 20 helpers. A helper `agent.md` never holds `multiagent`, because the create
+of a roster agent with its own `multiagent` block fails. A lead that enables `workflows` or
+`inline_agents` makes an opt-in that `job-verify` flags. The Managed Agents docs define the
+block: [Multi-agent](https://platform.claude.com/docs/en/managed-agents/multiagent-orchestration.md).
+
+### Cloud fields
+
+Serves intents 20, 21 and 25.
+
+The lead `agent.md` and each helper `agent.md` are Managed Agents agent files. The frontmatter
+holds the agent config, and the Markdown body is the system prompt. The format is in the
+[`ant apply` docs](https://platform.claude.com/docs/en/cli-sdks-libraries/cli/apply.md) and the
+[agent setup docs](https://platform.claude.com/docs/en/managed-agents/agent-setup.md).
+
+| File | Frontmatter in the job dir | Frontmatter after the export |
 |---|---|---|
-| **scribe-worker** | scribe | observe the transcript → write a file |
-| **dream-worker** | dream | analyze the scribe files → act |
+| Lead `agent.md` | The framework keys, plus `name`, `model`, `tools`, `metadata` and `multiagent` | `name`, `model`, `tools`, `metadata` and `multiagent` |
+| Helper `agent.md` | `name`, `model`, `tools` and `metadata` | The same fields, plus the `skills` field and the MCP servers that the export writes |
 
-That is the entire required contract: whichever phase(s) the job participates in, it
-provides that worker. Everything else a job might do is optional — see *Beyond the
-minimum*.
+- No cloud `agent.md` holds `description`.
+- No helper `agent.md` holds `multiagent`, `skills` or a framework key.
+- `model` is a cloud field of each agent. It is not a framework key. Each role uses the model that
+  the job sets for it.
 
-**Completion sentinel (hard obligation — the signal the framework waits on).** A worker MUST end
-its turn with a final line carrying its phase's **completion sentinel**, **bare (no nonce)** —
-`SCRIBE_RESULT: wrote|noop` for the scribe phase, `DREAM_RESULT: wrote|noop` for the dream phase —
-and it MUST be the worker's **LAST line**. This sentinel **IS completion**: the framework drives a
-turn by running the worker **headless** (`claude -p`, see *Spawn mechanism*) with the dispatch as
-the positional prompt, then reading the worker's **final message** from the final `type:result`
-event of `--output-format stream-json` (`.result`) — the sentinel is the **last line of `.result`**. Completion is **process exit 0 AND
-`.is_error == false` AND the sentinel present**. There is no other completion signal — the framework
-reads this control-plane line from the **stdout of a process it owns**, so it is dispatch
-**protocol**, not the job's output files, and does not touch output-opacity (the framework still
-never reads what a job wrote). A **non-zero exit, a watchdog cancel (`hang`/`over-budget`), or a missing sentinel** means the turn
-did not complete → the framework applies **class-gated retry** (see scribe → *Class-gated retry*) →
-if it still does not complete, the turn is **ABORTED** and the relevant progress state is **NOT advanced**.
-
-> **No nonce.** The headless transport reads the stdout of a process the framework owns — there
-> is **no shared pane and no echo surface** — so the shared-pane false-match class (the pasted diff
-> echoing a literal `SCRIBE_RESULT` token, a stale prior-turn pane line, mid-turn narration) does
-> not arise, and the sentinel carries **no nonce**. The sentinel is the **bare** token.
-
-- **Scribe** (`SCRIBE_RESULT: wrote|noop`): a non-zero exit / watchdog cancel / absent sentinel is
-  SUSPECT → class-gated retry → ABORTED leaves the **units registry untouched** (so that observation's
-  dream never fires).
-- **Dream** (`DREAM_RESULT: wrote|noop`): a dream-worker **MUST** emit it, because it now **gates the
-  dream watermark** — the watermark advances **only** when `DREAM_RESULT: wrote|noop` is detected
-  (success). A non-zero exit / timeout / absent sentinel → ABORTED → the watermark is **NOT
-  advanced**, so the dream is treated as not-completed and is **re-dispatched next cycle**. (This
-  makes advance-only-on-success and crash-safety strict: a crashed worker can no longer
-  false-advance.)
-
-See [[cc-session-scribe/docs/specs/dream|dream]] for the watermark-gating mechanism and
-[[cc-session-scribe/docs/specs/scribe|scribe]] for the SUSPECT/retry/ABORT detail.
-
-### Layouts — how workers are packaged
-
-Serves intents 5, 7 and 19.
-
-**Single mode** — `~/.claude/agents/<job>.md`. The whole file *is* the job, covering
-whichever phase(s) it participates in (one or both). The framework spawns this same file
-for each phase it defines, signaling which one is running. Best for simple jobs.
+**Tools.** The `tools` field holds the agent toolset `agent_toolset_20260401`. A job sets its
+permission policy in `default_config`, and turns the web tools `web_search` and `web_fetch` on or
+off in `configs`. The templates use `always_allow` with both web tools off:
 
 ```yaml
----
-name: daily-journal               # registered agent name (= the job name); how `--agent` spawns it
-description: <one line — when to use this agent>
-model: sonnet                     # native field; optional, default sonnet
-cc-session-scribe: daily-journal  # identification tag; value = the job name (matches `name`)
-dream-schedule: "6h"
----
-# the workflow: how this job observes in the scribe phase and acts in the dream phase.
-# structure it however you like — the framework just signals which phase is running.
+tools:
+  - type: agent_toolset_20260401
+    default_config: {permission_policy: {type: always_allow}}
+    configs:
+      - {name: web_search, enabled: false}
+      - {name: web_fetch, enabled: false}
 ```
 
-A single-mode file **is a registered Claude Code agent**, so it needs `name` + `description`;
-its `name` equals the job name and matches the `cc-session-scribe` value.
+A job that turns a web tool on makes an opt-in that `job-verify` flags. The policy types are in the
+[permission policy docs](https://platform.claude.com/docs/en/managed-agents/permission-policies.md).
 
-**Multi-agent mode** — `~/.claude/agents/<job>/`. A complex job is a folder of **registered
-Claude Code agents sharing a name prefix (the namespace)**, plus a **`main.md` manifest**
-that declares the namespace and is **where bash finds the job's frontmatter**.
+**`environment.yaml`** sets the cloud container of the job pair. The templates use
+`config: {type: cloud, networking: {type: limited}}` with no `allowed_hosts`. An `allowed_hosts`
+entry in the job file, and a networking mode other than `limited`, are opt-ins that `job-verify`
+flags. The export adds the hosts of each service (see *Services and the vault*). The fields are in
+the [environment docs](https://platform.claude.com/docs/en/managed-agents/environments.md).
 
-- `main.md` declares the job + namespace: `cc-session-scribe: <name>`.
-- Each related agent is a real Claude Code agent whose `name` is `<name>--<type>` — the
-  entry worker(s) `<name>--scribe` and/or `<name>--dream`, plus any helpers like
-  `<name>--reviewer` or `<name>--dream-reviewer`. The separator is a **double hyphen `--`**:
-  agent names are **lowercase + hyphens only** (colons forbidden), and `--` stays within
-  that charset while splitting cleanly even when the job name *or* the type is multi-word
-  (and it avoids prefix-collision between jobs whose names share a prefix).
+**`memory_store.yaml`** defines the memory store of the job pair (see *The memory store*).
 
-```yaml
-# main.md  (manifest — NOT itself an agent; has no name/description)
----
-cc-session-scribe: insight-observer     # identification + the namespace
-dream-schedule: "08:00, 20:00"
----
-# <Job name>
-Brief: …
-## Workflow
-…how scribe-worker and dream-worker run; which helper agents the dream-worker uses…
-```
+### The memory store
 
-```yaml
-# dream.md  (a role file — `dirs` lives with the agent that needs it)
----
-name: insight-observer--dream
-description: <one line>
-dirs: ["~/.claude/**"]   # extra dir beyond the defaults; unioned across the job; sensitive → job-verify flags it
----
-```
+Serves intent 5.
 
-```
-insight-observer/
-  main.md        # manifest: job frontmatter + brief + workflow   ← bash reads job keys here
-  scribe.md      # name: insight-observer--scribe    (entry; scribe phase)
-  dream.md       # name: insight-observer--dream     (entry; dream phase; carries dirs)
-  reviewer.md    # name: insight-observer--reviewer  (helper; the dream-worker spawns it)
-```
+The memory store holds the state that the agent keeps across sessions. Each new session of the job
+pair attaches the same store, so the state survives a rotation. The agent reads and writes the
+mount `/mnt/memory/<store>/` with its ordinary file tools.
 
-Each related agent is a **pure Claude Code agent** — native `name` / `description` /
-`tools` / `model`, plus optionally **`dirs`** (the one framework key a role file may carry,
-unioned across the job). Extra keys are tolerated by the loader (VM-confirmed), so the agent
-stays fully valid, registered, and **manually spawnable** (`@insight-observer--reviewer`, or
-`claude --agent …`). Per-worker **`model` lives in that worker's own file** (native field;
-defaults to `sonnet` via the framework's spawn).
+The state in the store is the own state of the job:
 
-**Why namespaced, registered agents (the LLM side).** `main.md` (provided to the worker —
-mechanism in the scribe/dream specs) tells it the **namespace**, so the worker spawns its
-job's helpers **via the Agent tool, by their `<name>--…` names**. This needs only that the
-helpers are *registered* (VM-confirmed) — it does not depend on Claude Code surfacing the
-full agent roster in context (assumed, but not relied on). bash resolves the **entry
-worker(s)** by the same convention — `<name>--scribe` and/or `<name>--dream` — and spawns
-only those; helpers are the dream-worker's to spawn.
+- The job prompts set the path and the format of each file in the store, for example the cursor of
+  the scribe helper, the pending notes, a dream summary or the time of the last dream.
+- The framework never reads, writes or names a file in the store. The rule and its principle
+  reading are in [[cc-session-scribe/docs/core|core]] → *Principle readings*.
+- A user who wants to read the notes downloads them with `ant beta:memory-stores:memories`.
 
-> **Manifest detection.** `main.md` sits in `~/.claude/agents/`
-> (scanned recursively), but having no `name`/`description` it is **silently skipped** — no
-> error, no bogus registry entry — while its sibling role agents still load. So `main.md` is
-> invisible to Claude Code's loader and serves purely as data our scripts read.
+A memory file holds at most 100 KB, so a job keeps many small notes. The limits and the API are in
+the [memory docs](https://platform.claude.com/docs/en/managed-agents/memory.md).
 
-### Identification & frontmatter
+### Framework keys
 
-Serves intents 6, 7, 8 and 9.
+Serves intents 6, 7, 8, 9 and 21.
 
-#### Identification
+The framework keys live in the frontmatter of the lead `agent.md`, next to its cloud fields. Bash
+reads only these keys. A user can add extra keys for the own use of the user. Bash ignores them.
 
-A job is marked by the **`cc-session-scribe: <name>`** key in its frontmatter — in the
-single file, or in the multi-mode `main.md`. The **value is the job's name**, and in multi
-mode it is the **namespace** the job's agents share. Related/helper files (`scribe.md`,
-`dream.md`, …) do **not** carry this key — they're identified by their namespaced `name:`
-(`<name>--<type>`) instead — so they're never mistaken for standalone jobs.
-
-Detection is **dual** — both read the *same* plain-text frontmatter:
-
-- **bash:** scanning `~/.claude/agents/`, for each `*.md` (single) or `<dir>/main.md`
-  (multi) it slices out the YAML frontmatter (the block between the first `---` pair),
-  greps for `cc-session-scribe:` — a plain line match, no YAML library needed — and reads
-  the value as the job name. Job-level keys come from that file; **`dirs` is the exception** —
-  bash also scans the job's role files (`<dir>/*.md`) and **unions** every `dirs` (see
-  Write-scope). (Other keys are parsed only for matched jobs.)
-- **LLM:** Claude Code is assumed (but not relied on) to list every registered agent (name
-  + description) in a session's context, so a worker likely sees its namespace-mates by
-  name; and any agent or skill that opens a file reads the `cc-session-scribe:` value
-  directly. No tooling; it's plain text.
-
-#### Keys — only what bash consumes
-
-A user may add **extra** keys for their own agents' use; bash ignores them.
-
-| key | required | meaning |
+| Key | Required | Meaning |
 |---|---|---|
-| `cc-session-scribe` | yes | identification — value is the **job name** (and, in multi mode, the namespace) |
-| `dream-schedule` | for the dream phase | when the dream-worker runs (grammar below) |
-| `scribe-cadence` | no | throttle the scribe-worker (grammar below; **default `5msg`**) |
-| `scope` | no | the **dream fan-out grain**. Default (omitted) = **per-project**, derived automatically (bash already routes scribe by project). Set **`global`** for **one cross-project dream run** (aggregate all projects — e.g. to update global config). `scope` **never changes scribe keying** — there is always exactly one worker per session × job. At **scribe** time it *does* select the store-subtree grant (`<store>/_global` for `scope: global` vs `<store>/<project>`); at **dream** time it selects the fan-out grain. See Write-scope |
-| `allow-bash` | no | opt the job **out** of the `Bash` clamp (default `false`). `true` lifts the clamp for the **whole job** (both phases; runs `bypassPermissions`); `dream` lifts it for the **dream spawn only** (the scribe worker stays `acceptEdits` + Bash-clamped). No `scribe` value. See Safety |
-| `dirs` | **optional** | **extra** write dirs *beyond the defaults* (the granted `<store>/<project>` subtree — or `<store>/_global` for a global job — plus the `<project-root>` for per-project jobs, which need no declaration). Declared in **each agent file that needs them** and **unioned** across the job; use a `<project>` placeholder for per-project paths. See Write-scope |
+| `cc-session-scribe` | yes | Identification. The value is the job name |
+| `scribe-cadence` | no | The scribe trigger (grammar below). The default is `5msg`. `off` takes the job out of the scribe pipeline |
+| `dream-schedule` | for the dream pipeline | The dream schedule (grammar below) |
+| `worktrees` | no | `merge` (default) or `separate`. It sets the project root of the job ([[cc-session-scribe/docs/specs/overview\|overview]] → *Project identity and job set*) |
+| `sync` | no | Extra local paths to upload, for example `["~/.claude"]`. Each path is an opt-in that `job-verify` flags ([[cc-session-scribe/docs/specs/scribe\|scribe]] → *Sync in*) |
+| `write-back` | no | A list of `{from, to, method}` entries. `method` is `copy` or `git`. A `git` entry also holds `ref`, and can hold `allow: [merge]`, the permission for a merge in the local repository ([[cc-session-scribe/docs/specs/dream\|dream]] → *Write-back*) |
+| `skills` | no | The declared skills, by name, and the helpers that get each one (see *Declared skills*) |
+| `services` | no | The third-party services: name, optional MCP server, credential kind and name, hosts (see *Services and the vault*) |
+| `compact-after-dream` | no | `true` compacts the dream helper thread after each dream, when a client can trigger the native compaction (dream → *Compaction*) |
+| `compact-at` | no | The context fill that causes a native compaction, for example `50%` (dream → *Compaction*) |
+| `session-budget-usd` | no | The budget of each job session. Default 20 |
+| `monthly-budget-usd` | no | The monthly budget of the job pair. No default |
+| `template` | no | The source template and its version, for example `daily-journal@v3`. The install writes it (distribution → *Jobs from templates*) |
+| `deny` | no | Extra deny-list patterns. A job can add a pattern. It can never remove one (scribe → *Upload safety: the deny list and the redaction*) |
 
-- **No `workers` key.** The entry worker(s) are found by the `<name>--scribe` /
-  `<name>--dream` naming convention; the full agent set + how they coordinate is described
-  in `main.md`'s **workflow prose** (read by the worker, not bash).
-- **No `model` key here.** `model` is each worker agent's own **native Claude Code field**
-  (single mode: the file; multi mode: each role agent) — `sonnet`/`opus`/`haiku`/full-id;
-  default `sonnet` via the framework's spawn.
+The total monthly cap `monthly-cap-usd` is not a job key. It is in `~/.cc-session-scribe/config`.
+The three budget layers are in overview → *Budgets and the ledger*.
+
+No key turns the redaction off. `job-verify` rejects a key that tries to.
+
+**The removal at export.** The apply exports each job file to a temporary directory before
+`ant apply` (overview → *Apply gate*). The export reads the framework keys from its copy of the
+lead. Then it removes each framework key from that copy. The cloud fields and the prompt body of
+the copy stay the same as in the job file. The job file stays unchanged. So the API never sees a
+framework key.
 
 #### `scribe-cadence` grammar
 
-How often the scribe-worker may run (**default `5msg`**). How much to spend is the
-**user's choice** — lower the threshold for more coverage, raise it (or run fewer jobs) to
-spend less; the framework ships a sane default and the knob, and does **not** police token
-spend. One of these forms:
+How often the scribe pipeline sends a scribe message. How much to spend is the choice of the user.
+A lower threshold gives more coverage, and a higher threshold spends less. With no `scribe-cadence`
+key, the value is `5msg`. One of these forms:
 
-- `<n>msg` — after `n` new transcript messages (USER turns counted since this job's last
-  scribe run). e.g. `5msg`.
-- `<n>m` / `<n>h` — at most once per that interval (minutes / hours), measured **since this
-  job's last scribe run** (not a wall-clock bucket). e.g. `30m`, `2h`.
-- `<n>msg | <interval>` — fire when **either** is reached, whichever comes first. e.g.
-  `5msg | 30m` → fires at 5 new messages *or* 30 min since the last run.
+- `<n>msg`: the count form. `n` counts transcript lines: the line count of the transcript file that
+  the hook reads. The job is due when the transcript of the Claude Code session has `n` new lines
+  since the last send that a hook started. The `Stop` hook applies it. For example `5msg`.
+- `<n>m` or `<n>h`: the time form. A schedule entry of the job pair runs a scribe send at each
+  interval of minutes or hours. For example `30m` or `2h`.
+- `<n>msg | <interval>`: the union form. Both triggers apply. The first trigger uploads the
+  changes, so the second trigger finds no change and sends nothing. For example `5msg | 30m`.
+- `off`: no scribe trigger. The job takes no part in the scribe pipeline.
 
-`|` (OR) is the only combinator; no other units or forms in v1. **Validation:** `<n>` is a
-positive integer; whitespace around `|` is optional; `job-verify` rejects malformed input
-(bash never silently coerces). The runtime
-threshold function stays **silent** (it runs on every Stop, so a WARN there would fire on every
-event for a spec-legal form — wrong place, wrong noise).
+`|` (OR) is the only combinator. No other unit or form exists. `<n>` is a positive integer. The
+whitespace around `|` is optional. `job-verify` rejects a malformed value. Bash never silently
+coerces a value. The runtime threshold function stays silent, because it runs on each `Stop` event.
+The trigger mechanism is in scribe → *Triggers and the hook*. The schedule entries are in overview
+→ *Schedule entries*.
 
 #### `dream-schedule` grammar
 
-When the dream-worker runs (required only if the job has a dream phase). Clock times are in
-the **machine's local timezone** (the host running the timer); there is **no override knob
-in v1** — see the [[cc-session-scribe/docs/specs/dream|dream]] spec, which owns this. One of
-these forms:
+When the dream pipeline sends a dream message. A schedule entry of the job pair runs each dream
+send. A clock time uses the local time zone of the host (dream → *Time zone*). One of these forms:
 
-- `<n>m` / `<n>h` / `<n>d` — every interval (minutes / hours / days). e.g. `6h`, `90m`, `1d`.
-- `HH:MM` — daily at a clock time. e.g. `08:00`.
-- `HH:MM, HH:MM, …` — multiple daily times. e.g. `08:00, 20:00`.
-- `<interval> @ HH:MM` — every interval, **anchored** to a start time and wrapping the day.
-  e.g. `6h @ 08:00` → fires at 08:00, 14:00, 20:00, 02:00.
+- `<n>m`, `<n>h` or `<n>d`: every interval of minutes, hours or days. For example `6h`, `90m` or
+  `1d`.
+- `HH:MM`: daily at a clock time. For example `08:00`.
+- `HH:MM, HH:MM, …`: more than one daily time. For example `08:00, 20:00`.
+- `<interval> @ HH:MM`: every interval, anchored to a start time and wrapped across the day. For
+  example `6h @ 08:00` runs at 08:00, 14:00, 20:00 and 02:00.
 
-No other forms in v1. **Validation:** `<n>` is a positive integer; whitespace around `,` and
-`@` is optional; `job-verify` rejects malformed input (bash never silently coerces). The two
-unit sets differ **by design**: scribe throttles by
-message-count or short interval (no day scale, no clock time); dream is schedule-oriented
-(clock times + intervals, no message trigger). (Due-check / parsing detail is in the
-[[cc-session-scribe/docs/specs/scribe|scribe]] / [[cc-session-scribe/docs/specs/dream|dream]]
-specs.)
+No other form exists. `<n>` is a positive integer. The whitespace around `,` and `@` is optional.
+`job-verify` rejects a malformed value. Bash never silently coerces a value. The two grammars
+differ by design. The scribe trigger counts transcript lines or uses a short interval, with no day
+unit and no clock time. The dream trigger is a schedule, with clock times and intervals, and no message
+count.
 
-### Output & write-scope
+### Declared skills
 
-Serves intents 10, 11, 12, 13, 14, 15, 16, 17 and 18.
+Serves intent 22.
 
-> Covers the **Output** layout (the component set + the recommended leaf-naming convention) and
-> the **Write-scope** grant (default dirs, `dirs`, and *Granting the full allowlist at spawn*) —
-> the names the other specs reference — plus the act/safety guards.
+A job declares each skill by name in the `skills` key of the lead frontmatter:
 
-- **The act is the agent's decision.** What the dream-worker does with its findings —
-  create a file, edit specific files, edit a git-tracked location — is up to the job. The
-  framework just **persists what the agent writes** (bounded by the `--add-dir` allowlist);
-  there is no framework "apply" mode. *How* an act is persisted or reviewed (any git
-  handling, review-before-live, etc.) is a scribe/dream-spec concern, not part of this
-  contract.
-- **The store + default dirs (no per-path rules).** Both **scribe-out** and **dream-out** are
-  the **contract's to build**, each composed from the **COMPONENT SET** the framework
-  hands the worker — `<store>`, `<project>`, `<project-root>`, `<date>`, `<session>`, `<job>`,
-  and `<now>` (the dispatch time `HH:MM`, **scribe-phase only** — a worker has no wall clock of
-  its own; defined in [[cc-session-scribe/docs/specs/scribe|scribe]]).
-  The framework imposes **no layout**: it never resolves, stats, or scans an output path; it
-  only grants the **scope** and hands over the components. (`<store>` is the opaque store base, default `~/.cc-session-scribe/store/`.) The **grant** the framework provides is the
-  **`<store>/<project>` subtree** (or **`<store>/_global`** for a `scope: global` job) **plus the
-  `<project-root>`** (per-project jobs only) **plus the contract's declared `dirs`** — and nothing
-  broader. The framework forms **only** the `<store>/<project>` prefix (from the `<store>` base + the
-  `<project>` label); it **never** forms the `<date>/<session>/<job>.md` output leaf (that stays the
-  contract's). Each worker is granted:
-  - **Defaults (no frontmatter):** the **`<store>/<project>` subtree** (or **`<store>/_global`** for a
-    global job) and the **`<project-root>`** (per-project) for the unit it processes — so a
-    (per-project) job writing under its store subtree *or* its own project tree needs **no `dirs`**.
-  - **`dirs` (optional):** extra locations *beyond* the defaults (e.g. the vault, `~/.claude`),
-    `<project>` resolved per project — and described (path + format) in the contract, so the
-    scribe role writes there and the dream role reads there.
-- **Location is the contract's call; the framework stays location-agnostic.** Absent any
-  instruction the worker writes under the granted `<store>/<project>` subtree (or `<store>/_global`);
-  the contract may point it at the project-root or a declared custom dir. The framework **never knows where a job wrote** —
-  it tracks dirtiness through its own **units registry** (`~/.cc-session-scribe/units`), a TSV
-  ledger keyed by `unit` (the resolved session cwd for a per-project job, or `__all__` for a
-  `scope: global` job) that records a `last_wrote_ts` whenever the scribe worker signals it
-  wrote. A `(unit, job)` is **due** when its `last_wrote_ts` exceeds the watermark's
-  `committed_through`; the framework hands the dream-worker that `committed_through` and the
-  worker windows its own output from the contract-known location. **This ledger is the sole
-  dirtiness source** — the framework **never lists, stats, or scans the store**, and a custom
-  location's *contents* are never parsed (see [[cc-session-scribe/docs/specs/overview|overview]]
-  → *Runtime state & paths*, and scribe/dream).
-- **The leaf-naming convention (contract-owned; `job-verify` advises).** The framework
-  dictates **nothing** about output location or format — it never forms or checks an output leaf
-  name. But the contract owns a **recommended layout convention** that keeps scribe and dream
-  from ingesting each other; this doc is its SSOT, and other specs reference it:
-  - a **scribe** leaf is conventionally named `<job>.md` (so the dream phase can glob/locate its
-    own job's scribe output by name);
-  - a **dream-out** leaf conventionally is **not** named `<job>.md` (**anti-self-ingest** — so a
-    dream's own output is never re-globbed as fresh scribe input on the next run);
-  - a job with a **dream phase** conventionally includes a `<date>` component (so the dream can
-    window cleanly and successive runs partition without ambiguity).
-  `job-verify` **advises** (warns) on the convention — it does **not** reject. The framework
-  requires none of it: a contract that deviates owns the coherence consequence (it can build a
-  self-ingesting job — the author's own program, the author's own risk, per the Prime directive).
-- **`dirs` is unioned across the job's files (session-wide, not per-agent).** Declare `dirs`
-  in **each agent file that needs them** (single mode: the one file); bash scans the job and
-  **unions** every `dirs` into one allowlist. Because working dirs are **session-level** and a
-  sub-agent **inherits the parent's full set** with no per-dispatch narrowing
-  (research-confirmed), the union is granted **session-wide** to the top-level worker and
-  shared by every agent it spawns — so per-agent `dirs` is **organizational (co-locate the
-  need), not isolation**.
-- **Granting the full allowlist at spawn (the allowlist).** The full allowlist — the
-  defaults (the granted `<store>/<project>` subtree, or `<store>/_global` for a global job, +
-  the unit's `<project-root>` for per-project jobs) **unioned with** the unioned `dirs` — is
-  **fully resolvable at spawn** and is granted via **`--add-dir` AT SPAWN**. The framework forms
-  **only** the `<store>/<project>` prefix (`<store>` base + `<project>` label), never the
-  `<date>/<session>/<job>.md` output leaf.
-  In-scope writes **auto-approve with no prompt** under `acceptEdits`; an **out-of-scope** write
-  raises a prompt. **Gotcha:** writes under **`~/.claude`** are protected by
-  `claude` **regardless of permission mode** — `acceptEdits` won't auto-approve them and a
-  `permissions.allow` rule **cannot** override it — so the store and any write target must live
-  **outside `~/.claude`**. The driver's **only**
-  runtime job is to **DENY any permission prompt that appears** (= a truly out-of-allowlist,
-  off-script write) so the worker doesn't stall — **no path parsing, no `/add-dir` at
-  runtime, no runtime membership logic**. Helpers a worker spawns **inherit** the session's
-  dirs (VM-confirmed); an out-of-allowlist write is never executed. `job-verify` flags
-  broad/sensitive `dirs` (e.g. `~/.claude`).
-  - *Why bash owns dir-granting (docs-confirmed):* working dirs are a **session-level**
-    property set only at the **top-level `claude` spawn** (`--add-dir`/settings); the Agent
-    tool has **no dir param**, and a dispatched sub-agent **inherits the parent's full dir
-    set** with no per-dispatch narrowing. So an in-session "main agent" can't grant a worker
-    its dirs — **bash must**, which is why `scope`/`dirs` are machine-readable frontmatter
-    (bash resolves the per-project paths and `--add-dir`s the full allowlist at spawn).
-    **Safe-write workers run `acceptEdits`** (+ the `--disallowed-tools Bash` clamp);
-    **`allow-bash` workers run `bypassPermissions`** (the declared whole-envelope grant —
-    see *No `Bash`* below). The headless spawn also sets **`ENABLE_PROMPT_CACHING_1H=1`** in the
-    worker's environment (pins the 1-hour prompt-cache TTL deterministically; never set
-    `FORCE_PROMPT_CACHING_5M` / `DISABLE_PROMPT_CACHING`) — caching detail lives in the
-    [[cc-session-scribe/docs/specs/scribe|scribe]] spec; it does not affect the permission envelope.
-    A worker's mode is inherited by any sub-agent it spawns and
-    cannot be overridden, so the framework selects the mode **per job at the top-level spawn** —
-    and, because `allow-bash` is **per-phase** (`true` = both phases; `dream` = the dream spawn
-    only), the framework makes that selection **per phase**: under `allow-bash: dream` the scribe
-    spawn stays `acceptEdits` + Bash-clamped while only the dream spawn runs `bypassPermissions`.
-- **No `Bash` — clamped at spawn (the core guard).** The framework spawns every worker
-  with `--disallowed-tools "Bash"`, which **removes `Bash` from the session regardless of
-  the agent file's own `tools:`** (VM-confirmed — a user can't re-enable it by editing the
-  file). No `Bash` → no shell, no `tmux`, no way to launch an unrestricted `claude` — the
-  one escape that matters. The **spawn tool** (written `Task`/`Agent` — the live name varies by
-  claude version) is governed by two mechanisms that don't overlap: a worker **with an explicit
-  `tools:` list** is already bounded by the **native strict allowlist** (the spawn tool is kept
-  **iff it is listed**, dropped otherwise — no framework action needed); a worker with **no
-  `tools:` list** has the spawn tool **clamped by the framework** (both names, the same way as
-  `Bash`), so a no-list worker can't dispatch a sub-agent. Either way, **only helper-orchestrating
-  workers (those that list the spawn tool) keep it.** `job-verify` is a convenience pre-check,
-  not the guard.
-  - *Opt-in (per-phase):* a job that genuinely needs a shell sets `allow-bash` in its
-    frontmatter; the spawner then skips the `Bash` clamp for the granted phase(s). Editing
-    `tools:` alone never works — only this explicit flag does (default `false`). The values:
-    - `true` — lift the clamp for the **whole job** (both phases; runs `bypassPermissions`).
-      Kept for compatibility and the user's whole-envelope risk acceptance.
-    - `dream` — lift the clamp **only on the dream spawn**; the scribe worker stays
-      `acceptEdits` + Bash-clamped. This is the **narrowest grant** for the common case (a job
-      whose dream phase needs `git`/a shell but whose scribe phase only writes notes), and per
-      the principles' test — *grant the narrowest envelope the work needs* — it is the value a
-      job should prefer over bare `true`.
-    - There is **no `scribe` value** (YAGNI — no plausible job needs a shell in scribe but not
-      dream, and a dangling half-wired value is worse than its absence; add it the day a job
-      needs it).
+```yaml
+skills:
+  - {name: asd-ste100-skill, helpers: [dream]}
+  - {name: asd-ste100-patches, helpers: [dream]}
+  - linear-workflow                # a bare name: an entry with no helpers
+```
 
-    **A granted phase is effectively unconfined** — a shell bypasses *every* structural guard,
-    not just the `Bash` one: it can run `git`/`tmux`/`claude`, **write anywhere regardless of
-    `--add-dir`** (doubly so — that spawn runs in `bypassPermissions`, which by itself ignores
-    `--add-dir`; see V5), and spawn unrestricted processes. So `allow-bash` is the user's
-    deliberate risk acceptance for the phase(s) it covers; `job-verify` flags it **loudly**.
-  - *Residual (honest limit) — accepted as out-of-threat-model:* a helper-orchestrating
-    worker keeps the spawn tool and can dispatch *any* registered agent — so if some
-    unrelated registered agent has `Bash`, that's an indirect path to a shell. The guard's
-    real job is preventing **accidental** worker misbehavior; it is not a hard sandbox
-    against a deliberately hostile job-author. **Decision:** this residual is **accepted as
-    out-of-threat-model** — all dispatchable agents are the user's own. (A session-wide
-    `permissions.deny: ["Bash"]`, which subagents inherit, could close it, but is not adopted
-    in v1.)
+- `helpers` names the helpers that get the skill. An entry with no `helpers` goes to each helper.
+  The lead gets no declared skill.
+- The lookup order is `<project-root>/.claude/skills/<name>/`, then `~/.claude/skills/<name>/`.
+  The first match wins.
+- A plugin skill is `<plugin>:<skill>`. Its source is the installed copy of the plugin in the
+  plugin cache.
+- A declared skill that resolves in no directory stops the apply of the job. The log holds the
+  missing name, and the job keeps its applied version.
 
----
+The export of the skills:
 
-### Beyond the minimum — what a user can build
+1. Copy each declared skill directory to `<src>/skills/<name>/` of the temporary directory, minus
+   the deny list. A plugin skill gets a directory name with no `:`.
+2. In each exported helper `agent.md` that gets the skill, write `skills: [../skills/<name>]`. The
+   job file stays unchanged.
+3. `ant apply` applies each skill directory that an exported agent file references.
 
-Serves intents 16 and 19.
+The apply gate hashes each declared skill from its current directory. So a skill update applies
+the job again with no edit of the job (overview → *Apply gate*). The skill format is in the
+[skills docs](https://platform.claude.com/docs/en/managed-agents/skills.md).
 
-The workers are all the framework requires; **everything past them is the user's
-imagination**, built inside the job. The framework prescribes none of it — no "reviewer"
-role, no review rounds, no consensus, no internal structure.
+### Services and the vault
 
-Because the entry workers run as **top-level sessions**, they can orchestrate helper agents
-themselves (dispatch them via the **Agent tool**, loop, gather verdicts). So a user can
-build, for example:
+Serves intents 23 and 24.
 
-- a **reviewer** that gates the dream-worker's act before it writes;
-- **multiple review rounds** until a bar is met;
-- **several reviewers voting** for consensus;
-- …many other shapes.
+A job declares each third-party service in the `services` key of the lead frontmatter:
 
-**Helpers require multi mode.** A helper is just another registered agent in the job's
-folder (`<name>--reviewer`, …); a worker spawns it with the **Agent tool, which must be in
-that worker's `tools:`** (an explicit `tools:` list is a strict allowlist — VM-confirmed).
-**Single mode is worker-only** — one file has no sibling agents to spawn, so a job that
-wants helpers uses the folder layout. An **act** itself can be anything — a report, a new
-doc, an edit, a proposal; a report is one kind of act, not a required separate output.
+```yaml
+services:
+  - name: linear
+    mcp: https://mcp.linear.app/mcp      # optional: an MCP server
+    credential: env:LINEAR_API_KEY       # the credential kind and its name
+    hosts: [api.linear.app]              # the credential goes only to these hosts
+skills: [linear-workflow]                # extra skills for the service
+```
 
-### Reference jobs (test fixtures)
+The `credential` value has one of three forms:
 
-Serves intents 5, 11 and 14.
+| Form | Vault credential |
+|---|---|
+| `env:<NAME>` | An `environment_variable` credential with `secret_name: <NAME>`. The sandbox sees an opaque placeholder. The real secret replaces it at egress, only on requests to `hosts` |
+| `mcp_oauth` | An MCP OAuth credential for the `mcp` URL. Anthropic refreshes the token |
+| `static_bearer` | An MCP bearer credential for the `mcp` URL |
 
-| job | mode | scope | what it does | exercises |
-|---|---|---|---|---|
-| **daily-journal** | single | — (auto per-project) | scribe writes per-session output under the store; dream **creates/appends** one journal **per project** into the project's **own repo** at `<project-root>/daily-journal/<date>.md` (idempotent) | per-project consolidation; create-new in the project tree — **no `dirs`**, **no `scope`** (both default) |
-| **doc-updater** | multi | — (auto per-project) | scribe logs per-session notes under the store; dream writes a **reviewable git patch** at `<store>/<project>/docs/<date>.patch` and **never** edits the project's working tree | per-project; reviewable-patch (not in-place); write **under the store** — **no `dirs`**, **no `scope`** |
-| **insight-observer** | multi | `global` | scribe per-session output; dream stages `~/.claude` changes in a **throwaway git worktree** (reviewed; user reviews via their git), using a reviewer | global grain (the one `scope: global` fixture); modify-global via a reviewed worktree; multi-agent; **the only fixture that declares `dirs`** (in `dream.md`; sensitive → `job-verify`) |
+A hosted MCP server usually needs an OAuth token, not the REST API key of the service. The
+credential types are in the [vault docs](https://platform.claude.com/docs/en/managed-agents/vaults.md)
+and the [MCP connector docs](https://platform.claude.com/docs/en/managed-agents/mcp-connector.md).
 
-Together they span the grain (auto per-project ×2, `scope: global` ×1), both layouts (single,
-multi+helper), three acts (create-in-project / reviewable-patch / reviewed-worktree-global), and
-three write locations (the project's own tree, the store, a global sensitive dir). `allow-bash`
-**is** exercised — doc-updater and insight-observer both set it (`allow-bash: dream`). Not
-exercised: single-phase jobs. (See [[cc-session-scribe/docs/specs/fixtures|fixtures]] — the SSOT
-for the fixtures' acts and locations.)
+The MCP server of each service entry goes to each helper. A service entry has no `helpers` field,
+because each helper already runs in the private sandbox of its job pair.
 
-### Resolved decisions & VM-verified facts
+The export adds the services to its copies of the job files:
 
-Serves intents 1, 2, 3, 5, 8, 11, 14, 15, 17 and 20.
+1. Write `vault.yaml` with `type: vault`, a `display_name` and a `metadata` block that name the job
+   pair. The file holds no secret. One vault serves one job pair.
+2. Add each `hosts` entry, and the host of each `mcp` URL, to the `allowed_hosts` of the exported
+   `environment.yaml`, under `limited` networking. Without the host, the session create fails.
+3. For each service with `mcp`, add the server to `mcp_servers` of each exported helper, with one
+   `mcp_toolset` whose `default_config` holds `permission_policy: {type: always_allow}`.
 
-**Claude Code facts the design relies on:**
-- **V1 — custom frontmatter keys tolerated.** A normal agent file carrying `cc-session-scribe`
-  / `dream-schedule` / `scribe-cadence` registers and dispatches with **no warning**. Job
-  metadata can live in agent-file / `main.md` frontmatter; no sidecar needed.
-- **V2 — nameless `.md` skipped cleanly.** `main.md` (no `name`/`description`) is silently
-  ignored, siblings still load, subfolders scanned recursively. `main.md` stays as the
-  manifest. (So **manifest filename resolved: `main.md`**.)
-- **V3 — `--` names work.** `<job>--<role>` registers, Task-dispatches, and `--agent`-resolves
-  with no rename/rejection.
-- **V4 — spawn-time tool clamp overrides the agent file.** `claude --agent <w> --disallowed-tools
-  "Bash"` removes `Bash` from the session at init **even when the agent's own `tools:` lists
-  it** — surgically (Read/Edit/Write remain), and the spawn tool (`Task`/`Agent`) is clampable
-  the same way. So the framework can guarantee no-`Bash` workers regardless of the user's file.
-  The **Bash clamp** uses the CLI flag `--disallowed-tools` (a prior spike found `--settings`
-  suppressed the *tool set*). The framework uses **no `--settings`**: once the store lives outside
-  `~/.claude`, in-scope writes need no allow-rule — `acceptEdits` auto-approves them natively (V5).
-- **V5 — `--add-dir` = write-scope, and it propagates.** Spawning with `--add-dir <dirs>` +
-  `acceptEdits` auto-approves in-dir writes (no prompt) and an
-  out-of-dir write raises a prompt the driver denies — so `--add-dir` **is** the write boundary;
-  an `Agent`-tool helper **inherits** the dir scope. **This boundary is an `acceptEdits` property
-  only:** under **`bypassPermissions`**, `--add-dir` does **not** bound writes, so `allow-bash` (bypass) workers
-  are **unconfined by `--add-dir`**. The **no-out-of-dir-write** block (under `acceptEdits`) holds, and **headless `claude -p`
-  never stalls** on an out-of-allowlist write — there is no interactive permission prompt to
-  hang on; the write is refused and the turn proceeds. The
-  out-of-scope write is denied on a cold mint *and* on a `--resume` turn — but **only because the
-  enforcement envelope (`--permission-mode` + `--add-dir` + clamp) is re-passed on every turn.** Those
-  flags are process-level, NOT stored in the session, so a *bare* `--resume` reverts to the no-deny
-  default and the write SUCCEEDS; re-passing the identical envelope restores the boundary while keeping
-  the cache (see [[cc-session-scribe/docs/specs/scribe|scribe]] → the re-pass-every-turn discipline).
+A host in `allowed_hosts` is also open to the sandbox and to the web tools. With `always_allow` on
+each `mcp_toolset`, a wrong decision of the agent acts on the external service, and nothing blocks
+it. Each `services` entry is an opt-in that `job-verify` flags.
 
-**Spawn mechanism — DECIDED (headless `claude -p`):**
-Entry workers launch **headless** — `claude -p "<dispatch>" --agent <worker> --output-format stream-json --verbose --include-partial-messages` (the framework reads the final `type:result` event; see scribe → *Turn liveness*).
-**Scribe** runs **warm via `--resume <worker-session-id>`** (one persistent Claude session per
-`(observed-session, job)`, resumed each turn so it receives only the new transcript delta and reuses
-the 1-hour prompt cache); the first turn mints the id with `--session-id <uuid>`. **Dream** runs
-**cold** (no `--resume` — cycles are hours apart, always past the cache TTL). Completion is **process
-exit 0 + `.is_error == false` + the bare `.result` sentinel** (see *Completion sentinel*); the turn
-is bounded by a **portable bash-watchdog timeout** (no GNU `timeout` dependency).
-Because `--agent` loads the *registered* agent, this resolves the dependent points:
-- **model:** the worker's **native `model:` applies directly** (Claude Code
-  honors it under `--agent`); set `model: sonnet` in the file for the default.
-- **single-mode identity:** a single-mode file **is a registered agent** —
-  needs `name` + `description` (+ the `cc-session-scribe` tag); spawned the same way.
-- **phase signaling:** the framework passes the phase + its payload as the **dispatch**
-  (the positional `-p` prompt — the user-turn tail, after the cached prefix), which carries the
-  **COMPONENT SET** for the worker to build its own paths — `<project>` / `project_label`, the
-  session `cwd`, `<date>`, `<session>`, and the `<store>` base — **never a framework-resolved output
-  path**. For **scribe** the payload adds the transcript diff it computed (framework owns the
-  transcript cursor) and **`now:` (`<now>`, the dispatch time `HH:MM` — scribe-phase only)**; for
-  **dream** it adds the watermark `since_epoch` (`committed_through`) — **not `<now>`** — after which
-  the **worker** windows its own output files by its own layout (see
-  [[cc-session-scribe/docs/specs/dream|dream]]). The framework never resolves an output path nor
-  parses the user-defined output format.
-- **helper spawning:** the (top-level) worker spawns helpers via the **Agent tool, which
-  MUST be listed in its `tools:`** (spike T2/T3 — an explicit `tools:` list is a strict allowlist;
-  independent of `Bash`; sub-agents work under `-p`, VM-confirmed).
-- **registration check:** `claude --agent <bad-name>` silently runs as the *default*
-  agent (no error), so bash **must confirm the agent is registered** before `--agent`.
+**Credentials.** A credential never goes into a file. The `credential` command sets it:
 
-Full sequencing/lifecycle detail (warm session-id mint/reuse/fallback, the bash-watchdog timeout,
-the byte-identical-prefix caching discipline) lands in the scribe/dream specs.
+1. The user runs `cc-session-scribe credential set <job> <service>`.
+2. The command reads the secret from the Keychain or from stdin.
+3. It runs `ant beta:vaults:credentials create` on the vault of the job pair. For an `env:` form,
+   the credential gets `hosts` as its own `allowed_hosts`.
+4. When each declared credential of the job is set, it writes the state `applied` to the `jobs`
+   row of the job, under the file lock.
+5. When `session-id` of the row is not empty, it runs the rotation step of the job pair. A new or
+   changed credential may not reach a running session, so the next send creates a new
+   session that attaches the vault (dream → *Session lifecycle and rotation*).
 
-**Single-phase jobs — RESOLVED: allowed.** A job may be scribe-only, dream-only, or both;
-it provides a worker for each phase it participates in. `job-verify` requires **at least
-one** phase. `dream-schedule` and `dirs` apply only if the job has a dream phase;
-`scribe-cadence` applies only if it has a scribe phase.
+`ant apply` manages the vault as a container only. It never reads or diffs a credential. A
+declared credential that is not set gives the state `needs-credential`, and the sender skips the
+job. The reminder of the apply gate is in overview → *Apply gate*. The session create attaches the
+vault (dream → *Session lifecycle and rotation*).
 
-(Act persistence / git-review handling is deferred to the scribe/dream specs, not a
-job-agent open question.)
+Each job pair has its own vault. So a leak of one vault reaches only one job pair. The cost: the user
+sets the same key one time for each job that uses it.
+
+### job-verify
+
+Serves intents 1, 7, 9, 20, 22, 23, 24 and 25.
+
+`job-verify` reads a job dir and reports each finding
+([[cc-session-scribe/docs/specs/distribution|distribution]] → *job-author skill*). A finding is
+one of three kinds:
+
+- **An error.** `job-verify` rejects the job.
+- **A flag.** A loud notice of an opt-in. The job can keep the opt-in.
+- **A warning.** A notice of a fact that the user must know.
+
+Errors:
+
+| Check | Rule |
+|---|---|
+| Pipelines | A lead with `scribe-cadence: off` also declares `dream-schedule` |
+| Grammar | `scribe-cadence` and `dream-schedule` follow their grammars |
+| Identification | The lead holds `cc-session-scribe`. No helper `agent.md` holds it |
+| Registration | No cloud `agent.md` holds `description` |
+| Roster | The roster holds at most 20 helpers. No helper `agent.md` holds `multiagent` |
+| Skills | Each declared skill resolves in the lookup order of *Declared skills* |
+| Deny list | No `deny` entry removes a base pattern |
+| Redaction | No key tries to turn the redaction off |
+| Services | Each `credential` has one of the three forms. A `mcp_oauth` or `static_bearer` form has an `mcp` URL. An `env:` form has at least one host |
+| Write-back | Each entry has `from`, `to` and a `method` of `copy` or `git`. A `git` entry has `ref`. Only a `git` entry holds `allow`, and its only value is `merge` |
+
+Flags, one for each opt-in that widens the safety envelope:
+
+- An `allowed_hosts` entry in `environment.yaml`.
+- A networking mode other than `limited`.
+- `web_search` or `web_fetch` on.
+- `workflows` or `inline_agents` on in the roster.
+- A `sync` path.
+- A `write-back` entry.
+- A git write-back entry with `allow: [merge]`.
+- A `services` entry.
+
+Warnings:
+
+- A directory in `.claude/agents/` that holds cloud job files, for example `environment.yaml`, but
+  no lead `agent.md` with the `cc-session-scribe` key.
+- A project job and a global job with the same name (overview → *Project identity and job set*).
+- A newer version of the source template, with its changes (distribution → *Jobs from templates*).
+
+`job-verify` gives no warning about a skill that the job does not declare. It gives no finding
+about the text that a user writes in a job file (see *What a job is*).
+
+### Reference jobs
+
+Serves intents 5 and 19.
+
+The plugin ships three reference jobs as templates: daily-journal, doc-updater and
+insight-observer. They live under `skills/job-author/examples/`, in the job dir form of this spec.
+Each template is a job copy that a user can install and edit. The roster of each template, its
+default models, its write-back and its trace through the two pipelines are in
+[[cc-session-scribe/docs/specs/fixtures|fixtures]].
 
 ## Acceptance criteria
 
-- [ ] `job-verify` rejects a job that provides neither a scribe-worker nor a dream-worker (intent 1).
-- [ ] For a multi-agent job, the framework spawns only `<name>--scribe` and `<name>--dream`, and never a helper (intent 1).
-- [ ] A worker run whose `.result` has no sentinel on its last line ends as ABORTED after class-gated retry (intents 2, 3 and 4).
-- [ ] A turn with exit 0, `.is_error == false` and the sentinel completes with no retry (intent 3).
-- [ ] After an ABORTED scribe turn, the units registry row of that unit has the same `last_wrote_ts` as before the turn (intent 4).
-- [ ] After an ABORTED dream turn, the `committed_through` of that `(unit, job)` has the same value as before the turn (intent 4).
-- [ ] The bash scan finds a job at `~/.claude/agents/<job>.md` and a job at `~/.claude/agents/<job>/main.md` (intents 5 and 7).
-- [ ] The bash scan does not find a role file `<name>--<type>.md` as a standalone job (intent 7).
-- [ ] An extra frontmatter key that a user adds changes no spawn command and no dispatch (intent 8).
+- [ ] `job-verify` rejects a lead with `scribe-cadence: off` and no `dream-schedule`. A lead with no `scribe-cadence` key and a 5-line transcript growth gets one scribe `user.message` from one `Stop` hook (intent 1).
+- [ ] A job with `scribe-cadence: off` and a `dream-schedule` gets no scribe message. Run 10 `Stop` hooks in one Claude Code session. The event list of its job session holds no scribe `user.message` (intent 1).
+- [ ] `/cc-session-scribe:run <job> review` fails, and the event list of the job session holds no new `user.message` (intent 1).
+- [ ] A dir `.claude/agents/<name>/` with an `environment.yaml` and no `agent.md` is not a job. One `Stop` hook returns no message, and `jobs` holds no row for `<name>`. `job-verify` warns about the dir (intents 5 and 7).
+- [ ] `job-verify` rejects a job whose helper `agent.md` holds the `cc-session-scribe` key (intent 7).
+- [ ] An extra frontmatter key that a user adds to the lead changes no send, no schedule entry and no write-back (intent 8).
 - [ ] `job-verify` rejects `scribe-cadence: 0msg` and `dream-schedule: "25:00"` (intent 9).
-- [ ] The dispatch of each phase holds the component set and holds no output leaf path (intent 10).
-- [ ] The spawn command of a per-project worker holds `--add-dir` for `<store>/<project>`, for the `<project-root>` and for each declared dir, and for no other dir (intent 11).
-- [ ] A dream due-check reads the units registry and the watermarks file, and reads no path under the store (intent 12).
-- [ ] `job-verify` warns, and does not reject, a contract whose dream-out leaf is `<job>.md` (intent 13).
-- [ ] A worker with no `allow-bash` has no `Bash` tool, also when its `tools:` lists `Bash` (intent 14).
-- [ ] Under `allow-bash: dream`, the scribe spawn has `--disallowed-tools Bash` and `acceptEdits`, and the dream spawn has `bypassPermissions` (intents 14 and 15).
-- [ ] A worker with no `tools:` list cannot dispatch a sub-agent (intent 16).
-- [ ] Under `acceptEdits`, a worker write outside the allowlist creates no file, and the turn ends before its watchdog limit (intent 17).
-- [ ] The default `<store>` path is outside `~/.claude` (intent 18).
-- [ ] The framework scripts hold no reviewer role, no review round and no consensus logic (intent 19).
-- [ ] For an agent name that is not registered, bash does not run `claude --agent` with that name (intent 20).
-- [ ] `job-verify` flags `allow-bash` and a broad `dirs` value such as `~/.claude` (intents 11 and 14).
+- [ ] A job whose helpers are named `observer` and `actor` runs both pipelines with no change of a framework file. The thread list of its job session shows one thread for each of the two helpers (intent 19).
+- [ ] `grep -rnE '(scribe|dream|reviewer)/agent\.md' scripts/` prints no line (intent 19).
+- [ ] `job-verify` rejects a cloud `agent.md` with a `description` field. With a job dir in place, `/agents` in Claude Code lists no agent from that job dir (intent 20).
+- [ ] The dry run of `apply <job>` gives an exported lead that holds no framework key of the key table. Its other frontmatter fields and its body are the same as in the committed lead. The committed lead still holds the framework keys (intent 21).
+- [ ] With a skill of the same name and different content in `<project-root>/.claude/skills/` and `~/.claude/skills/`, the exported `<src>/skills/<name>/SKILL.md` has the content of the project copy (intent 22).
+- [ ] A job that declares a skill name that resolves in no directory gets a `job-verify` error that names the skill. The next apply of the job stops with that name in the log. A job that declares `asd-ste100-skill` with no `asd-ste100-patches` gets no warning (intent 22).
+- [ ] Run `credential set` with a test secret. `grep -r` for the test secret prints nothing in the job dir, in the temporary export directory and in `~/.cc-session-scribe/`. The exported `vault.yaml` holds only `type`, `display_name` and `metadata` (intent 23).
+- [ ] Two jobs of one project that declare the same service get two different vault IDs in the lock file. `ant beta:sessions retrieve` of each job session shows only the vault ID of its own job pair in `vault_ids` (intent 23).
+- [ ] The exported `environment.yaml` holds each `hosts` entry and the host of the `mcp` URL in `allowed_hosts`. Each exported helper holds the MCP server and an `mcp_toolset` whose `default_config` holds `permission_policy: {type: always_allow}` (intent 23).
+- [ ] For each opt-in of intent 24, a job that holds only that opt-in gets one flag in the `job-verify` output. An unchanged copy of each template gets a flag only for its write-back entries (intent 24).
+- [ ] `job-verify` rejects a lead whose roster holds 21 helpers, and a helper `agent.md` with a `multiagent` block (intent 25).
+- [ ] A lead with an extra key that tries to turn the redaction off fails `job-verify`. A `deny` entry that removes a base pattern fails `job-verify`. These checks serve the deny-list and redaction intents of [[cc-session-scribe/docs/specs/scribe|scribe]].
+- [ ] The `job-verify` output for a job whose prompt holds a private path and a personal name holds no finding about that text (intent 26).
 
 ## Open questions
 
-- Intent 18 and *Output & write-scope* say that the store and each write target must be outside `~/.claude`. The insight-observer fixture declares `dirs: ["~/.claude/**"]` and stages its edits in a `~/.claude` worktree. Which rule holds?
-- *Reference jobs (test fixtures)* names [[cc-session-scribe/docs/specs/fixtures|fixtures]] as the SSOT for the fixtures. The fixtures spec says that the job-agent fixtures table owns the fixtures. Which spec is the SSOT?
-- *Single-phase jobs* says that `dirs` applies only to a job with a dream phase. *Output & write-scope* says that `dirs` lets the scribe role write to a declared dir. Which rule holds?
-- *Output & write-scope* says that the only runtime job of the driver is to deny each permission prompt that appears. The headless transport has no pane driver. Scribe → *Headless transport* says that no off-script prompt exists to deny at runtime. Which text is correct? Dream → *Open questions* holds the same conflict for *Spawn & drive the dream-worker*.
-- *`scribe-cadence` grammar* defines the `<n>m` / `<n>h` interval forms and the `<n>msg | <interval>` form. `ss_job_cadence_threshold` in `scripts/lib.sh` honors only the count. It reads `30m` as the default of 5 messages, and it reads `5msg | 30m` as 5 messages with no interval. A comment in `scripts/lib.sh` says that time-gating is deferred M3 work. The code has no WIP marker pair for this spec line (doc-management T2). Must the code get a WIP marker pair tracked in M3, or must the spec change?
+- Intent 8 says that bash ignores each extra key that a user adds to the lead. The export removes only the framework keys, so an extra key stays in the exported lead and goes to `ant apply`. Nobody checked whether the API accepts an unknown frontmatter key. Must the export also remove each extra key, or must `job-verify` reject an extra key?

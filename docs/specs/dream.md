@@ -9,6 +9,7 @@ type: spec
 related:
   - "[[cc-session-scribe/docs/core]]"
   - "[[cc-session-scribe/docs/principles]]"
+  - "[[cc-session-scribe/docs/specs/overview]]"
   - "[[cc-session-scribe/docs/specs/job-agent]]"
   - "[[cc-session-scribe/docs/specs/scribe]]"
 ---
@@ -19,272 +20,372 @@ related:
 
 ### Purpose
 
-This spec defines the mechanism of the dream phase. On a schedule, the framework finds the due
-jobs, gives each dream worker its window of new scribe output, and runs that worker so that it
-acts. Worker spawn and the headless drive primitive are in the scribe spec, and this spec adds
-only the scheduler, the windowing and the act.
+This spec defines the mechanism of the dream phase. On the schedule of each job pair, or on a
+request of the user, the framework sends one dream message to the job session in the cloud. The
+lead of the job decides whether the dream has work. This spec also defines the parts that both
+phases share: the collect, the write-back, the session lifecycle with its rotation, and the
+compaction. The sender and the sync in are in the scribe spec.
 
 ### Intent
 
-1. *(proposed)* The dream trigger must start a dream cycle on a schedule, and must run a missed cycle after the host wakes.
-2. *(proposed)* Two dream cycles must never run at the same time, and a crashed cycle must never block later cycles.
-3. *(proposed)* A dream job must run once for each project, or once for all projects when the job declares `scope: global`.
-4. *(proposed)* A `(unit, job)` must be due only when the units registry shows a scribe write after its watermark. The framework must never scan the store.
-5. *(proposed)* The framework must give the dream worker its scope as components and its watermark, and must never resolve or parse the output of the job.
-6. *(proposed)* A dream cycle must process only the scribe output that is new since the watermark, so that its cost does not grow with the history.
-7. *(proposed)* The watermark must advance only after a successful dream turn, so that a failed cycle never strands data.
-8. *(proposed)* A failure on one unit must never cause the reprocessing of a different unit.
-9. *(proposed)* A job that appends output in its dream phase must write idempotently over a window, so that a re-run never duplicates an entry.
-10. *(proposed)* Each dream worker must be a cold one-shot process with no resume and no persisted session ID.
-11. *(proposed)* The framework must limit the scope of a dream worker to its store subtree, its project root and its declared `dirs`. A job that declares `allow-bash` for the dream phase is the only exception.
-12. *(proposed)* The framework must end a dream turn only on exit 0, a false `.is_error` and the `DREAM_RESULT` sentinel as the last line of `.result`.
-13. *(proposed)* A dream turn that makes progress must run to its end. A stalled turn must stop after the idle timeout. Each turn must stop at the hard cap.
-14. *(proposed)* Each dream turn must end in exactly one outcome class, and the framework must write that class to the log.
-15. *(proposed)* The framework must retry a failed dream turn only as its outcome class permits, and must never repeat the transient retry of the CLI.
-16. *(proposed)* The framework must never stage, branch, commit or merge the result of a dream act. The user reviews it with their own git.
+3. *(proposed)* Each job pair must dream on its own. A global job must dream once for all projects, as a job of the `~/.claude` project.
+4. *(proposed)* The framework must keep no dream due-ness state and must send each scheduled dream.
+7. *(proposed)* A failed dream must leave the pending notes in the memory store, so that the next dream processes them.
+8. *(proposed)* A failure of one job pair must never block a different job pair or cause its reprocessing.
+9. *(proposed)* A job that appends output in its dream phase must write idempotently, so that a dream that runs again over the same notes never duplicates an entry.
+10. *(proposed)* The dream helper must run in one persistent thread of the job session, so that it keeps its understanding of the repository across dreams.
+12. *(proposed)* The framework must treat a turn as done only at `session.status_idle`, with each sent `user.message` processed. It must never read a completion line from the text of the agent.
+13. *(proposed)* A waiter that dies, or that reaches its wall-clock bound, must lose no result. The next waiter or the next scheduled trigger of the job pair must collect the results. The default bound is 30 minutes.
+14. *(proposed)* The waiter must write the raw session status, the `stop_reason` and each `session.error` event of each turn to the log.
 17. *(proposed)* Review helpers, review rounds and consensus must stay in the workflow of the job, never in the framework.
-18. *(proposed)* The dream cycle must process due jobs and their units one at a time.
 19. *(proposed)* A clock time in `dream-schedule` must use the local time zone of the host.
+20. The write-back must do only what the job declares in `write-back`, and the job contract must decide where a merge happens. The framework must merge in the local repository only for a git entry that grants `allow: [merge]`. With no `allow`, it must only create or fast-forward the declared ref. It must never force a ref.
+21. *(proposed)* A rotation must lose no output and no cost of the old session. The rotation step must wait for the current turn of the old session, collect that session one time, and only then clear `session-id`.
+22. *(proposed)* Each job pair must have one always-on job session, which its scribe messages and its dream messages share.
+23. *(proposed)* The framework must never start a new thread from a summary. It must only trigger the native compaction of a thread, as `compact-after-dream` and `compact-at` declare.
+24. The framework must catch each write-back error, for each method. On an error, it must undo its partial action, write nothing partial, write the error to the log and report it to the user. It must leave the result not written back, so that the next collect tries again. It must never guess a target and never invent a ref name.
 
 ## Design
 
 ### Summary
 
-Serves intents 1, 5, 10 and 12.
+Serves intents 4, 12 and 22.
 
-This doc specifies the **dream-phase mechanism**. Contract in
-[[cc-session-scribe/docs/specs/job-agent|job-agent]]; flow in
-[[cc-session-scribe/docs/core|core]]; the governing principles in
-[[cc-session-scribe/docs/principles|the principles]]. Worker spawning **and the
-headless drive primitive** (`ss_run_worker`) are shared with — and defined in —
-[[cc-session-scribe/docs/specs/scribe|scribe]] (dream waits for the bare `DREAM_RESULT: wrote|noop`
-where scribe waits for `SCRIBE_RESULT: wrote|noop`); this doc adds only the scheduler, windowing,
-and act handling.
+The dream flow is `schedule entry or on-demand command → sender → dream message → lead → dream
+chain → waiter → collect → write-back`. The sender, the upload and the sync input are in
+[[cc-session-scribe/docs/specs/scribe|scribe]] → *The sender* and *Sync in*. The terms "job pair",
+"job session", "sender", "waiter" and "manifest" have the meaning of the term table of
+[[cc-session-scribe/docs/specs/scribe|scribe]] → *Summary*.
 
-`scheduled wake → due-check → window → headless dream-worker → act`. On a schedule, a
-bash dispatcher finds due jobs, windows the new scribe output, and drives a **cold headless**
-`claude -p --agent <job>` dream-worker that acts on it — via the same `ss_run_worker` primitive
-scribe uses (defined in [[cc-session-scribe/docs/specs/scribe|scribe]]).
+Two more terms:
 
-### Scheduler / dispatcher
+| Term | Meaning |
+|---|---|
+| collect | Read the cost, download the new or changed outputs and run the write-back |
+| write-back | The copy of a cloud output to a local path or a git ref that the job declares |
 
-Serves intents 1, 2, 3, 4, 8 and 18.
+### The dream turn
 
-- **`dream-trigger.sh` is the platform-agnostic cycle entry point** (due-check → window →
-  spawn → watermark). On macOS **production**, a launchd **`StartInterval`** tick (fires on
-  wake, so a missed slot catches up) invokes it. On **Linux / the test VM**, invoke
-  `dream-trigger.sh` **directly** — that is the "forced cycle". A cross-platform installer
-  (launchd on Mac / systemd-timer or cron on Linux) is **deferred to M3 / distribution**.
-- **Global lock:** an `mkdir` lock at `$SS_STATE_DIR/dream.lockdir` guards the whole cycle — if a
-  prior (possibly long) cycle is still running, the tick **skips** (no overlapping cycles, no
-  colliding workers). The lock holder records its PID inside the lockdir; a contender **reclaims
-  only if that PID is dead** (`kill -0` fails), with `SS_LOCK_REAP_SECS` (generous, e.g. `3600`) as
-  a reboot / PID-reuse age ceiling. `recycle.sh` does **not** sweep this global lock — it lives one
-  level above the swept `$SS_STATE_DIR/locks` dir.
-- **Due-check + unit:** by default a dream worker runs **per project** — derived
-  automatically, since bash already routed every scribe write by project (no `scope` needed).
-  A **`scope: global`** job instead runs **once across all projects**. The unit is therefore
-  the **project** (default) or **all projects** (`global`). A `(unit, job)` is **due** when the
-  unit has new scribe output past its watermark. (The scheduled trigger runs **cold** — no
-  session/cwd/routing context — so it reads the **units registry** (`ss_units_dirty`): the due
-  candidates are the `(unit, job)` rows whose `last_wrote_ts` exceeds that `(unit, job)`'s
-  `committed_through`. A `scope: global` job folds all its dirtiness to one `__all__` unit. This
-  is the **sole** dirtiness source — **no store scan**: the framework never lists or stats the
-  store.) Sequential for now (no concurrency knob; deferred). (A manual force-run
-  command is deferred — dream runs only on its schedule for now.)
-- **State** (`~/.cc-session-scribe/watermarks`, TSV): one line per **`(unit, job)`** — one per
-  project (default), or a single line for a `global` job — `committed_through` (epoch-seconds
-  watermark) + `last_run` (ISO) + `status` (`idle`/`running`). Per-project lines advance **independently** (a crash
-  on one project doesn't reprocess others). Atomic line rewrites under `mkdir` locks. The
-  `status` field is **advisory / observational only** — the global lock serializes cycles, so
-  `status` self-heals on the next run (a crash leaving a stale `running` does not block).
+Serves intents 3, 4 and 7.
 
-### Windowing & watermark
+The trigger is the schedule entry of `dream-schedule`, or the on-demand command (see *On-demand
+dream*). The schedule entries are in [[cc-session-scribe/docs/specs/overview|overview]] → *Schedule entries*.
 
-Serves intents 5, 6, 7 and 9.
+1. The sender takes the sender lock of the job pair and runs the housekeeping (scribe → *The
+   sender*).
+2. The sender collects the earlier results of the job pair (see *Collect*).
+3. The sender runs the checks of step 2 of scribe → *The sender*.
+4. The sender uploads the changes (scribe → *Sync in*).
+5. The sender sends one dream `user.message`. The header holds the phase `dream`, the date and the
+   time, as the scribe header does. The header of an on-demand dream also holds the trigger
+   `on-demand` and the optional note.
+6. The sender forks a waiter, with the session ID of the send as an argument.
+7. The lead checks whether the pending notes in the memory store are empty, as its prompt says.
+   What the lead of each template does with empty notes is in
+   [[cc-session-scribe/docs/specs/fixtures|fixtures]].
+8. Otherwise the lead runs the dream chain of its prompt. The dream helper processes each pending
+   note, then removes or marks it in the store. It writes each result that must land locally under
+   `/mnt/session/outputs/`.
+9. The waiter collects and runs the write-back.
 
-- The framework hands the dream-worker its scope as **components**, not a resolved output
-  path: the granted `dirs` (the contract's declared read/write dirs) **unioned with the
-  project-root taken from the units registry `cwd`** for a per-project unit (none for a
-  `global` job) — **and that unit's `committed_through` watermark** (the `since_epoch`, last-success
-  time). The **worker** then **Globs its own scribe output** by the conventional `<job>.md` leaf its
-  contract uses — the recommended scribe-leaf convention (anti-self-ingest: a dream-out leaf is
-  conventionally *not* named `<job>.md`, so the glob does not re-consume the dream's own prior output),
-  described in [[cc-session-scribe/docs/specs/job-agent|job-agent]] (the framework requires none of
-  this — a contract that deviates owns the coherence consequence) — from the store, or from the
-  project / a declared `dirs` location if the contract wrote there — in whatever layout the scribe
-  workflow wrote (daily/hourly/append), and windows it by `since_epoch`, processing what's **new
-  since the watermark**. The framework **never parses** the user-defined output format, **never
-  scans the store**, and is fully location-agnostic; windowing is the worker's job (given the
-  watermark + the contract). **Window strictly:** read only what is new at/after `since_epoch` —
-  do **not** re-scan the whole accumulated history each cycle; re-reading everything makes the
-  per-run cost grow without bound and can exceed `SS_DREAM_TURN_TIMEOUT` on a busy unit.
-- **`committed_through` advances ONLY on success** — i.e. only when the worker's bare
-  `DREAM_RESULT: wrote|noop` sentinel is detected (process exit 0 + `.is_error == false` + the
-  sentinel as the last line of `.result`; see *The act*) — to the
-  **frontier** — the max
-  `last_wrote_ts` consumed from the units registry this cycle — which **clears the unit's
-  dirtiness** (`last_wrote_ts` no longer exceeds `committed_through`, so the unit is no longer
-  due). It is a **dispatch-epoch clock** (framework-tracked). A crashed/interrupted cycle leaves
-  it unchanged, so the unit stays dirty and the same window is re-processed next cycle — no data
-  is stranded. (This is why the watermark is separate from `last_run`/`status`.)
-- **Idempotency:** because a crash re-processes, an append-style job (e.g.
-  daily-journal) must make its writes idempotent over a window — key entries by their
-  source ISO-timestamp so a re-run overwrites rather than duplicates. (The `job-author`
-  skill documents this.)
+The framework keeps no due-ness state: no units ledger, no watermark and no time of the last dream.
+A job that needs the time of its last dream keeps it in its own memory store state. The pending
+notes, their paths and their format are the own state of the agent, and the job prompts set them.
 
-### Spawn & drive the dream-worker
+A failed dream leaves the pending notes in the store. The next trigger processes them. A dream that
+runs again can see a note that a failed dream already used, so an append-style job keys each entry,
+for example by the ISO timestamp of its source, and a new run overwrites the entry. This serves
+intent 9.
 
-Serves intents 10, 11, 12, 13 and 17.
+A global job is a job of the `~/.claude` project. All projects share its cloud pieces, its schedule
+entries and its job session. Its results and its state belong to the `~/.claude` project.
 
-- Per due `(unit, job)`: spawn the dream worker as a **cold headless `claude -p --agent <job>`**
-  (no `--resume` — dream cycles are hours apart, always past the 1-hour cache TTL, so there is
-  nothing to reuse), `--disallowed-tools "Bash"`, the marker env,
-  `--output-format stream-json --verbose --include-partial-messages` — all per
-  the job-agent spawn mechanism — passing the **dream dispatch** (the header — **no nonce** — plus the
-  watermark) as the **positional `-p` prompt**, and **driving the turn with the shared
-  `ss_run_worker` primitive** (defined in [[cc-session-scribe/docs/specs/scribe|scribe]]): run the
-  worker, capture its stream, and read the **bare** `DREAM_RESULT: wrote|noop` completion
-  sentinel as the **last line of `.result`** (the worker's final message, from the final `type:result`
-  event of `--output-format stream-json --verbose --include-partial-messages`), bounded by an **IDLE
-  watchdog** (cancel on no-progress > `SS_DREAM_IDLE_TIMEOUT`) **and a HARD CAP**
-  (`SS_DREAM_TURN_TIMEOUT`, demoted to the absolute ceiling) — a portable bash-watchdog with no GNU
-  `timeout` dependency. The **progress signal** is the stream: any token-level delta is progress, and
-  an `api_retry` / `rate_limit_event` event counts as **alive** (the CLI is handling a transient
-  error). A slow-but-working dream act (e.g. a long sub-agent gap) therefore runs to completion; only a
-  stalled turn is killed. Completion is **process exit 0 AND `.is_error == false` AND the sentinel
-  present** — there is no shared pane, no start-gate, no pane-quiescence phase, and no nonce (the
-  headless transport reads the stdout of a process the framework owns, so the entire shared-pane
-  false-match class disappears). The enforcement-envelope re-pass (3ST-8 Gate-2) is **UNCHANGED** and
-  `--include-partial-messages` joins the **CONSTANT** flag set (byte-identical-prefix cache discipline;
-  see [[cc-session-scribe/docs/specs/scribe|scribe]] → *Caching*). Any
-  off-script permission prompt is denied by the worker's own `--permission-mode` /
-  `--disallowed-tools` envelope, not a pane driver. The worker is spawned with **`--add-dir` over the full
-  allowlist AT SPAWN**, and NOTHING broader — the **`<store>/<project>` subtree** (formed from
-  the `<store>` base + the `<project>` component; or **`<store>/_global`** for a `scope: global`
-  job) **unioned with the project-root taken from the units registry `cwd`** (so e.g.
-  daily-journal's dream writes `<project-root>/daily-journal/<date>.md` into the project's own repo;
-  a `global` job gets no single project dir) **unioned with the contract's declared `dirs:`**
-  (`<project>` resolved to *this* project). The
-  store subtree is essential: the dream worker **reads** its scribe output under
-  `<store>/<project>/...` and writes store-bound dream-out there, so without it the worker
-  cannot reach its own I/O. Granting the `<store>/<project>` prefix is principle-compliant — a
-  scope formed from components the framework already knows (store base + project label), never
-  the `<date>/<session>/<job>.md` leaf, and tighter than granting the whole `<store>` root (no
-  cross-project reach). The granted scope is **components** the framework hands over
-  (store subtree + project-root + declared `dirs`), never a framework-resolved output path.
-  Safe-write workers run `acceptEdits` so in-scope
-  writes don't prompt (the store lives **outside `~/.claude`**, which `claude` write-protects
-  regardless of mode); an **`allow-bash` dream spawn (e.g. doc-updater, insight-observer) runs
-  `bypassPermissions`** and is unconfined by `--add-dir` (under `allow-bash: dream` their scribe
-  worker stays `acceptEdits` + Bash-clamped). For `acceptEdits` workers the driver's
-  only runtime job is to **deny** any permission prompt that appears (a truly out-of-allowlist,
-  off-script write) so the worker doesn't stall — see Write-scope in
-  [[cc-session-scribe/docs/specs/job-agent|job-agent]].
-- **Cold, fresh per dispatch:** every dream worker is a **one-shot headless process** that exits
-  when its turn ends — there is no persisted worker session-id and no `--resume` (unlike scribe,
-  which resumes a warm session per `(observed-session, job)`). Dream cycles are hours apart, always
-  past the 1-hour cache TTL, so there is nothing to reuse anyway.
-- **Helpers are the worker's own workflow.** A reviewer / review rounds / consensus are the
-  *job's* design, orchestrated by the (top-level) dream-worker via the `Agent` tool — not
-  framework machinery. See job-agent → *Beyond the minimum*.
+### On-demand dream
 
-### The act
+Serves intent 4.
 
-Serves intents 7, 12, 13, 14, 15 and 16.
+`/cc-session-scribe:run <job> dream [note]` runs the sender of *The dream turn* at once. The
+command, its note field and its checks are in
+[[cc-session-scribe/docs/specs/overview|overview]] → *Plugin command*.
 
-- The worker analyzes the window and acts per its dream workflow (analyze → act) — write a
-  report, edit specific docs, edit `~/.claude`, propose a change — **within its `--add-dir`
-  scope**. A report is one kind of act, not a required output. (What an act *is* — and any
-  git review — is the job's decision; contract in job-agent.)
-- **No framework git/merge.** If the act edits a git-tracked tree (e.g. `~/.claude`), the
-  worker just writes the files; the user reviews them with their own git (`git diff` →
-  commit/revert), post-hoc. The framework does not stage, branch, or merge.
-- **Success** = the framework reads the bare `DREAM_RESULT: wrote|noop` sentinel from the worker's
-  `.result` (process exit 0 + `.is_error == false`) before the **IDLE watchdog** or the **HARD CAP**
-  fires. The hard cap is `SS_DREAM_TURN_TIMEOUT` (default `900`s, env-tunable; **demoted** to the
-  absolute ceiling) and the idle window is `SS_DREAM_IDLE_TIMEOUT`; a dream act over a *windowed*
-  batch is bounded, but a busy unit's batch can still be large (and a sub-agent gap can be silent for
-  a while), so the dream budgets are more generous than scribe's. On success → advance
-  `committed_through` and record `status`/`last_run`.
-- **Outcome classification (`class=`):** every dream turn ends in exactly one **outcome class** —
-  `success | genuine-error | transient-api | hang | over-budget` — logged as `class=<…>` with a
-  secondary `reason=<…>`. `success` = clean exit + `.is_error == false` + the bare sentinel;
-  `hang` = the idle watchdog fired (no progress past the idle timeout); `over-budget` = the hard cap
-  fired (progress never stopped, but the turn never finished within the ceiling); `transient-api` =
-  a `result` error after `api_retry` activity, **or** a watchdog cancel (idle or hard-cap) that fired
-  **while the CLI was actively retrying a transient error** (a fresh `api_retry` event
-  within the idle window; a `rate_limit_event` is normal status — it counts as *alive* but is NOT a retry signal) — the hard cap itself is unchanged; only the *class* of the cancel differs
-  when a transient retry is in flight; `genuine-error` = a real failure (non-zero exit, `.is_error`
-  with no transient signal, or an absent sentinel on a clean exit).
-- **Class-gated retry (layered ABOVE the CLI's own internal retry):** the framework does **not**
-  duplicate the CLI's transient backoff — that is the CLI's job and an `api_retry` counts as alive.
-  Above it, the dispatcher retries by class: a **`hang`** retries with a **fresh mint**; a
-  **`transient-api`** (a cancel that fired while the CLI was actively retrying, or a transient
-  `result` error) retries **fresh, bounded** by **both** a small attempt cap (`SS_RETRY_MAX`) **and**
-  a wall-clock total-time guard (`SS_DREAM_RETRY_TOTAL`);
-  **`over-budget`** and **`genuine-error`** **abort** with no retry (dream is always cold, so
-  every retry is fresh anyway). The existing **resume-fallback-to-cold-mint** is **preserved** (it is
-  a no-op for dream, which never resumes, but the shared `ss_run_worker` primitive keeps the branch).
-  On a final miss the cycle is **ABORTED** — the watermark is left **unchanged**, the unit stays
-  dirty and is **re-dispatched next cycle** (advance-only-on-success). The watchdog cancel is a
-  framework-imposed deadline, not only an external crash.
-- **Bare `DREAM_RESULT: wrote|noop` sentinel — the primary, watermark-gating completion
-  signal:** a dream worker emits as its **last line** the bare `DREAM_RESULT: wrote|noop` token (a
-  dream-phase contract convention, symmetric to scribe's `SCRIBE_RESULT: wrote|noop`). There is
-  **no nonce** — the headless transport reads the stdout of a process the framework owns, so the
-  shared-pane false-match class the nonce defended against no longer exists. The framework reads
-  the sentinel from the worker's final message (`--output-format stream-json` → the final
-  `type:result` event's `.result`, last line) to
-  **drive the turn**, and the **watermark advances ONLY when `DREAM_RESULT: wrote|noop` is detected
-  (success)**; if it is absent / the process exits non-zero / the watchdog fires ⇒ SUSPECT ⇒
-  class-gated retry (above) ⇒ ABORT ⇒ watermark **not** advanced ⇒ unit re-dispatched next cycle.
-  This **gates** the
-  watermark. Because a crashed worker emits no sentinel (and a
-  non-zero exit is itself a failure signal), an unprocessed window can **never** false-advance the
-  watermark. The signal is only useful if the **dream worker emits it** — the convention lives in
-  [[cc-session-scribe/docs/specs/job-agent|job-agent]] and the example jobs emit it; a job that
-  omits it will always be ABORTED and never advance (so emitting it is effectively mandatory, as it
-  already is for scribe).
+What a lead does on an on-demand dream with no pending note is prompt text of the job, not a
+framework rule. The behavior of the template leads is in
+[[cc-session-scribe/docs/specs/fixtures|fixtures]].
 
-### Time zone & concurrency
+### The dream chain and the threads
 
-Serves intents 18 and 19.
+Serves intents 10 and 17.
 
-- **`dream-schedule` clock times use the machine's local TZ** (decided — no override knob in
-  v1; `08:00` means 08:00 on the host running the timer). dream.md owns this; job-agent
-  defers to it.
-- **Concurrency — sequential for now (deferred).** Dream processes due jobs, and a job's
-  per-project workers, sequentially; parallelizing is safe (separate workers, separate
-  watermarks) but deferred — turn it on only if cycle wall-time hurts.
+The dream helper runs in one persistent thread, so it keeps its understanding of the repository
+across dreams. The scribe helper and the dream helper share the container and the memory store, but
+not the conversation. A scribe message that arrives during a dream turn waits in the server queue.
+
+The roster of the lead, the order of the calls and each review step are the design of the job. The
+framework sends only the two entry points, the scribe message and the dream message. The
+insight-observer template shows one dream chain with a reviewer:
+
+1. The lead sends the dream task to the dream helper.
+2. The dream helper drafts its proposals, each with its rationale and its diff, and returns them to
+   the lead. It stages nothing yet.
+3. The lead sends each proposal to the reviewer, in the same reviewer thread. The reviewer returns
+   keep or drop.
+4. The lead sends the kept proposals and the verdicts back to the dream helper. The dream helper
+   stages only the kept proposals. When the reviewer drops each proposal, it stages nothing.
+
+### Collect
+
+Serves intents 12, 13 and 14.
+
+The waiter is bash plus `ant`. It is never a `claude` process.
+
+1. Open the event stream, then read the event list, and merge the two by event ID.
+2. On a tool call that waits for confirmation, send a deny `user.tool_confirmation`. The call of a
+   helper is cross-posted to the primary thread, and the deny names only its `tool_use_id`. The
+   templates use `always_allow`, so this step is a safety net.
+3. Wait for `session.status_idle`. Before the collect, read the event list. When a `user.message`
+   has no `processed_at`, wait again.
+4. Write the raw session status, the `stop_reason` and each `session.error` event to the log. An
+   invalid vault credential does not stop the session. It gives a `session.error` event.
+5. Collect, under the sender lock of the job pair. The waiter uses the session ID that the sender
+   passed to it, never the `session-id` of the `jobs` row.
+   1. Read the session-level `usage.list_cost` of that session, and write the cost to the ledger
+      as overview → *Budgets and the ledger* says.
+   2. List the outputs with
+      `ant beta:files list --scope-id <session ID> --beta managed-agents-2026-04-01`. Retry one or
+      two times, because the list can lag 1 to 3 seconds.
+   3. Download each file that has no `down` line with the same path, file ID and size.
+   4. Run the write-back of each downloaded file (see *Write-back*). When the write-back
+      succeeds, write one `down` line for the file. On a write-back error, write no `down` line
+      (see *Write-back errors*).
+6. After a scribe send with new uploads, run the advance check (scribe → *The advance check*).
+7. A wall-clock bound limits the waiter, by default 30 minutes. At the bound, the waiter writes the
+   raw status to the log and exits. The next trigger collects.
+
+The ledger, `last-cost`, the file locks and the budget layers are in
+[[cc-session-scribe/docs/specs/overview|overview]] → *Local state*, *Locks* and *Budgets and the ledger*. On `stop_reason: budget_reached`, the waiter
+writes it to the log, and the next send sees the budget and skips the job.
+
+The waiter takes the sender lock only for step 5. Its lock rules are in overview → *Locks*. Two
+waiters of one job pair do no harm, because each collect runs under the sender lock and depends
+only on the manifest and the session ID of that waiter.
+
+When a waiter dies, the next waiter of the job pair or the next scheduled trigger collects the
+results of the session in `session-id`, because the collect depends only on the manifest and the
+session ID. A failed download writes no `down` line, so the next collect downloads the file again.
+The platform reschedules a failed turn by itself. The session then shows
+`session.status_rescheduled`, and the waiter keeps its wait.
+
+The collect reads only the file list, the cost and the events. The output-opacity reading is in
+[[cc-session-scribe/docs/core|core]] → *Principle readings*.
+
+### Write-back
+
+Serves intents 20 and 24.
+
+The `write-back` key of the job holds a list of `{from, to, method}` entries. A job can use more
+than one method. The write-back does what the job declares, because the framework cannot know what
+the user wants:
+
+- **File copy** (`method: copy`). The agent writes under `/mnt/session/outputs/<from>/`. The waiter
+  copies each file to the declared local path `<to>`. It writes each file under a temporary name in
+  the target directory, then renames it, so that a failed copy leaves no partial file. This method
+  works for a gitignored target.
+- **Git** (`method: git`). The agent commits in its clone and writes a bundle to
+  `/mnt/session/outputs/git/<name>.bundle`. The entry declares the target repository in `to` and
+  the target ref in `ref`. The framework fixes no ref name. The waiter fetches the branch of the
+  bundle into `ref`:
+  - When `ref` does not exist, the fetch creates it as a new branch.
+  - When the fetch is a fast-forward, `ref` gets the new commits of the agent.
+  - When the fetch is not a fast-forward and the entry grants `allow: [merge]`, the waiter merges
+    the branch of the bundle into `ref` in a temporary worktree of the target repository. The merge
+    never uses the working tree of the user.
+  - When the fetch is not a fast-forward and the entry has no `allow`, the waiter does not merge.
+    This case is a write-back error (see *Write-back errors*).
+
+**Where to merge** is part of the job contract. The job chooses one of two places:
+
+- **In the cloud.** The job prompt tells the agent to merge in its clone. Then the bundle
+  fast-forwards `ref`, and the framework only moves the commits.
+- **In the local repository.** The git entry grants `allow: [merge]`. `allow` is a permission, in
+  the same way as the `permission_policy` of a tool. With no `allow`, the waiter only creates or
+  fast-forwards `ref`.
+
+A git entry with `allow: [merge]` is an opt-in that `job-verify` flags, as the Safety principle
+requires. The `job-verify` rules are in [[cc-session-scribe/docs/specs/job-agent|job-agent]].
+
+The job prompt holds the rules about a branch, a commit and a merge, in natural language. These
+rules prevent most errors. The framework catches each error that still occurs.
+
+The target of a git entry must also be in the sync input. The waiter never forces a ref.
+
+```yaml
+write-back:
+  - {from: journal, to: "<project-root>/daily-journal", method: copy}
+  - {from: git/insight.bundle, to: "~/.claude", method: git, ref: scribe/insight-observer}
+```
+
+Each template declares its own write-back. A ref in a template is a template default, not a
+framework rule:
+
+| Template | Dream write-back |
+|---|---|
+| daily-journal | copy `journal` → `<project-root>/daily-journal/` (gitignored) |
+| doc-updater | copy `docs` → a declared patch dir, for example `~/.cc-session-scribe/<project-id>/doc-updater/` (a git entry is the alternative) |
+| insight-observer | git, `ref: scribe/insight-observer` in `~/.claude`, plus copy `proposals` → a declared dir |
+
+### Write-back errors
+
+Serves intent 24.
+
+The waiter catches each error of each method. Examples:
+
+- A fetch that is not a fast-forward, for an entry with no `allow: [merge]`.
+- A merge conflict.
+- A target branch that is checked out. Git refuses a fetch into a checked-out branch.
+- A failed fetch.
+- A missing path, for example a target repository that does not exist.
+
+On an error, the waiter does these steps:
+
+1. Undo its partial action. On a merge conflict, it aborts the merge and removes the temporary
+   worktree. The target stays as it was before the write-back.
+2. Write nothing partial.
+3. Write the error to the log, and report it to the user.
+4. Write no `down` line for the file. So the next collect downloads the file again and tries the
+   write-back again.
+
+The waiter never guesses a target, never invents a ref name and never forces a ref. An error that
+the next collect cannot clear, for example a merge with no `allow`, occurs again at each collect
+until the user changes the job or the target.
+
+### Session lifecycle and rotation
+
+Serves intents 8, 21 and 22.
+
+Each job pair has one always-on job session. Its scribe messages and its dream messages go to it.
+
+1. **Create.** The sender creates the job session when `session-id` is empty.
+   - The create call names the lead agent ID and the environment ID from the lock file of the
+     project.
+   - It sets the budget from `session-budget-usd`, in cents (`"2000"` is $20.00).
+   - It attaches the memory store and the uploads, and sets the title `<project-id>/<job>`.
+   - The roster comes from the lead, so the create call needs nothing for the helpers.
+   - When the job declares a service, the create call also sets `vault_ids` to the vault of the job
+     pair. `vault_ids` attaches only at session create.
+   - The sender writes the new ID to `session-id`, under the file lock of `jobs`.
+2. **Reuse.** Each later message goes to the same session.
+3. **Rotate.** The rotation step runs under the sender lock of the job pair:
+   1. Wait for `session.status_idle` of the old session, as step 3 of *Collect* says. The wait has
+      the same wall-clock bound as the waiter, by default 30 minutes.
+   2. Collect the old session one time: read its cost and add the growth to the ledger, then list
+      and download its outputs and run their write-back (step 5 of *Collect*).
+   3. Only then clear `session-id` and `last-cost`, under the file lock of `jobs`.
+4. **Keep.** A rotated session stays in the Console. The keep rule is in overview → *Cloud
+   pieces*.
+
+The wait of step 3 ends early when the old session has no running turn and can get none: the
+session is `terminated` or archived, or it shows a `session.error` event and no running turn. The
+rotation step then collects at once.
+
+When the wait reaches the bound, the rotation step collects the outputs and the cost that exist,
+then clears `session-id` and `last-cost`. It writes to the log that outputs and cost that the old
+session writes after the clear may be missed.
+
+The next send creates a new session.
+
+**When to rotate.** Before each send, the sender retrieves the session in `session-id`. In these
+cases, the sender runs the rotation step first, then creates a new session:
+
+- The session is `terminated`.
+- The resource count of the session nears 999. Each part file counts as one resource.
+- The child thread count nears 25. The framework never archives a thread.
+
+The builder picks the margin below each limit. Two more cases run the rotation step outside a send:
+
+- An apply changes the version of the lead or of a helper (overview → *Apply gate*). A session
+  keeps its pinned versions.
+- The `credential` command adds or changes a credential of the vault. A credential change may not
+  reach a running session, so the next send creates a new session that attaches the vault
+  (job-agent → *Services and the vault*).
+
+A rotation clears `session-id`, so no later waiter or trigger lists the old session. For this
+reason the rotation step collects the old session one time before it clears `session-id`. After a
+rotation, a late waiter of the old session writes no cost, because `session-id` differs, and finds
+no new files, because the rotation step already downloaded them.
+
+The rotation step can hold the sender lock for up to the waiter bound. Why this wait causes no
+deadlock is in [[cc-session-scribe/docs/specs/overview|overview]] → *Locks*.
+
+The memory store survives a rotation, so the new session continues from the cursor and the pending
+notes of the agent with no restore step. The new session gets the files of the manifest again.
+
+Each job pair has its own agents, environment, memory store, session, manifest and budget. So a
+failure of one job pair never blocks a different job pair. The stale-lock rule is in overview →
+*Locks*.
+
+### Compaction
+
+Serves intents 10 and 23.
+
+The job sets two triggers:
+
+- `compact-after-dream: true` compacts the dream helper thread after each dream.
+- `compact-at: 50%` compacts a helper thread when its context fill reaches the threshold. The waiter
+  computes the fill from the token counts of `span.model_request_end` and the context size of the
+  model of that thread.
+
+A clean context is good to have, but the dream helper must keep its context. The dream helper keeps
+one persistent thread. The mechanism:
+
+1. When a client can compact a given thread, the waiter triggers the native compaction, as
+   `compact-after-dream` and `compact-at` declare.
+2. When no client can, the framework does nothing. Managed Agents compacts a thread by itself near
+   the maximum context.
+
+The framework never starts a new thread from a summary, because a new thread loses the context. A
+dream summary, when a job keeps one, is job-owned state.
+
+### Time zone
+
+Serves intent 19.
+
+A clock time of `dream-schedule` uses the local time zone of the host. `08:00` means 08:00 on the
+host that runs the schedule entry. The `dream-schedule` grammar is in [[cc-session-scribe/docs/specs/job-agent|job-agent]].
 
 ## Acceptance criteria
 
-- [ ] On macOS, a launchd `StartInterval` job runs `dream-trigger.sh`. After a sleep that skips a slot, the next wake starts a cycle — intent 1.
-- [ ] A second `dream-trigger.sh` that starts while a live cycle holds `$SS_STATE_DIR/dream.lockdir` exits and spawns no worker — intent 2.
-- [ ] When `$SS_STATE_DIR/dream.lockdir` holds a dead PID, the next `dream-trigger.sh` takes the lock and runs the cycle — intent 2.
-- [ ] A job with no `scope` that wrote in two projects gets two dream turns in one cycle. A `scope: global` job gets one turn for the unit `__all__` — intent 3.
-- [ ] A `(unit, job)` whose `last_wrote_ts` is not greater than its `committed_through` gets no dream turn — intent 4.
-- [ ] No framework script reads, lists or stats a file under `<store>` — intents 4 and 5.
-- [ ] The dream dispatch holds the watermark as `since_epoch` and holds no resolved output path — intent 5.
-- [ ] The dream workflow of each example job reads only the entries at or after `since_epoch` — intent 6.
-- [ ] After a `success` turn, `committed_through` equals the largest `last_wrote_ts` that the cycle consumed — intent 7.
-- [ ] After an aborted turn, `committed_through` is unchanged and the unit is due in the next cycle — intent 7.
-- [ ] A failure on project A leaves the `watermarks` line of project B unchanged — intent 8.
-- [ ] Two dream runs of the daily-journal example over one window give the same journal file — intent 9.
-- [ ] The dream spawn command holds no `--resume`, and `~/.cc-session-scribe/` holds no dream worker-session-id — intent 10.
-- [ ] A write of an `acceptEdits` dream worker outside its store subtree, its project root and its declared `dirs` fails — intent 11.
-- [ ] A dream turn that exits 0 with no `DREAM_RESULT` as the last line of `.result` leaves the watermark unchanged — intent 12.
-- [ ] A dream worker that streams no event for longer than `SS_DREAM_IDLE_TIMEOUT` stops with `class=hang` — intent 13.
-- [ ] A dream worker that streams for longer than `SS_DREAM_TURN_TIMEOUT` stops with `class=over-budget` — intent 13.
-- [ ] Each dream turn writes exactly one `class=` value to the log — intent 14.
-- [ ] An `over-budget` dream turn or a `genuine-error` dream turn does not retry — intent 15.
-- [ ] No framework script runs `git add`, `git commit`, `git branch` or `git merge` on the target of a dream act — intent 16.
-- [ ] The framework holds no reviewer agent and no review step — intent 17.
-- [ ] In one cycle, no two dream workers run at the same time — intent 18.
-- [ ] With `dream-schedule: 08:00`, the due time is 08:00 in the local time zone of the host — intent 19.
+- [ ] A `Stop` hook in project P sends to the session in `~/.cc-session-scribe/<claude-id>/jobs` for a global job. `~/.cc-session-scribe/<P-id>/jobs` holds no row for that job — intent 3.
+- [ ] Run one scheduled dream send with no new or changed file. The event list holds one new dream `user.message`, and `~/.cc-session-scribe/` holds no file with the time of the last dream — intent 4.
+- [ ] Interrupt a dream turn. The memory list still holds the pending notes, and the next dream trigger processes them — intent 7.
+- [ ] Set `monthly-budget-usd` of job A below its ledger total, and run one dream trigger for each job. Job A gets no new `user.message`, and job B gets one — intent 8.
+- [ ] Two dreams of the daily-journal template over the same pending notes give the same journal file — intent 9.
+- [ ] After three scribe turns and one dream turn, the thread list holds one scribe thread and one dream thread — intent 10.
+- [ ] When the event list holds a `user.message` with no `processed_at` at `session.status_idle`, the waiter waits again and does not collect — intent 12.
+- [ ] Kill the waiter during a dream turn, then run the next scheduled trigger. The manifest holds a `down` line for each output of that dream — intent 13.
+- [ ] Set the waiter bound to one minute, and send a long dream task. The waiter exits after one minute, the log holds the raw status, and the next trigger collects the outputs — intent 13.
+- [ ] After each turn, the log holds the raw session status and the `stop_reason` of that turn — intent 14.
+- [ ] Seed an insight-observer dream with two proposals, and make the reviewer drop one. The staged output under `proposals` holds only the kept proposal, and the thread list holds one reviewer thread. No framework script holds a review step — intent 17.
+- [ ] With `dream-schedule: 08:00`, the schedule entry runs at 08:00 in the local time zone of the host — intent 19.
+- [ ] A daily-journal dream writes back into the gitignored target: `ls <project-root>/daily-journal/<date>.md` succeeds, and `git status --porcelain` prints no tracked change — intent 20.
+- [ ] A git write-back with a new `ref` leaves the working branch alone: `git -C <target> rev-parse HEAD` is the same before and after, and `git -C <target> branch --list <ref>` prints the declared ref — intent 20.
+- [ ] Give the declared `ref` in the target a commit that the bundle does not hold, and run one dream turn with `allow: [merge]`. `git -C <target> log -1 --format=%P <ref>` prints two parents — intent 20.
+- [ ] Repeat that check with no `allow`. `git -C <target> rev-parse <ref>` prints the same value before and after, `git -C <target> branch --list '<ref>-*'` prints nothing, the log holds the error, and the manifest holds no `down` line for the bundle. The next collect downloads the bundle again and writes the error to the log again — intents 20 and 24.
+- [ ] With `allow: [merge]`, give the declared `ref` a commit that conflicts with the bundle, and run one dream turn. `git -C <target> rev-parse <ref>` prints the same value before and after, the target holds no merge in progress, the log holds the conflict, and the manifest holds no `down` line for the bundle — intent 24.
+- [ ] Check out the declared `ref` in the target, and run one dream turn that writes a git bundle. `ref` is unchanged, the log holds the error, and the manifest holds no `down` line for the bundle — intent 24.
+- [ ] Point a git entry at a target repository that does not exist, and run one dream turn. No directory appears at the `to` path, the log holds the error, and the manifest holds no `down` line for the bundle — intent 24.
+- [ ] Run two dream turns, where the second changes one output file. The second collect adds a `down` line for that file only — intent 20.
+- [ ] Run one dream turn that writes one output, and kill its waiter before the collect. Commit a change of `dream/agent.md`, and run one `Stop` hook. The manifest holds a `down` line for the output of the old session, the ledger row of the month grew by the `usage.list_cost` of the old session within one cent, and `jobs` holds an empty `session-id` and an empty `last-cost` — intent 21.
+- [ ] Send a long dream task that writes one output at its end. While the turn runs, commit a change of `dream/agent.md` and run one `Stop` hook. The log shows that the rotation step waited for `session.status_idle` of the old session before the collect, and the manifest holds a `down` line for the output of that turn — intent 21.
+- [ ] Set the bound to one minute, and repeat the running-turn check with a turn that runs longer than one minute. The rotation step clears `session-id` and `last-cost` after one minute, and the log holds the warning that outputs and cost written after the clear may be missed — intent 21.
+- [ ] Send a long dream task, archive the test session while the turn runs, then commit a change of `dream/agent.md` and run one `Stop` hook. The log shows that the rotation step ended its wait within one minute. `jobs` holds an empty `session-id` and an empty `last-cost` — intent 21.
+- [ ] Commit a change of `scribe/agent.md`, and run one `Stop` hook. The next send goes to a new session ID in `jobs`. Between rotations, each scribe message and each dream message of the job pair goes to the same session ID — intent 22.
+- [ ] Bring a test job session to the status `terminated`, and run one send. The log shows the rotation step before the send, and the `user.message` goes to a new session ID in `jobs` — intents 21 and 22.
+- [ ] Give a test job session a resource count at the rotation margin below 999, and run one send. The log shows the rotation step before the send, the manifest holds a `down` line for each output of the old session, and the `user.message` goes to a new session ID in `jobs` — intents 21 and 22.
+- [ ] Run `credential set` for a job pair with a live session. After the command, `jobs` holds an empty `session-id`, and the log holds the rotation step. The next send creates a session whose `vault_ids` holds the vault of the job pair — intent 22.
+- [ ] With `compact-after-dream: true` and no native trigger, run two dream sends. No header holds a compaction field, and the thread list holds one dream thread — intent 23.
 
 ## Open questions
 
-- This spec does not define how `dream-schedule` gates a dirty `(unit, job)`. Which rule must decide that a dirty unit is due at a given tick?
-- *Spawn & drive the dream-worker* holds two rules that disagree. One rule says that the `--permission-mode` / `--disallowed-tools` envelope of the worker denies an off-script prompt. The other rule says that the driver denies the prompt at runtime. Scribe → *Headless transport* says that no driver denies a prompt at runtime. Which rule is correct?
+- **The report of an error to the user.** The waiter and the background apply run with no user in
+  front of them. Apart from the log, how does a write-back error reach the user? A candidate: the
+  next `Stop` hook returns a message that names the error.

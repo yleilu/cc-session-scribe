@@ -9,6 +9,7 @@ type: spec
 related:
   - "[[cc-session-scribe/docs/core]]"
   - "[[cc-session-scribe/docs/principles]]"
+  - "[[cc-session-scribe/docs/specs/fixtures]]"
 ---
 
 # cc-session-scribe Spec — Authoring & Distribution
@@ -17,117 +18,186 @@ related:
 
 ### Purpose
 
-This document describes the surface of the plugin that a user sees: how a user authors and checks
-a job, and how a user installs and reinstalls the plugin.
+This document describes the surface of the plugin that a user sees: how a user installs the
+plugin in a project, and how a user copies and checks a job. It also holds the rules
+for the dev and test work of the maintainer.
 
 ### Intent
 
-1. *(proposed)* The `job-author` skill must guide a user to author a valid job: the layouts, the frontmatter API, the two-phase workflow and the no-`Bash`-worker rule.
-2. *(proposed)* `job-verify` must check a job, and the `/verify-job` command must run that check.
-3. *(proposed)* The three example jobs must together cover the matrix of grain, act, write location and layout.
-4. *(proposed)* The README must cover the install, the first run, the authoring of a job and the permission setup.
-5. *(proposed)* A user must install the plugin through the Claude Code plugin system: register a marketplace, then install the plugin from it.
+1. *(proposed)* The `job-author` skill must guide a user to author a valid job: the job dir, the framework keys of the lead frontmatter, the roster and the routing prompt, the two entry points and the safety envelope.
+2. *(proposed)* The `job-author` skill must run `job-verify` on the job dir before the user commits the job, and must show each finding to the user.
+3. *(proposed)* The plugin must ship the three reference jobs of the fixture spec as templates. A template must never run as a job until a user copies it into a project.
+4. *(proposed)* The README must cover the install at project scope, the copy of a job from a template, the first apply, the API credential, the service credentials and the budgets.
+5. *(proposed)* A user must install the plugin through the Claude Code plugin system and enable it at project scope, so that its `Stop` hook runs in the sessions of that project.
 6. *(proposed)* The maintainer reinstall script must apply the working tree to an install the same way each time, and must check that the cache equals the source.
 7. *(proposed)* An end user must never need the maintainer reinstall script.
-8. *(proposed)* A reinstall or a contract change must never let one in-flight turn use both the old contract and the new code.
-9. *(proposed)* Install, reinstall and cutover work must run from a session that the plugin does not observe, so that the work never becomes its own observed input.
+9. *(proposed)* All plugin testing must run on the test VM, never on the dev machine that runs the live plugin, so that test work never mixes with the live system.
+10. *(proposed)* A user must install a job as a copy of a template in the project. The copy must record its source template and version in the `template` key. `job-verify` must report a newer template with its changes, and must never merge the template into the copy.
+11. *(proposed)* A user may enable the plugin at user scope in `~/.claude`, but the install docs must recommend the project scope.
+14. *(proposed)* The framework must migrate no state, no job and no output of the old system. A new install starts with no state from the old system.
+15. *(proposed)* Each `ant` call of the maintainer that costs money or changes a cloud piece must run only after a yes of the maintainer. All VM test sessions together must spend at most $20 of the monthly API credit.
 
 ## Design
 
-### job-author skill
-
-Serves intent 1.
-
-_Guides authoring a valid job: layouts, frontmatter API, the two-phase workflow, the
-no-`Bash`-worker rule._
-
-### job-verify
-
-Serves intent 2.
-
-_The validator and the `/verify-job` command._
-
-### Example jobs
+### Plugin layout
 
 Serves intent 3.
 
-_The three reference jobs (daily-journal, doc-updater, insight-observer) spanning the matrix —
-grain × act × write-location × layout; defined in [[cc-session-scribe/docs/specs/job-agent|job-agent]]._
+The distribution unit is one plugin. The plugin file tree, the responsibility of each script and
+the local state are in [[cc-session-scribe/docs/specs/overview|overview]] → *Plugin file structure*
+and *Local state*. The plugin ships no worker agent. Each job runs as a Managed Agents session in
+the cloud, from the job files that the user owns in the project.
+
+### Install at project scope
+
+Serves intents 5 and 11.
+
+A user installs the plugin through the Claude Code plugin system. Register the marketplace, then
+install the plugin from it:
+
+```bash
+claude plugin marketplace add <path|git-url>
+claude plugin install cc-session-scribe@<marketplace>
+```
+
+Then the user enables the plugin at project scope. The result is an entry in
+`<repo>/.claude/settings.json`, so the `Stop` hook runs only in the sessions of that project. The
+exact enable command is an open question (see *Open questions*).
+
+A project-scope enable is the recommended path. A user can also enable the plugin at user scope,
+in `~/.claude/settings.json`. Then the `Stop` hook runs in each session of each project, also in a
+project with no job. The install docs name this path as allowed, not recommended.
+
+A global job observes only the sessions where the `Stop` hook runs. With a project-scope enable,
+those are the sessions of the projects that enable the plugin. The global jobs, the job set of a
+session and `disabled-jobs` are in [[cc-session-scribe/docs/specs/overview|overview]] → *Project
+identity and job set*.
+
+A marketplace plugin goes into the plugin cache at `~/.claude/plugins/cache/<plugin-id>/`. A
+directory marketplace copies the working tree of the source, uncommitted edits included, not git
+`HEAD`.
+
+### Jobs from templates
+
+Serves intents 3 and 10.
+
+The templates live under `skills/job-author/examples/<job>/`, in the job dir form of
+[[cc-session-scribe/docs/specs/fixtures|fixtures]]. A template never runs as a job, for two
+reasons:
+
+- The framework reads jobs only from `<repo>/.claude/agents/` and `~/.claude/agents/`.
+- No cloud `agent.md` has a `description`, so Claude Code registers no template file as a local
+  agent.
+
+To install a job, the user copies the template dir into `<repo>/.claude/agents/<job>/`. The
+install writes `template: <name>@v<n>` into the lead frontmatter. Then the user edits the copy for
+the requirements of the project, and commits it. Each project owns its copy, so two projects can
+have different jobs from one template.
+
+A fix of a template does not reach the copies. `job-verify` compares the `template` key of the copy
+with the version of the shipped template. When the shipped template is newer, `job-verify` reports
+a reminder with the change record of each newer version. It never edits the copy and never merges.
+The builder fixes the form of the version and of the change record.
+
+### First run
+
+Serves intents 4 and 5.
+
+1. Install and enable the plugin at project scope.
+2. Make the API credential available to `ant`: the Keychain on macOS, or a file outside the
+   repository or an environment variable on Linux. No key goes into a repository.
+3. Copy a template into the project, and commit it.
+4. Stop one turn. The apply gate finds a new job and asks. Claude shows the apply plan.
+5. Answer yes. Claude runs `apply <job>`. The apply creates the cloud pieces and installs the
+   schedule entries of the job pair.
+6. When the job declares a service, run `cc-session-scribe credential set <job> <service>` for each
+   credential. Until then, the job row is `needs-credential`, and the sender skips the job.
+7. Optional: set `session-budget-usd` and `monthly-budget-usd` in the lead, and `monthly-cap-usd`
+   in `~/.cc-session-scribe/config`.
+
+### job-author skill
+
+Serves intents 1 and 2.
+
+The skill guides the user through a job: the job dir, the framework keys of the lead, the cloud
+fields of each `agent.md`, the roster and the routing prompt, the scribe message and the dream
+message, and the safety envelope with its opt-ins. It starts each new job from a template. It runs
+`job-verify` on the job dir before the user commits the job, and shows each finding. The rules of
+`job-verify` are in [[cc-session-scribe/docs/specs/job-agent|job-agent]] → *job-verify*. The
+plugin command that runs a phase early is in overview → *Plugin command*.
 
 ### User docs
 
 Serves intent 4.
 
-_README: install, first run, authoring a job, the permission setup._
+The README has one section for each of these topics: the install at project scope, the copy of a
+job from a template, the first apply, the API credential, the service credentials and the budgets.
+The README install steps name only the commands of *Install at project scope*.
 
-### Install
+### Maintainer reinstall
 
-Serves intent 5, 6 and 7.
+Serves intents 6 and 7.
 
-The mechanism is the Claude Code plugin system (register a marketplace, then install the plugin
-from it) — see [[cc-session-scribe/docs/specs/overview|overview]] → *Install & enable* for the
-canonical commands. The **git-URL** path (pinning a ref, private-repo auth) is an open question
-below. The **local directory-marketplace** dev path is in *Dev install & reinstall* below. Lock the
-exact git-URL syntax against a target Claude Code version when this path is designed.
+`tools/test-reinstall.sh (--vm | --local --yes)` applies the working tree to an install the same
+way each time: uninstall, remove the version-keyed cache, reinstall, then check that the cache
+equals the source. The `plugin-reinstall` skill documents the workflow. End users follow the
+commands of *Install at project scope*, never this script.
 
-**Maintainer dev/test reinstall (not a user path).** `tools/test-reinstall.sh (--vm | --local
---yes)` re-applies the working tree to an install deterministically — kill tmux → uninstall →
-drop the **version-keyed** cache → reinstall → **verify cache == source** — for the migrate→test
-loop. The `plugin-reinstall` skill documents the workflow. End users follow the marketplace
-commands above, never this script.
+A reinstall changes only the local plugin copy. It changes no cloud piece, because only the apply
+gate and the `apply` program run `ant apply`.
 
-### Dev install & reinstall
+### Dev and test rules
 
-Serves intent 5, 8 and 9.
+Serves intents 9 and 15.
 
-#### How the plugin was installed (the proven dev path)
+- Each plugin test runs on the test VM. The dev machine runs the live plugin, and a test there
+  would mix with the live system.
+- On the VM, the credential step reads the API key from a file outside the repository or from an
+  environment variable.
+- The maintainer gives a yes before each `ant` call that starts or continues a session, sends a
+  message, or creates, changes, archives or deletes a cloud piece. A `list` call, a `retrieve` call
+  and `ant apply --dry-run` need no yes.
+- All VM test sessions together use at most $20 of the monthly API credit. Each test session gets
+  a session budget that fits inside the rest of the $20. The test runner records the
+  `usage.list_cost` of each finished test session. It starts no new test session when the rest is
+  smaller than the budget of that session.
+- This repository is public. No committed file holds an agent ID, a session ID, a workspace ID or a
+  key.
 
-A **local directory-marketplace** — an `extraKnownMarketplaces` entry whose `directory` source
-points at the dev repo — registered the plugin, which was then installed with
-`claude plugin install cc-session-scribe@<marketplace>`. The canonical
-`marketplace add` / `plugin install` command shapes live in
-[[cc-session-scribe/docs/specs/overview|overview]] → *Install & enable*; no install commands beyond
-those are invented here.
+### Cutover from the old system
 
-#### Reinstall gotchas (load-bearing)
+Serves intent 14.
 
-The directory-marketplace install **copies** the tree into the plugin cache — it is not a symlink
-— and the copy has two consequences:
-
-- **Let an in-flight worker finish.** Reinstalling refreshes the *cache scripts*, but a worker
-  **process** already mid-turn holds the contract it loaded at spawn until it exits. Workers are
-  headless child processes the dispatcher owns, so there is no tmux session to kill: let the
-  in-flight process finish, so a turn does not straddle the swap.
-- **The directory-marketplace picks up the working tree.** `claude plugin install` from a
-  *directory* marketplace copies the **working tree** (uncommitted edits included), not git
-  `HEAD` — so an uncommitted fix can be pushed live by reinstalling, but the cache then sits ahead
-  of `HEAD` until the change is committed.
-
-#### Running from a non-observed session
-
-Each step above must be run from a session the plugin is **not** observing, so the cutover work
-does not become its own observed input.
+The framework has no migration path and no dual run. It reads no file of the old system: no old
+job agent, no old cursor, no old store. It writes its new state directly in `~/.cc-session-scribe/`.
+The journal files that an old job wrote into a project belong to that project. The framework never
+reads, changes or removes them.
 
 ## Acceptance criteria
 
-- [ ] The `job-author` skill names the single-file and folder layouts, each frontmatter key, both phases and the no-`Bash`-worker rule. (Intent 1)
-- [ ] `/verify-job` on a job with an invalid frontmatter key reports a failure. `/verify-job` on a valid example job reports a pass. (Intent 2)
-- [ ] Each value of grain, act, write location and layout in the matrix of [[cc-session-scribe/docs/specs/job-agent|job-agent]] occurs in at least one example job. (Intent 3)
-- [ ] The README has a section for the install, the first run, the authoring of a job and the permission setup. (Intent 4)
-- [ ] The two commands of overview → *Install & enable* install the plugin, and its `Stop` hook fires on the next turn. (Intent 5)
-- [ ] After `tools/test-reinstall.sh --local --yes`, the script reports that the cache equals the source, and a change in the working tree shows in the cache. (Intent 6)
-- [ ] The README install steps do not name `tools/test-reinstall.sh`. (Intent 7)
-- [ ] A reinstall while a worker turn is in progress does not change the contract that the turn uses, and the next turn uses the new contract. (Intent 8)
-- [ ] The reinstall steps tell the maintainer to run them from a session that the plugin does not observe. (Intent 9)
+- [ ] The `job-author` skill names the job dir, each framework key of the lead, the roster, the routing prompt, both entry points and each opt-in of the safety envelope (intent 1).
+- [ ] Ask the `job-author` skill to author a job from a template. Before the commit, the skill runs `job-verify` on the job dir and shows each finding. For an unchanged copy of each template, the findings hold no error (intent 2).
+- [ ] `ls skills/job-author/examples/` prints `daily-journal`, `doc-updater` and `insight-observer`, each a job dir. A `Stop` hook in the plugin repository adds no `jobs` row for a template. After an install, no template shows as a registered agent in `/agents` (intent 3).
+- [ ] The README has a section for the install at project scope, the copy of a job from a template, the first apply, the API credential, the service credentials and the budgets (intent 4).
+- [ ] After the install commands and the project-scope enable, `<repo>/.claude/settings.json` enables the plugin, and the `Stop` hook runs on the next turn of a session of that project. A session of a different project with no enable runs no hook (intent 5).
+- [ ] After `tools/test-reinstall.sh --local --yes`, the script reports that the cache equals the source, and a change in the working tree shows in the cache (intent 6).
+- [ ] The README install steps do not name `tools/test-reinstall.sh` (intent 7).
+- [ ] Each test step of the test docs and of the `testing-on-vm` skill runs on the VM host, and none runs on the dev machine (intent 9).
+- [ ] With `template: daily-journal@v1` in a copy and the shipped template at `v2`, the `job-verify` output holds a reminder with the changes of `v2`, and `shasum` of each file of the copy is the same before and after (intent 10).
+- [ ] The install docs name the user-scope enable as allowed and the project-scope enable as recommended (intent 11).
+- [ ] On a host with no `~/.cc-session-scribe/`, the first apply creates the state dir, and no framework script reads a path of the old system (intent 14).
+- [ ] The sum of the `usage.list_cost` of all VM test sessions is $20.00 or less (intent 15).
 
 ## Open questions
 
-- **git-URL install** — how does a user install from a git URL: the pinning of a ref and the
-  auth for a private repo? Lock the syntax against a target Claude Code version.
-- **Sections with no design** — *job-author skill*, *job-verify*, *Example jobs* and *User docs*
-  hold only a scope line. What is the design of each?
-- **Warm scribe and a contract change** — a warm scribe worker resumes one Claude session per
-  `(observed-session, job)` across turns. Does a resumed session load a changed job-agent
-  contract on its next turn, or does it keep the old contract? *Reinstall gotchas* does not say.
-- **The kill-tmux step** — `tools/test-reinstall.sh` still kills the `cc-session-scribe` tmux
-  session, but the headless transport has no tmux session. Does the script keep this step?
+- **git-URL install.** How does a user install from a git URL: the pinning of a ref and the auth
+  for a private repo? Lock the syntax against a target Claude Code version.
+- **The project-scope enable command.** Which command enables the plugin at project scope,
+  and which `Stop` hook entry results in `.claude/settings.json`?
+- **Both scopes enabled.** When a user enables the plugin at user scope and at project scope,
+  does Claude Code load its `Stop` hook one time or two times? The answer can change intent 11.
+- **The `/verify-job` command.** The plugin layout of the design has one command only,
+  `/cc-session-scribe:run`, so `job-verify` runs through the `job-author` skill. Does the plugin
+  also keep a `/verify-job` command?
+- **The `job-author` agent.** The layout has no `agents/job-author.md`. Does the plugin keep a
+  framework agent that reads the `job-author` skill?

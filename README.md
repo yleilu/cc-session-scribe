@@ -1,102 +1,122 @@
 # cc-session-scribe
 
-A Claude Code plugin that turns transcript activity into compounding improvement.
+A Claude Code plugin that turns the activity of your Claude Code sessions into improvements that
+add up over time.
 
-**The framework, in one line:** observe what happens across your Claude Code
-sessions, log structured findings as they occur, then run a daily process that
-turns those logs into results — reports, doc updates, workflow improvements,
-whatever you define.
+The framework observes your Claude Code sessions, keeps notes on what it finds, and then runs a
+scheduled process that acts on those notes: a report, a doc update, a proposed change, or any other
+act that you define.
 
-You plug in by writing a *job-agent*: a regular Claude Code agent that describes
-what to look for in a transcript, where to write its findings, how to turn those
-findings into action, and (if the job needs it) how to review the result. The
-scribe and dream workers *are* your job-agents; the framework only supplies the
-bash glue that triggers, gates, dispatches, and persists. You define the jobs.
+You plug in by writing a *job*: a job dir with a lead agent and helper agents. The job tells what
+to look for in a transcript, where to keep the notes, how to act on them and, when the job needs
+it, how to review the result. The framework supplies only the glue that triggers, gates, dispatches
+and persists. You define the jobs.
 
-> **Status: built and running.** Both halves — the "scribe" phase (per-turn
-> observation) and the daily "dream" phase — are implemented and went live on the
-> maintainer's machine; the pre-plugin system this replaces has been retired.
-> Authoring and distribution polish (M3) is in progress. See
-> [`docs/core.md`](docs/core.md) and the [`docs/specs/`](docs/specs/) set for the
-> full design, and [`docs/milestones/README.md`](docs/milestones/README.md) for milestone state.
+> **Status: design ahead of the code.** The specs in [`docs/specs/`](docs/specs/) state the
+> Managed Agents design below. The code in this repository still implements the earlier local
+> design (local `claude` workers) until the rebuild lands.
 
 ## How it works
 
+Each job runs in the cloud as one always-on Managed Agents session for each pair of project and
+job. No local `claude` process runs a turn.
+
 ```
-Every Claude Code turn
-  └─ Stop hook → your scribe job-agent (per session, long-lived)
-       observes the transcript diff and writes whatever its job defines.
-       The framework grants the <store>/<project> subtree and your contract
-       composes its own path — the example jobs use
-       ~/.cc-session-scribe/store/<project>/<date>/<session>/<job>.md
+Each Claude Code turn, or a schedule entry
+  └─ Stop hook or schedule entry → sender
+       uploads the changed inputs (repository bundle, transcripts) and
+       sends one scribe message to the job session.
+       The lead agent routes it to its helpers, and they write notes
+       into the memory store of the job.
 
-Once a day (or on demand)
-  └─ your dream job-agent (per job)
-       reads its own scribe output and acts per its workflow — a report, a
-       doc update, a config fix, whatever the job describes
+On the dream schedule (or on demand)
+  └─ schedule entry → sender → one dream message to the same job session
+       The job reads its own notes and acts, as its prompts say.
+       A waiter downloads the outputs and copies each one to the local
+       path or git ref that the job declares.
 ```
 
-The framework never proposes or applies changes of its own and never touches
-git: it triggers, gates, dispatches, and persists only what the worker writes.
-A job that wants a review or a report step builds those into its own agent
-files; you review the results through your own git, as you would any change.
+The framework never reads or judges the notes or the outputs. It moves output bytes only to the
+places that the job declares. A job that wants a review step or a report builds it into its own
+agents. You review the results with your own tools, for example your own git.
 
-## Architecture
-
-The plugin ships only glue and authoring aids — the workers are *your*
-job-agents, never framework-owned. The shipped inventory is:
-
-| Component | Role |
-|---|---|
-| `job-author` agent | The one framework agent — authors and verifies a job, reading the `job-author` skill |
-| `job-author` skill | Authoring + verification guidance, with example jobs bundled under `examples/` |
-| `scripts/` bash glue | The four arrows: trigger → gate → dispatch → persist |
-| `Stop` hook | Fires the scribe phase each turn |
-| dream trigger | Scheduled (launchd on macOS / agnostic elsewhere) daily dream cycle |
-
-There are no framework `scribe-worker`, `dream-worker`, `reviewer`, or
-`reporter` agents: the scribe and dream workers *are* the user's job-agents in
-`~/.claude/agents/`, and reviewers/reporters are a job's own helpers. See
-[`docs/specs/overview.md`](docs/specs/overview.md) for the full inventory and
-file tree.
-
-Workers run headless via `claude -p`. A scribe worker resumes warm: one
-persistent session per `(observed session, job)`, resumed each turn with
-`--resume` so it keeps its own context and processes only the new transcript
-diff (with 1-hour prompt-cache reuse). A dream worker runs cold (no `--resume`,
-since cycles are hours apart). Either way the framework spawns the worker, bounds
-the turn, and reads completion from process exit plus a sentinel on the worker's
-final message. They run under a scoped permission model (`acceptEdits` plus
-`--disallowed-tools Bash`), with their write allowlist granted at spawn via
-`--add-dir`. A job may opt one phase into a shell (`allow-bash: dream`) when it
-genuinely needs one — e.g. a dream that runs `git` — running that phase
-unconfined while the other stays clamped.
-
-> The headless transport above is the current design; the shipped framework code
-> still drives workers via tmux; migrating to headless is a separate follow-up proposal.
+See [`docs/core.md`](docs/core.md) for the flow and [`docs/specs/`](docs/specs/) for the design.
 
 ## Requirements
 
-- macOS or Linux (bash 3.2 baseline; BSD- and GNU-coreutils safe)
-- `jq`
-- Claude Code
+- macOS or Linux, with bash 3.2 or later.
+- git.
+- Claude Code.
+- The `ant` CLI, with an Anthropic API key. The job sessions run on the API and cost money.
 
-The headless transport needs no `tmux`; the shipped code still depends on it
-until the headless migration lands (see the note under *Architecture*).
+## Install at project scope
 
-## Installation
-
-The plugin installs through Claude Code's plugin system from a marketplace:
+Install the plugin through the Claude Code plugin system:
 
 ```
 claude plugin marketplace add <path-or-git-url>
 claude plugin install cc-session-scribe@<marketplace>
 ```
 
-Today it installs from a local **directory** marketplace (pointed at a checkout
-of this repo); a public git-URL marketplace lands with the distribution polish
-(M3). See [`docs/specs/distribution.md`](docs/specs/distribution.md) (install &
-migration) and [`docs/specs/job-agent.md`](docs/specs/job-agent.md) (write-scope).
+Then enable the plugin at project scope, in `<repo>/.claude/settings.json`. The `Stop` hook then
+runs only in the sessions of that project. You can also enable the plugin at user scope, but the
+project scope is the recommended path.
+
+## Copy a job from a template
+
+The plugin ships three templates under `skills/job-author/examples/`: `daily-journal`,
+`doc-updater` and `insight-observer`. A template never runs as a job.
+
+1. Copy a template dir into `<repo>/.claude/agents/<job>/`.
+2. Edit the copy for your project. The `job-author` skill helps, and it runs `job-verify` on the
+   job dir.
+3. Commit the copy.
+
+A job in `~/.claude/agents/<job>/` is a global job. It observes the sessions of all projects that
+enable the plugin.
+
+## First apply
+
+1. Stop one turn of a Claude Code session in the project.
+2. The apply gate finds the new job and asks. Claude shows the apply plan.
+3. Answer yes. The apply creates the cloud pieces of the job and installs its schedule entries.
+
+Later, a committed change of an applied job applies with no question. An uncommitted edit of a job that git tracks
+never applies.
+
+## The API credential
+
+Make the API key available to `ant`: the Keychain on macOS, or a file outside the repository or an
+environment variable on Linux. Never put a key into a repository.
+
+## Service credentials
+
+When a job declares a service, set each credential with:
+
+```
+cc-session-scribe credential set <job> <service>
+```
+
+The command reads the secret from the Keychain or from stdin and puts it into the vault of the
+job. A credential never goes into a file. Until each credential is set, the job does not run.
+
+## Budgets
+
+Three budget layers apply to each send:
+
+| Layer | Where | Default |
+|---|---|---|
+| Session budget | `session-budget-usd` in the lead frontmatter | $20 |
+| Monthly budget of the job | `monthly-budget-usd` in the lead frontmatter | none |
+| Total monthly cap | `monthly-cap-usd` in `~/.cc-session-scribe/config` | $150 |
+
+A job at a reached budget pauses. When the budget allows again, it processes the content that it
+did not process during the pause.
+
+## Run a phase early
+
+`/cc-session-scribe:run <job> scribe|dream [note]` runs one of the two phases at once, for one job.
+It skips only the time gate. Each budget check still applies.
 
 ## License
 
