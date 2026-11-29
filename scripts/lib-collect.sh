@@ -399,12 +399,19 @@ ss_collect() {
 }
 
 # --- Rotation (dream -> Session lifecycle and rotation, step 3) ---
-# _ss_rotate_check <sid>: prints the reason when the wait can end (idle, terminated or
-# error). Prints nothing while the old session can still change.
+# _ss_rotate_check <sid>: prints the reason when the wait can end. Prints nothing while the
+# old session can still change. Reasons: idle, terminated, error, gone (the API reports the
+# session as not found) and retrieve-failed (any other retrieve failure).
 _ss_rotate_check() {
   local json status ev out=''
-  json=$(ss_session_json "$1") || return 0
-  status=$(ss_session_status "$json") || return 0
+  if ! json=$(ss_session_json "$1" 2>&1); then
+    case "$json" in
+      *not_found*) echo gone ;;
+      *) echo retrieve-failed ;;
+    esac
+    return 0
+  fi
+  status=$(ss_session_status "$json") || { echo retrieve-failed; return 0; }
   if [ "$status" = terminated ] || printf '%s' "$json" | jq -e '.archived_at != null' >/dev/null 2>&1; then
     echo terminated
     return 0
@@ -425,9 +432,10 @@ _ss_rotate_check() {
 # ss_rotate <project-id> <job> <project-root> <old-sid>: the caller holds the sender lock.
 # Waits for the turn of the old session (up to SS_WAIT_BOUND_SECS), collects one time,
 # deletes each remaining resource, then clears session-id and last-cost.
-# After an ant error in the collect or the release, nothing is cleared: the log gets
-# rotate-deferred and the exit is 1, so that the next send runs the rotation again.
-# A write-back error (notice) does not block the clear.
+# Exit: 0 cleared. 2 deferred after an ant error (nothing cleared, log rotate-deferred, the
+# next send runs the rotation again). 3 cleared, but a write-back or manifest step had an
+# error (the notice holds it). A session that is not found counts as terminated and skips
+# collect and release. Any other retrieve failure ends the wait at once and defers.
 ss_rotate() {
   local pid="$1" job="$2" root="$3" sid="$4" start reason waited rc=0 deferred=''
   start=$(ss_now)
@@ -441,14 +449,25 @@ ss_rotate() {
     sleep "$SS_POLL_SECS"
   done
   waited=$(($(ss_now) - start))
-  ss_collect "$pid" "$job" "$root" "$sid" >/dev/null || rc=1
-  [ "${SS_COLLECT_ANT_ERR:-0}" = 0 ] || deferred=collect
-  ss_release_all "$pid" "$job" "$sid" >/dev/null || { rc=1; deferred="${deferred:-release}"; }
+  if [ "$reason" = retrieve-failed ]; then
+    ss_log "$pid" "$job" rotate-deferred "reason=retrieve-failed waited=$waited"
+    return 2
+  fi
+  if [ "$reason" = gone ]; then
+    reason=terminated
+    ss_log "$pid" "$job" rotate-session-gone "session=$sid"
+  else
+    ss_collect "$pid" "$job" "$root" "$sid" >/dev/null || rc=3
+    [ "${SS_COLLECT_ANT_ERR:-0}" = 0 ] || deferred=collect
+    ss_release_all "$pid" "$job" "$sid" >/dev/null || deferred="${deferred:-release}"
+  fi
+  if [ -z "$deferred" ] && ! ss_jobs_set "$pid" "$job" session-id= last-cost=; then
+    deferred=clear
+  fi
   if [ -n "$deferred" ]; then
     ss_log "$pid" "$job" rotate-deferred "reason=$deferred-failed waited=$waited"
-    return 1
+    return 2
   fi
-  ss_jobs_set "$pid" "$job" session-id= last-cost= || rc=1
   ss_log "$pid" "$job" rotate "waited=$waited reason=$reason"
   if [ "$reason" = bound ]; then
     ss_log "$pid" "$job" WARN 'outputs and cost written after the clear may be missed'
@@ -457,7 +476,8 @@ ss_rotate() {
 }
 
 # ss_rotate_locked <project-id> <job> <project-root> <sid>: takes the sender lock (waits up to
-# SS_WAIT_BOUND_SECS), runs ss_rotate, drops the lock. Exit 1 when the lock is not held.
+# SS_WAIT_BOUND_SECS), runs ss_rotate, drops the lock. Exit 1 when the lock is not held,
+# else the exit of ss_rotate (0, 2 or 3).
 ss_rotate_locked() {
   local lock="send.$1.$2" rc=0
   if ! ss_lock_take "$lock" "$SS_WAIT_BOUND_SECS"; then
