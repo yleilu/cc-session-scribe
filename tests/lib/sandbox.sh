@@ -120,3 +120,34 @@ stub_ant_argv() {
 stub_ant_stdin() {
   jq -sr --arg k "$1" --argjson n "$2" '[.[] | select(.key == $k)][$n - 1].stdin' "$STUB_ANT_LOG"
 }
+
+# load_lib: source scripts/lib.sh into the current test shell.
+load_lib() {
+  . "$REPO/scripts/lib.sh"
+}
+
+# wait_for_path <path> [<tries>]: poll (0.05 s) until the path exists. Fails after <tries> (default 200).
+wait_for_path() {
+  local n=0 max="${2:-200}"
+  while [ ! -e "$1" ]; do
+    n=$((n + 1))
+    [ "$n" -le "$max" ] || fail "wait_for_path: $1 did not appear"
+    sleep 0.05
+  done
+}
+
+# dead_pid: print the PID of a process that has ended.
+dead_pid() {
+  local p
+  ( : ) &
+  p=$!
+  wait "$p"
+  printf '%s\n' "$p"
+}
+
+# hold_lock <name> <secs>: a background subshell takes the lock and keeps it for <secs>.
+# Returns when the lock is held.
+hold_lock() {
+  ( ss_lock_take "$1" 5 && sleep "$2" ) >/dev/null 2>&1 &
+  wait_for_path "$SS_LOCKS_DIR/$1/pid"
+}

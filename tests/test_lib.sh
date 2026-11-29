@@ -1,0 +1,266 @@
+# Tests of scripts/lib.sh: paths, time, log, locks, TSV files, ledger.
+
+test_plugin_root_without_env() {
+  unset SS_PLUGIN_ROOT
+  load_lib
+  assert_eq "$REPO" "$SS_PLUGIN_ROOT"
+}
+
+test_state_dir_under_home() {
+  load_lib
+  assert_eq "$HOME/.cc-session-scribe" "$SS_STATE_DIR"
+  assert_eq "$SS_STATE_DIR/log" "$SS_LOG"
+  assert_eq "$SS_STATE_DIR/ledger" "$SS_LEDGER"
+  assert_eq "$SS_STATE_DIR/config" "$SS_CONFIG"
+  assert_eq "$SS_STATE_DIR/locks" "$SS_LOCKS_DIR"
+}
+
+test_epoch_fmt() {
+  load_lib
+  assert_eq 1970 "$(TZ=UTC0 ss_epoch_fmt 0 %Y)"
+  assert_eq '2025-11-29 07:06' "$(TZ=UTC0 ss_epoch_fmt 1764400000 '%Y-%m-%d %H:%M')"
+}
+
+test_fake_now_month() {
+  load_lib
+  export SS_FAKE_NOW=1764400000 TZ=UTC0
+  assert_eq 2025-11 "$(ss_month)"
+  assert_eq 2025-11-29 "$(ss_date)"
+  assert_eq 07:06 "$(ss_hhmm)"
+  assert_eq 1764400000 "$(ss_now)"
+  # positive: without the override, the clock is live
+  unset SS_FAKE_NOW
+  [ "$(ss_now)" -gt 1764400000 ] || fail "ss_now is not the live clock"
+}
+
+test_log_line_form() {
+  load_lib
+  SS_FAKE_NOW=1764400000 TZ=UTC0 ss_log P1 job send ok=1 n=2
+  ss_log - - skip reason=budget
+  assert_lines 2 "$SS_LOG"
+  assert_contains "$(sed -n 1p "$SS_LOG")" '2025-11-29T07:06:40+0000 P1 job send ok=1 n=2'
+  assert_contains "$(sed -n 2p "$SS_LOG")" ' - - skip reason=budget'
+}
+
+test_lock_stale_pid_taken() {
+  load_lib
+  mkdir -p "$SS_LOCKS_DIR/a"
+  printf '%s Thu Jan  1 00:00:00 1970\n' "$(dead_pid)" > "$SS_LOCKS_DIR/a/pid"
+  ss_lock_take a 1
+  case "$(cat "$SS_LOCKS_DIR/a/pid")" in
+    "$(ss_mypid) "*) ;;
+    *) fail "the PID file does not start with this PID: $(cat "$SS_LOCKS_DIR/a/pid")" ;;
+  esac
+  # positive: the lock is now held by a live holder
+  ss_lock_held a
+  ss_lock_drop a
+  assert_no_file "$SS_LOCKS_DIR/a"
+}
+
+test_lock_live_holder_blocks() {
+  load_lib
+  hold_lock a 3
+  assert_exit 1 ss_lock_take a 1
+  ss_lock_held a
+  # positive: another lock name is free
+  ss_lock_take b 1
+}
+
+test_lock_start_time_mismatch_is_stale() {
+  load_lib
+  hold_lock a 3
+  # same PID, other start time: the PID was reused, so the holder is not alive
+  printf '%s Thu Jan  1 00:00:00 1970\n' "$(cut -d' ' -f1 "$SS_LOCKS_DIR/a/pid")" > "$SS_LOCKS_DIR/a/pid"
+  ss_lock_take a 1
+}
+
+test_lock_no_pid_file_age() {
+  load_lib
+  mkdir -p "$SS_LOCKS_DIR/old" "$SS_LOCKS_DIR/new"
+  touch -t 202001010000 "$SS_LOCKS_DIR/old"
+  ss_lock_take old 1
+  assert_exit 1 ss_lock_take new 1
+}
+
+test_lock_pid_is_subshell_pid() {
+  load_lib
+  local got
+  got=$(ss_lock_take a 1; cut -d' ' -f1 "$SS_LOCKS_DIR/a/pid")
+  assert_ne "$$" "$got"
+  # positive: ss_mypid names the shell that runs the substitution, so it equals the PID in the file
+  ss_lock_take b 1
+  assert_eq "$(ss_mypid)" "$(cut -d' ' -f1 "$SS_LOCKS_DIR/b/pid")"
+}
+
+test_with_lock_runs_and_releases() {
+  load_lib
+  ss_with_lock a 1 touch "$HOME/ran"
+  assert_file "$HOME/ran"
+  assert_no_file "$SS_LOCKS_DIR/a"
+  assert_exit 3 ss_with_lock a 1 sh -c 'exit 3'
+  assert_no_file "$SS_LOCKS_DIR/a"
+  hold_lock b 3
+  assert_exit 1 ss_with_lock b 1 touch "$HOME/ran2"
+  assert_no_file "$HOME/ran2"
+}
+
+test_atomic_write() {
+  load_lib
+  printf 'one\n' | ss_atomic_write "$HOME/d/f"
+  assert_eq one "$(cat "$HOME/d/f")"
+  printf 'two\n' | ss_atomic_write "$HOME/d/f"
+  assert_eq two "$(cat "$HOME/d/f")"
+  assert_eq 1 "$(ls -A "$HOME/d" | wc -l | tr -d ' ')" "no temp file is left"
+}
+
+test_jobs_set_wait_gives_up() {
+  load_lib
+  hold_lock file.jobs.P 2
+  assert_exit 1 ss_jobs_set --wait 0.05 P j state=asked
+  assert_no_file "$SS_STATE_DIR/P/jobs"
+  # positive: with no holder the same call writes the row
+  ss_lock_drop file.jobs.P
+  ss_jobs_set --wait 0.05 P j state=asked
+  assert_eq asked "$(ss_jobs_get P j | cut -f4)"
+}
+
+test_tsv_update_failed_cmd_keeps_file() {
+  load_lib
+  printf 'a\tb\n' > "$HOME/f"
+  assert_exit 1 ss_tsv_update "$HOME/f" file.x 1 false
+  assert_eq "$(printf 'a\tb')" "$(cat "$HOME/f")"
+  assert_no_file "$SS_LOCKS_DIR/file.x"
+  # positive: a command that succeeds replaces the file
+  ss_tsv_update "$HOME/f" file.x 1 sed 's/a/z/'
+  assert_eq "$(printf 'z\tb')" "$(cat "$HOME/f")"
+  # missing file: the command reads an empty stdin
+  ss_tsv_update "$HOME/g" - 1 sh -c 'cat; echo new'
+  assert_eq new "$(cat "$HOME/g")"
+}
+
+test_tsv_update_path_with_tab_refused() {
+  load_lib
+  assert_exit 1 ss_tsv_update "$HOME/a$(printf '\t')b" - 1 cat
+  assert_lines 1 "$SS_LOG"
+}
+
+test_jobs_parallel_writes_keep_rows() {
+  load_lib
+  local i
+  for i in $(seq 1 20); do
+    ss_jobs_set P "job$i" state=applied "session-id=s$i" &
+  done
+  wait
+  assert_lines 20 "$SS_STATE_DIR/P/jobs"
+  assert_eq 0 "$(awk -F'\t' 'NF != 6' "$SS_STATE_DIR/P/jobs" | wc -l | tr -d ' ')" "rows with other than 6 fields"
+  assert_eq s7 "$(ss_jobs_get P job7 | cut -f5)"
+}
+
+test_jobs_empty_field_kept() {
+  load_lib
+  ss_jobs_set P j state=asked
+  local row
+  row=$(ss_jobs_get P j)
+  assert_eq asked "$(printf '%s\n' "$row" | cut -f4)"
+  assert_eq "" "$(printf '%s\n' "$row" | cut -f5)"
+  assert_eq 6 "$(printf '%s\n' "$row" | awk -F'\t' '{print NF}')"
+  # a later set of one column keeps the other columns, empty ones included
+  ss_jobs_set P j last-cost=40
+  row=$(ss_jobs_get P j)
+  assert_eq asked "$(printf '%s\n' "$row" | cut -f4)"
+  assert_eq 40 "$(printf '%s\n' "$row" | cut -f6)"
+  assert_eq 6 "$(printf '%s\n' "$row" | awk -F'\t' '{print NF}')"
+  # a value can be cleared
+  ss_jobs_set P j state=
+  assert_eq "" "$(ss_jobs_get P j | cut -f4)"
+}
+
+test_jobs_get_del_list() {
+  load_lib
+  assert_exit 1 ss_jobs_get P nope
+  ss_jobs_set P a state=applied
+  ss_jobs_set P b state=applied
+  assert_eq "a b" "$(ss_jobs_list P | tr '\n' ' ' | sed 's/ $//')"
+  ss_jobs_del P a
+  assert_exit 1 ss_jobs_get P a
+  ss_jobs_get P b >/dev/null
+  # a job named like a number does not match another number
+  ss_jobs_set P 1 state=x
+  ss_jobs_set P 01 state=y
+  assert_eq x "$(ss_jobs_get P 1 | cut -f4)"
+  assert_eq y "$(ss_jobs_get P 01 | cut -f4)"
+}
+
+test_tsv_value_with_tab_refused() {
+  load_lib
+  assert_exit 1 ss_jobs_set P j state="$(printf 'a\tb')"
+  assert_lines 1 "$SS_LOG"
+  assert_no_file "$SS_STATE_DIR/P/jobs"
+  assert_exit 1 ss_jobs_set P j state="$(printf 'a\nb')"
+  assert_exit 1 ss_jobs_set P j nocolumn=x
+  # positive: a clean value is written
+  ss_jobs_set P j state=ok
+  assert_eq ok "$(ss_jobs_get P j | cut -f4)"
+}
+
+test_ledger_month_sum() {
+  load_lib
+  ss_ledger_add 2026-11 P a 120
+  ss_ledger_add 2026-11 P a 30
+  ss_ledger_add 2026-11 P b 5
+  ss_ledger_add 2026-10 P a 999
+  assert_eq 150 "$(ss_ledger_sum 2026-11 P a)"
+  assert_eq 155 "$(ss_ledger_sum 2026-11)"
+  assert_eq 0 "$(ss_ledger_sum 2026-12)"
+  ss_ledger_has 2026-11 P a
+  assert_exit 1 ss_ledger_has 2026-11 P c
+  assert_exit 1 ss_ledger_add 2026-11 P a abc
+}
+
+test_usd_to_cents() {
+  load_lib
+  assert_eq 2000 "$(ss_usd_to_cents 20)"
+  assert_eq 50 "$(ss_usd_to_cents 0.5)"
+  assert_eq 123 "$(ss_usd_to_cents 1.234)"
+  assert_eq 5 "$(ss_usd_to_cents 0.05)"
+  assert_exit 1 ss_usd_to_cents abc
+  assert_exit 1 ss_usd_to_cents ''
+  assert_exit 1 ss_usd_to_cents -1
+  assert_eq '"2000"' "$(ss_cents_amount 2000)"
+}
+
+test_config_default_cap() {
+  load_lib
+  assert_eq 150 "$(ss_config_get monthly-cap-usd 150)"
+  mkdir -p "$SS_STATE_DIR"
+  printf 'other: 1\nmonthly-cap-usd: 90\n' > "$SS_CONFIG"
+  assert_eq 90 "$(ss_config_get monthly-cap-usd 150)"
+  assert_eq 7 "$(ss_config_get absent-key 7)"
+}
+
+test_hash_hex_only() {
+  load_lib
+  assert_eq ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad "$(printf abc | ss_hash)"
+}
+
+test_value_tables() {
+  load_lib
+  assert_eq 20 "$SS_RESOURCE_MARGIN"
+  assert_eq 22 "$SS_THREAD_ROTATE_AT"
+  assert_eq 86400 "$SS_UPLOAD_EXPIRY_SECS"
+  assert_eq 10 "$SS_LOCK_WAIT"
+  assert_eq 0.05 "$SS_HOOK_FILE_LOCK_WAIT"
+  assert_eq 523239424 "$SS_UPLOAD_MAX"
+  assert_eq 1800 "$SS_WAIT_BOUND_SECS"
+  assert_eq end_turn "$SS_OK_STOP_REASONS"
+  assert_eq 0 "$SS_LIST_RETRY_SLEEP" "the runner value wins"
+}
+
+test_no_forbidden_forms_in_lib() {
+  local f hits
+  f="$REPO/scripts/lib.sh"
+  hits=$(grep -nE 'date +-[rdj]|stat +-|sed +-i|BASHPID|find .*-printf|readlink +-f|grep +-P|xargs +-r|timeout ' "$f" | grep -v 'ss-platform-probe' || true)
+  assert_eq "" "$hits"
+  # positive: the probe lines carry the tag
+  [ "$(grep -c 'ss-platform-probe' "$f")" -ge 3 ] || fail "probe lines lost their tag"
+}
