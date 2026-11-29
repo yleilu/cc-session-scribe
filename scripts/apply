@@ -193,12 +193,14 @@ _has_lead() {
 # _merge_lock <new-lock> <lock>: write <lock> with the entries of <new-lock> and the entries of
 # the other job pairs in <lock>. The old entries of this job pair go.
 _merge_lock() {
-  local p
+  local p out
   [ -f "$2" ] || { mv "$1" "$2"; return; }
   p="$(ss_export_dir_rel "$AP_PID" "$AP_JOB")/" || return 1
-  jq -s --arg p "$p" '.[0] as $old | .[1]
+  # The jq result goes to a variable first: a failed jq never writes an empty lock file.
+  out=$(jq -s --arg p "$p" '.[0] as $old | .[1]
     | .resources = (($old.resources // {} | with_entries(select(.key | startswith($p) | not))) + .resources)' \
-    "$2" "$1" | ss_atomic_write "$2" || return 1
+    "$2" "$1") && [ -n "$out" ] || return 1
+  printf '%s\n' "$out" | ss_atomic_write "$2" || return 1
   rm -f "$1"
 }
 

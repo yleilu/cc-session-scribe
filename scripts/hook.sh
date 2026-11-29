@@ -110,8 +110,9 @@ _jobs_row() {
 # _source <i>: sets J_SRC[i], J_LDIFF[i] and, for a disk job, J_JH[i]. For a git job, writes the
 # tree lines of the job dir to $H_TMP/<i>, in the form of ss_job_hash. The same values as
 # ss_job_source and ss_job_hash. A job dir whose canonical path is not
-# <root>/.claude/agents/<name> (a symlink on the way), or that the tree of the root holds as one
-# entry (a symlink or a commit), takes the lib functions, so the hook and apply always agree.
+# <root>/.claude/agents/<name> (a symlink on the way), that the tree of the root holds as one
+# entry (a symlink or a commit), that is its own repository, or whose root is not a repository,
+# takes the lib functions, so the hook and apply always agree.
 _source() {
   local i="$1" root="${J_ROOT[$1]}" jd="${J_DIR[$1]}" rel name rc=0
   J_SRC[$i]=disk J_LDIFF[$i]=0 J_JH[$i]=''
@@ -122,6 +123,9 @@ _source() {
   # The root is canonical, so the job dir is canonical when no part below the root is a link.
   [ ! -L "$root/.claude" ] && [ ! -L "$root/.claude/agents" ] && [ ! -L "$jd" ] || rc=2
   [ "${H_TOK[$_ri]}" != 2 ] || rc=2
+  # A job dir that is its own repository, or a root that is not one: only the lib knows the
+  # repository of the job dir.
+  [ ! -e "$jd/.git" ] && [ "${H_TOK[$_ri]}" != 0 ] || rc=2
   if [ "$rc" = 0 ] && [ "${H_TOK[$_ri]}" = 1 ]; then
     _ss_job_files "$jd" | SS_TREE="${H_TREE[$_ri]}" SS_P="$rel" awk -F'\t' -v out="$H_TMP/$i" '
       BEGIN { p = ENVIRON["SS_P"]; d = substr(p, 1, length(p) - 1); n = split(ENVIRON["SS_TREE"], l, "\n")

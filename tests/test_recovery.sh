@@ -261,3 +261,13 @@ test_recovery_not_run_when_lock_holds_lead() {
   assert_not_contains "$out" 'recovered'
   assert_eq 0 "$(stub_ant_count beta:agents.list)"
 }
+
+# A lock file that jq cannot read stays as it is: the merge writes no empty lock file.
+test_recovery_merge_keeps_unreadable_lock() {
+  setup_apply
+  mk_job "$HOME/r" b
+  stub_lists_with_names "$PID" b
+  printf 'not json\n' > "$(ss_lockfile "$PID")"
+  assert_exit 1 apply_cmd b --yes
+  assert_eq 'not json' "$(cat "$(ss_lockfile "$PID")")"
+}

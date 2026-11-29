@@ -483,3 +483,98 @@ test_hook_mktemp_failure_logged() {
   assert_eq 0 "$rc"
   assert_contains "$(cat "$SS_LOG")" 'hook-skip reason=mktemp'
 }
+
+# gate_follows_lib <pid> <job> <job-dir>: after a change, the gate took the path that the source
+# and the hash of the lib give: a background apply for a git source, an ask with the lib hash for
+# a disk source.
+gate_follows_lib() {
+  local src
+  src=$(ss_job_source "$3")
+  if [ "$src" = git ]; then
+    wait_for_path "$HOME/.stub/apply.log"
+  else
+    assert_eq asked "$(row_col "$1" "$2" 4)"
+    assert_eq "$(ss_job_hash "$3" disk)" "$(row_col "$1" "$2" 2)"
+    assert_no_file "$HOME/.stub/apply.log"
+  fi
+}
+
+# _commit_in <dir> <msg>: commit all files of the repo at <dir>.
+_commit_in() {
+  git -C "$1" add -A .
+  git -C "$1" commit -q -m "$2"
+}
+
+# A job dir that is its own repository inside the project repository: the hook and apply use
+# the source and the hash of the nested repository.
+test_hook_nested_repo_job_dir_agrees_with_apply() {
+  setup_hook
+  local jd="$HOME/r/.claude/agents/n"
+  mk_job_files "$jd"
+  git -C "$jd" init -q
+  _commit_in "$jd" "nested job"
+  mk_applied_row "$PID" n "$jd"
+  ev | hook > "$HOME/out"
+  assert_not_contains "$(cat "$HOME/out")" 'job n '
+  assert_no_file "$HOME/.stub/apply.log"
+  echo 'changed' >> "$jd/scribe/agent.md"
+  _commit_in "$jd" "change"
+  ev | hook > /dev/null
+  gate_follows_lib "$PID" n "$jd"
+}
+
+# A root that is not a repository, with a job dir that is a repository.
+test_hook_repo_job_dir_in_plain_root_agrees_with_apply() {
+  setup_hook
+  local d="$HOME/d" jd dp
+  jd="$d/.claude/agents/j"
+  mk_job_files "$jd"
+  git -C "$jd" init -q
+  _commit_in "$jd" "job"
+  dp=$(ss_encode "$(_ss_canon "$d")")
+  mk_applied_row "$dp" j "$jd"
+  stop_event "$d" s1 "$T" | hook > "$HOME/out"
+  assert_eq '' "$(cat "$HOME/out")"
+  assert_no_file "$HOME/.stub/apply.log"
+  echo 'changed' >> "$jd/scribe/agent.md"
+  _commit_in "$jd" "change"
+  stop_event "$d" s1 "$T" | hook > /dev/null
+  gate_follows_lib "$dp" j "$jd"
+}
+
+# HEAD holds a symlink at the job dir, and the work tree holds a real dir there.
+test_hook_tree_symlink_over_real_dir_agrees_with_apply() {
+  setup_hook
+  mk_job_files "$HOME/elsewhere/j"
+  rm -rf "$JD"
+  ln -s "$HOME/elsewhere/j" "$JD"
+  _commit_in "$HOME/r" "link job"
+  rm "$JD"
+  mk_job_files "$JD"
+  mk_applied_row "$PID" j "$JD"
+  assert_eq disk "$(ss_job_source "$JD")"
+  ev | hook > "$HOME/out"
+  assert_eq '' "$(cat "$HOME/out")"
+  assert_no_file "$HOME/.stub/apply.log"
+}
+
+# A submodule at the job dir: the tree holds a commit entry there.
+test_hook_submodule_job_dir_agrees_with_apply() {
+  setup_hook
+  mk_job_files "$HOME/sub/j"
+  git -C "$HOME/sub/j" init -q
+  _commit_in "$HOME/sub/j" "job"
+  rm -rf "$JD"
+  git -C "$HOME/r" rm -rq .claude/agents/j
+  git -C "$HOME/r" commit -q -m "drop job"
+  git -C "$HOME/r" -c protocol.file.allow=always submodule add -q "$HOME/sub/j" .claude/agents/j
+  git -C "$HOME/r" commit -q -m "submodule job"
+  mk_applied_row "$PID" j "$JD"
+  ev | hook > "$HOME/out"
+  assert_eq '' "$(cat "$HOME/out")"
+  assert_no_file "$HOME/.stub/apply.log"
+  echo 'changed' >> "$JD/scribe/agent.md"
+  _commit_in "$JD" "change"
+  ev | hook > /dev/null
+  gate_follows_lib "$PID" j "$JD"
+}
