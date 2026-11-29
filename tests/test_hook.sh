@@ -1,0 +1,395 @@
+# Tests of scripts/hook.sh: the Stop hook. The removal step, the notices, the apply gate,
+# the ask path, the dispatch files, the count cadence and the fork of the sender.
+
+hook() { "$REPO/scripts/hook.sh"; }
+row_col() { ss_jobs_get "$1" "$2" | cut -f"$3"; }
+reason() { jq -r '.reason' "$HOME/out"; }
+cpid() { ss_claude_id; }
+
+# recommit <job-dir> <extra lead line>...: rewrite the job files of the dir, and commit.
+recommit() {
+  local jd="$1" root
+  shift
+  root=$(cd "$jd/../../.." && pwd -P)
+  mk_job_files "$jd" "$@"
+  git -C "$root" add .claude
+  git -C "$root" commit -q -m "change job"
+}
+
+# mk_global <job> [<extra lead line>...]: a committed global job under ~/.claude, applied.
+mk_global() {
+  local job="$1"
+  shift
+  mk_job "$HOME/.claude" "$job" "$@"
+  mk_applied_row "$(cpid)" "$job" "$(ss_claude_root)/.claude/agents/$job"
+}
+
+test_hook_exit0_bad_json() {
+  load_lib
+  local rc=0
+  echo 'not json' | hook > "$HOME/out" || rc=$?
+  assert_eq 0 "$rc"
+  assert_eq '' "$(cat "$HOME/out")"
+  assert_contains "$(cat "$SS_LOG")" 'hook-skip reason=input'
+}
+
+# Positive twin: a valid event with no job reaches the job set and logs no input skip.
+test_hook_valid_event_no_input_skip() {
+  setup_hook
+  ev | hook > "$HOME/out"
+  [ ! -f "$SS_LOG" ] || assert_not_contains "$(cat "$SS_LOG")" 'reason=input'
+}
+
+test_hook_new_job_asks() {
+  setup_hook
+  ev | hook > "$HOME/out"
+  assert_eq block "$(jq -r .decision "$HOME/out")"
+  assert_contains "$(reason)" "scripts/apply' j"
+  assert_contains "$(reason)" "cd '$(_ss_canon "$HOME/r")' && '"
+  assert_contains "$(reason)" "scripts/apply' j --yes"
+  assert_eq asked "$(row_col "$PID" j 4)"
+  assert_eq "$(ss_job_hash "$JD" git)" "$(row_col "$PID" j 2)"
+}
+
+test_hook_active_no_message() {
+  setup_hook
+  ev true | hook > "$HOME/out"
+  assert_eq '' "$(cat "$HOME/out")"
+  assert_exit 1 ss_jobs_get "$PID" j
+}
+
+test_hook_after_no_same_hash_silent() {
+  setup_hook
+  ev | hook > "$HOME/out"
+  assert_contains "$(cat "$HOME/out")" block
+  ev | hook > "$HOME/out"
+  assert_eq '' "$(cat "$HOME/out")"
+}
+
+test_hook_asked_new_commit_asks_again() {
+  setup_hook
+  ev | hook > /dev/null
+  local old
+  old=$(row_col "$PID" j 2)
+  recommit "$JD" 'scribe-cadence: 2h'
+  ev | hook > "$HOME/out"
+  assert_eq block "$(jq -r .decision "$HOME/out")"
+  assert_ne "$old" "$(row_col "$PID" j 2)"
+  assert_eq "$(ss_job_hash "$JD" git)" "$(row_col "$PID" j 2)"
+}
+
+test_hook_committed_change_background_apply() {
+  setup_hook
+  mk_applied_row "$PID" j "$JD"
+  recommit "$JD" 'scribe-cadence: 2h'
+  ev | hook > "$HOME/out"
+  assert_eq '' "$(cat "$HOME/out")"
+  wait_for_path "$HOME/.stub/apply.log"
+  assert_eq "--background $(_ss_canon "$HOME/r") j" "$(cat "$HOME/.stub/apply.log")"
+}
+
+# Positive twin of the next test: the applied row with no change forks nothing.
+test_hook_applied_no_change_no_action() {
+  setup_hook
+  mk_applied_row "$PID" j "$JD"
+  ev | hook > "$HOME/out"
+  assert_eq '' "$(cat "$HOME/out")"
+  assert_no_file "$HOME/.stub/apply.log"
+}
+
+test_hook_uncommitted_edit_no_action() {
+  setup_hook
+  mk_applied_row "$PID" j "$JD"
+  local old
+  old=$(row_col "$PID" j 2)
+  mk_job_files "$JD" 'scribe-cadence: 2h' 'skills: [s]'
+  ev | hook > "$HOME/out"
+  assert_eq '' "$(cat "$HOME/out")"
+  assert_eq "$old" "$(row_col "$PID" j 2)"
+  assert_no_file "$HOME/.stub/apply.log"
+}
+
+test_hook_disk_change_asks() {
+  setup_hook
+  local d="$HOME/d" jd dp
+  jd="$d/.claude/agents/j"
+  mk_job_files "$jd"
+  dp=$(ss_encode "$(_ss_canon "$d")")
+  mk_applied_row "$dp" j "$jd"
+  echo 'changed' >> "$jd/scribe/agent.md"
+  stop_event "$d" s1 "$T" | hook > "$HOME/out"
+  assert_eq block "$(jq -r .decision "$HOME/out")"
+  assert_eq asked "$(row_col "$dp" j 4)"
+  stop_event "$d" s1 "$T" | hook > "$HOME/out"
+  assert_eq '' "$(cat "$HOME/out")"
+  assert_no_file "$HOME/.stub/apply.log"
+}
+
+test_hook_disk_skill_only_background() {
+  setup_hook
+  local d="$HOME/d" jd dp
+  jd="$d/.claude/agents/j"
+  mk_job_files "$jd" 'skills: [s]'
+  mkdir -p "$d/.claude/skills/s"
+  echo one > "$d/.claude/skills/s/SKILL.md"
+  dp=$(ss_encode "$(_ss_canon "$d")")
+  mk_applied_row "$dp" j "$jd"
+  stop_event "$d" s1 "$T" | hook > "$HOME/out"
+  assert_eq '' "$(cat "$HOME/out")"
+  assert_no_file "$HOME/.stub/apply.log"
+  echo two > "$d/.claude/skills/s/SKILL.md"
+  stop_event "$d" s1 "$T" | hook > "$HOME/out"
+  assert_eq '' "$(cat "$HOME/out")"
+  wait_for_path "$HOME/.stub/apply.log"
+  assert_contains "$(cat "$HOME/.stub/apply.log")" "--background $(_ss_canon "$d") j"
+}
+
+test_hook_skill_unresolved_no_action() {
+  setup_hook
+  recommit "$JD" 'skills: [missing]'
+  ev | hook > "$HOME/out"
+  assert_eq '' "$(cat "$HOME/out")"
+  assert_exit 1 ss_jobs_get "$PID" j
+  assert_contains "$(cat "$SS_LOG")" 'reason=skill-unresolved'
+}
+
+test_hook_lock_missing_asks_first() {
+  setup_hook
+  mk_applied_row "$PID" j "$JD"
+  rm -f "$(ss_lockfile "$PID")"
+  recommit "$JD" 'scribe-cadence: 2h'
+  ev | hook > "$HOME/out"
+  assert_contains "$(reason)" 'lock file of the project is missing'
+  assert_contains "$(reason)" "scripts/apply' j"
+  assert_no_file "$HOME/.stub/apply.log"
+}
+
+# The recovery trigger is per job: job a recovered and wrote the lock file again, job b
+# still has no lead agent in it, so b takes the recovery path and a does not.
+test_hook_lock_without_job_lead_asks_recovery() {
+  setup_hook
+  mk_job "$HOME/r" a
+  mk_job "$HOME/r" b
+  mk_applied_row "$PID" a "$HOME/r/.claude/agents/a"
+  mk_applied_row "$PID" b "$HOME/r/.claude/agents/b"
+  mk_applied_row "$PID" j "$JD"
+  ev | hook > "$HOME/out"
+  assert_eq '' "$(cat "$HOME/out")"
+  mk_lockfile_for "$PID" a 1 -
+  mk_applied_row "$PID" j "$JD"
+  ev | hook > "$HOME/out"
+  assert_contains "$(reason)" "job b is new or changed"
+  assert_contains "$(reason)" 'lock file of the project is missing'
+  assert_not_contains "$(reason)" "job a "
+  assert_not_contains "$(reason)" "job j "
+}
+
+test_hook_credential_reminder() {
+  setup_hook
+  recommit "$JD" 'services:' '  - name: linear' '    credential: "env:LINEAR_API_KEY"' '    hosts: [api.linear.app]'
+  mk_applied_row "$PID" j "$JD" needs-credential
+  ev | hook > "$HOME/out"
+  assert_contains "$(reason)" "scripts/credential' set j linear"
+  assert_contains "$(reason)" "scripts/apply' j"
+  assert_eq needs-credential "$(row_col "$PID" j 4)"
+  ev true | hook > "$HOME/out"
+  assert_eq '' "$(cat "$HOME/out")"
+}
+
+test_hook_removal_step() {
+  setup_hook
+  recommit "$JD" 'dream-schedule: "08:00"'
+  mk_applied_row "$PID" j "$JD"
+  "$REPO/scripts/schedule" install "$PID" j dream 08:00 "$HOME/r" > /dev/null
+  assert_eq 1 "$("$REPO/scripts/schedule" list "$PID" j | wc -l | tr -d ' ')"
+  git -C "$HOME/r" rm -rq .claude/agents/j
+  git -C "$HOME/r" commit -q -m "remove job"
+  ev | hook > "$HOME/out"
+  assert_eq '' "$(cat "$HOME/out")"
+  assert_exit 1 ss_jobs_get "$PID" j
+  assert_eq 0 "$("$REPO/scripts/schedule" list "$PID" j | wc -l | tr -d ' ')"
+  assert_contains "$(cat "$SS_LOG")" ' j removed'
+}
+
+# Positive twin: a job whose lead lost the key is removed too; a job still present stays.
+test_hook_removal_keeps_present_job() {
+  setup_hook
+  mk_job "$HOME/r" a
+  mk_applied_row "$PID" a "$HOME/r/.claude/agents/a"
+  mk_applied_row "$PID" j "$JD"
+  sed 's/^cc-session-scribe: a$/x-other: a/' "$HOME/r/.claude/agents/a/agent.md" > "$HOME/lead"
+  mv "$HOME/lead" "$HOME/r/.claude/agents/a/agent.md"
+  ev | hook > /dev/null
+  assert_exit 1 ss_jobs_get "$PID" a
+  assert_eq applied "$(row_col "$PID" j 4)"
+}
+
+test_hook_disabled_global_keeps_row() {
+  setup_hook
+  mk_global g
+  mk_applied_row "$PID" j "$JD"
+  printf 'g\n' > "$HOME/r/.claude/agents/disabled-jobs"
+  ev | hook > "$HOME/out"
+  assert_eq applied "$(row_col "$(cpid)" g 4)"
+  assert_no_file "$(dispatch_file "$(cpid)" g s1)"
+}
+
+test_hook_prints_notice_once() {
+  setup_hook
+  mk_applied_row "$PID" j "$JD"
+  mkdir -p "$SS_STATE_DIR/$PID/j"
+  printf '2026-11-29T10:00:00+0000 copy failed: a\n2026-11-29T10:00:01+0000 copy failed: b\n' \
+    > "$SS_STATE_DIR/$PID/j/notice"
+  ev | hook > "$HOME/out"
+  assert_contains "$(reason)" 'cc-session-scribe: job j: write-back error: 2026-11-29T10:00:00+0000 copy failed: a'
+  assert_contains "$(reason)" 'copy failed: b'
+  assert_no_file "$SS_STATE_DIR/$PID/j/notice"
+  ev | hook > "$HOME/out"
+  assert_eq '' "$(cat "$HOME/out")"
+}
+
+test_hook_active_keeps_notice() {
+  setup_hook
+  mk_applied_row "$PID" j "$JD"
+  mkdir -p "$SS_STATE_DIR/$PID/j"
+  printf 'x copy failed\n' > "$SS_STATE_DIR/$PID/j/notice"
+  ev true | hook > "$HOME/out"
+  assert_eq '' "$(cat "$HOME/out")"
+  assert_file "$SS_STATE_DIR/$PID/j/notice"
+}
+
+test_hook_count_due_forks_sender() {
+  setup_hook
+  mk_applied_row "$PID" j "$JD"
+  mk_transcript "$T" 5
+  ev | hook > "$HOME/out"
+  wait_for_path "$HOME/.stub/send.log"
+  assert_eq "$(_ss_canon "$HOME/r") j scribe --cc-session s1 --lines 5" "$(cat "$HOME/.stub/send.log")"
+  assert_eq 0 "$(cat "$(dispatch_file "$PID" j s1)")"
+}
+
+test_hook_not_due_no_fork() {
+  setup_hook
+  mk_applied_row "$PID" j "$JD"
+  mkdir -p "$(dirname "$(dispatch_file "$PID" j s1)")"
+  echo 6 > "$(dispatch_file "$PID" j s1)"
+  mk_transcript "$T" 10
+  ev | hook > /dev/null
+  assert_no_file "$HOME/.stub/send.log"
+}
+
+test_hook_creates_dispatch_zero() {
+  setup_hook
+  recommit "$JD" 'scribe-cadence: 30m'
+  mk_applied_row "$PID" j "$JD"
+  mk_transcript "$T" 50
+  ev | hook > /dev/null
+  assert_eq 0 "$(cat "$(dispatch_file "$PID" j s1)")"
+  assert_no_file "$HOME/.stub/send.log"
+}
+
+test_hook_off_cadence_never_sends() {
+  setup_hook
+  recommit "$JD" 'scribe-cadence: off' 'dream-schedule: "08:00"'
+  mk_applied_row "$PID" j "$JD"
+  local i=0
+  while [ "$i" -lt 10 ]; do
+    i=$((i + 1))
+    mk_transcript "$T" $((i * 5))
+    ev | hook > /dev/null
+  done
+  assert_no_file "$HOME/.stub/send.log"
+  assert_no_file "$(dispatch_file "$PID" j s1)"
+}
+
+test_hook_global_dispatch_in_claude_dir() {
+  setup_hook
+  mk_global g
+  mk_applied_row "$PID" j "$JD"
+  ev | hook > "$HOME/out"
+  assert_eq '' "$(cat "$HOME/out")"
+  assert_eq 0 "$(cat "$(dispatch_file "$(cpid)" g s1)")"
+  assert_no_file "$(dispatch_file "$PID" g s1)"
+}
+
+test_hook_file_lock_held_skips_write() {
+  setup_hook
+  hold_lock "file.jobs.$PID" 3
+  local rc=0
+  ev | hook > "$HOME/out" || rc=$?
+  assert_eq 0 "$rc"
+  assert_exit 1 ss_jobs_get "$PID" j
+}
+
+test_hook_fork_has_no_stdin() {
+  setup_hook
+  mk_applied_row "$PID" j "$JD"
+  mk_transcript "$T" 5
+  ev | hook > /dev/null
+  wait_for_path "$HOME/.stub/send.stdin"
+  assert_eq empty "$(cat "$HOME/.stub/send.stdin")"
+}
+
+test_hook_merge_worktree_change_ignored() {
+  setup_hook
+  mk_applied_row "$PID" j "$JD"
+  git -C "$HOME/r" worktree add -q "$HOME/w" -b w
+  recommit "$HOME/w/.claude/agents/j" 'scribe-cadence: 2h'
+  local before
+  before=$(cat "$SS_STATE_DIR/$PID/jobs")
+  stop_event "$HOME/w" s1 "$T" | hook > "$HOME/out"
+  assert_eq '' "$(cat "$HOME/out")"
+  assert_eq "$before" "$(cat "$SS_STATE_DIR/$PID/jobs")"
+  assert_no_file "$HOME/.stub/apply.log"
+}
+
+test_hook_unreadable_frontmatter_skips_job() {
+  setup_hook
+  mk_job "$HOME/r" bad
+  {
+    echo '---'
+    echo 'cc-session-scribe: bad'
+    echo 'write-back: |'
+    echo '  - a'
+    echo "name: cc-session-scribe/<project-id>/bad"
+    echo '---'
+    echo 'Body.'
+  } > "$HOME/r/.claude/agents/bad/agent.md"
+  git -C "$HOME/r" commit -qam "bad lead"
+  mk_applied_row "$PID" j "$JD"
+  ss_jobs_set "$PID" bad state=applied
+  local rc=0
+  ev | hook > "$HOME/out" || rc=$?
+  assert_eq 0 "$rc"
+  assert_contains "$(cat "$SS_LOG")" 'job=bad reason=frontmatter'
+  assert_eq applied "$(row_col "$PID" bad 4)"
+}
+
+test_hook_path_with_space() {
+  setup_hook
+  local r="$HOME/My Projects/a.b"
+  mk_job "$r" j
+  stop_event "$r" s1 "$T" | hook > "$HOME/out"
+  assert_eq block "$(jq -r .decision "$HOME/out")"
+  assert_contains "$(reason)" "cd '$(_ss_canon "$r")' && '"
+  assert_eq asked "$(row_col "$(ss_encode "$(_ss_canon "$r")")" j 4)"
+}
+
+# Smoke test only: it catches a large slowdown. Task 24 measures the 100 ms rule on the VM.
+# The bound 0.5 s comes from a measurement on the VM (2026-11-29): this setup takes 0.28 to
+# 0.32 s under bash 5 and bash 3.2, of which ss_job_set alone takes 0.13 s.
+test_hook_fast_path_smoke() {
+  setup_hook
+  mk_job "$HOME/r" a
+  mk_applied_row "$PID" a "$HOME/r/.claude/agents/a"
+  mk_applied_row "$PID" j "$JD"
+  mk_global g
+  ev | hook > "$HOME/out"
+  assert_eq '' "$(cat "$HOME/out")"
+  local secs TIMEFORMAT=%R
+  ev > "$HOME/event"
+  secs=$( { time hook < "$HOME/event" > "$HOME/out"; } 2>&1 )
+  assert_eq '' "$(cat "$HOME/out")"
+  echo "hook fast path: ${secs} s" >&2
+  awk -v s="$secs" 'BEGIN { exit !(s + 0 < 0.5) }' || fail "the hook took ${secs} s"
+}

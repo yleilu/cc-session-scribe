@@ -357,3 +357,42 @@ date_epoch_next_month() {
   h=${hms%%:*} m=${hms#*:} m=${m%%:*} s=${hms##*:}
   printf '%s\n' $((e - 10#$h * 3600 - 10#$m * 60 - 10#$s + 10))
 }
+
+# mk_applied_row <project-id> <job> <job-dir> [<state>]: a jobs row with the current job-hash
+# and skill-hash and the state (default applied), and the entries of the job pair in the lock
+# file of the project (mk_lockfile_for, version 1, no vault). The entries of the other job
+# pairs in the lock file stay.
+mk_applied_row() {
+  local pid="$1" job="$2" jd="$3" state="${4:-applied}" root src jh sh lock
+  root=$(cd "$jd/../../.." && pwd -P)
+  src=$(ss_job_source "$jd")
+  jh=$(ss_job_hash "$jd" "$src")
+  sh=$(ss_skill_hash "$root" "$(ss_fm_json "$jd/agent.md")")
+  ss_jobs_set "$pid" "$job" "job-hash=$jh" "skill-hash=$sh" "state=$state"
+  lock=$(ss_lockfile "$pid")
+  if [ -f "$lock" ]; then
+    mv "$lock" "$lock.old"
+    mk_lockfile_for "$pid" "$job" 1 -
+    jq -s '(.[0].resources + .[1].resources) as $r | .[0] | .resources = $r' "$lock.old" "$lock" > "$lock.new"
+    mv "$lock.new" "$lock"
+    rm -f "$lock.old"
+  else
+    mk_lockfile_for "$pid" "$job" 1 -
+  fi
+}
+
+# setup_hook: setup_apply, the recorders as SS_SEND_CMD and SS_APPLY_CMD, and T: a 3-line
+# transcript s1.jsonl in the Claude Code projects dir of $PID. The cwd is $HOME/r.
+setup_hook() {
+  setup_apply
+  SS_SEND_CMD="$REPO/tests/stub/record-send"
+  SS_APPLY_CMD="$REPO/tests/stub/record-apply"
+  export SS_SEND_CMD SS_APPLY_CMD
+  T="$HOME/.claude/projects/$PID/s1.jsonl"
+  mk_transcript "$T" 3
+}
+
+# ev [true|false]: the Stop event of the session s1 in $HOME/r with the transcript T.
+ev() {
+  stop_event "$HOME/r" s1 "$T" "${1:-false}"
+}

@@ -1,0 +1,4 @@
+#!/usr/bin/env bash
+# Stub of scripts/apply: appends its argv to $HOME/.stub/apply.log, one line for each call.
+mkdir -p "$HOME/.stub"
+printf '%s\n' "$*" >> "$HOME/.stub/apply.log"

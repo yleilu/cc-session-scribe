@@ -1,72 +1,381 @@
-#!/bin/bash
-# hook.sh — Stop-hook front-end (M1). Fast path; always exits 0 (never blocks
-# the user's turn). Discovers jobs, gates each per its own (session,job) cursor +
-# cadence, and forks one dispatcher per DUE job with that job's diff slice.
+#!/usr/bin/env bash
+# hook.sh: the Stop hook. Serves docs/specs/scribe.md -> Triggers and the hook, The dispatch
+# files, and docs/specs/overview.md -> Apply gate (the removal step, the gate, the ask path).
+# Reads the Stop event on stdin. Always exits 0. Its only stdout is
+# {"decision":"block","reason":<message>} (D1), when the message is not empty.
+# It never waits for a send, a collect or an apply: it forks them with no stdin.
+# The fast path must stay inside 100 ms: each git command runs one time for each root, one
+# shasum call hashes all git jobs, and a field split uses parameter expansion, not a fork.
+set -u
+SS_SELF_DIR="$(cd "$(dirname "$0")" && pwd)"
+. "$SS_SELF_DIR/lib.sh"
 
-set -euo pipefail
-SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
-source "$SCRIPT_DIR/lib.sh"
+SS_SEND_CMD="${SS_SEND_CMD:-$SS_PLUGIN_ROOT/scripts/send}"
+SS_APPLY_CMD="${SS_APPLY_CMD:-$SS_PLUGIN_ROOT/scripts/apply}"
+H_SCHED="$SS_PLUGIN_ROOT/scripts/schedule"
+H_MSG=''          # the message, one line for each item
+H_ACTIVE=false    # stop_hook_active of the event
+H_LINES=''        # the transcript line count, read once when a job needs it
+H_TMP=''          # the temp dir of this run
 
-# Self-exclusion: never observe our own worker sessions.
-[[ "${CC_SESSION_SCRIBE_WORKER:-}" == "1" ]] && exit 0
+_say() { H_MSG="$H_MSG${H_MSG:+$SS_NL}$1"; }
 
-PAYLOAD="$(cat)"
-SESSION_ID="$(printf '%s' "$PAYLOAD" | jq -r '.session_id // empty' 2>/dev/null || true)"
-TRANSCRIPT_PATH="$(printf '%s' "$PAYLOAD" | jq -r '.transcript_path // empty' 2>/dev/null || true)"
-CWD="$(printf '%s' "$PAYLOAD" | jq -r '.cwd // empty' 2>/dev/null || true)"
+# _q <text>: the text in single quotes, each single quote inside as '\''.
+_q() {
+  local sq="'" bs='\'
+  printf "'%s'" "${1//$sq/$sq$bs$sq$sq}"
+}
 
-[[ -z "$SESSION_ID" || -z "$TRANSCRIPT_PATH" ]] && exit 0
-[[ -f "$TRANSCRIPT_PATH" ]] || exit 0
+# _fork <cmd> <args...>: run the command in the background, with no stdin and no output.
+_fork() {
+  nohup "$@" </dev/null >/dev/null 2>&1 &
+}
 
-PROJECT="$(basename "$CWD" 2>/dev/null || echo unknown)"
-[[ "$CWD" == "$HOME/.claude"* ]] && PROJECT="dot-claude"
+# _field <tsv-line> <n>: sets _f to field n (1-based). An empty field stays empty.
+_field() {
+  local l="$1$SS_TAB" i=1
+  while [ "$i" -lt "$2" ]; do l=${l#*"$SS_TAB"}; i=$((i + 1)); done
+  _f=${l%%"$SS_TAB"*}
+}
 
-ss_state_init
-CURRENT="$(ss_transcript_lines "$TRANSCRIPT_PATH")"
-NOW_TS="$(date +%s)"
-DATE="$(date +%Y-%m-%d)"
-NOW_HM="$(date +%H:%M)"   # local dispatch time (HH:MM); the worker has no wall clock of its own
+# --- Facts of each root and project, read one time ---
+# Root i: H_TROOT, H_TOK (1 when HEAD has a tree), H_TREE (ls-tree of .claude/agents),
+# H_DIFF (the paths that differ from HEAD), H_NAMES (_lead_names).
+H_TROOT=() H_TOK=() H_TREE=() H_DIFF=() H_NAMES=()
 
-# Read the transcript once; hand each DUE job its slice since ITS OWN cursor.
-while IFS=$'\t' read -r JOB MODE MANIFEST; do
-  [[ -z "$JOB" ]] && continue
-  WORKER="$(ss_scribe_worker "$JOB" "$MODE")"
-  # job-verify: skip a job whose scribe worker agent isn't registered (it would
-  # otherwise silently run as the default agent).
-  if [[ -z "$(ss_agent_registered "$WORKER")" ]]; then
-    ss_log "hook: skip job=$JOB reason=worker-not-registered worker=$WORKER"
-    continue
+# _lead_names <root>: "<job>\t<job-dir>" for each lead under the root with a key line. Cheap:
+# one grep, no frontmatter reader. A lead that the reader cannot read still shows here.
+_lead_names() {
+  set -- "$1"/.claude/agents/*/agent.md
+  [ -e "$1" ] || return 0
+  grep -H '^cc-session-scribe:' "$@" 2>/dev/null | sed -e "s|/agent\\.md:cc-session-scribe:[[:space:]]*|$SS_TAB|" \
+    -e 's/[[:space:]]#.*$//' -e 's/[[:space:]]*$//' -e "s/$SS_TAB[\"']/$SS_TAB/" -e "s/[\"']\$//" |
+    awk -F'\t' '{ print $2 "\t" $1 }'
+}
+
+# _root_idx <root> [git|names]: sets _ri to the index of the root. With "git" or "names", those
+# facts are read on first use.
+_root_idx() {
+  local i=0 t ok=1
+  while [ "$i" -lt "${#H_TROOT[@]}" ] && [ "${H_TROOT[$i]}" != "$1" ]; do i=$((i + 1)); done
+  _ri=$i
+  if [ "$i" = "${#H_TROOT[@]}" ]; then
+    H_TROOT[$i]=$1 H_TOK[$i]='' H_TREE[$i]='' H_DIFF[$i]='' H_NAMES[$i]=-
   fi
-  THRESH="$(ss_job_cadence_threshold "$MANIFEST")"
+  [ "${2:-}" != names ] || [ "${H_NAMES[$i]}" != - ] || H_NAMES[$i]=$(_lead_names "$1")
+  [ "${2:-}" = git ] && [ -z "${H_TOK[$i]}" ] || return 0
+  t=$(git -C "$1" ls-tree -r HEAD -- .claude/agents 2>/dev/null) || ok=0
+  # A quoted path: the lib functions decide for this root.
+  case $t in *"$SS_TAB\""*) ok=2 ;; esac
+  H_TOK[$i]=$ok H_TREE[$i]=$t
+  [ "$ok" != 1 ] || H_DIFF[$i]=$(git -C "$1" diff --name-only --relative -z HEAD -- .claude/agents 2>/dev/null | tr '\0' '\n')
+}
 
-  CURSOR="$(ss_flock cursors ss_cursor_get "$SESSION_ID" "$JOB")"
-  COUNT="$(ss_count_new_user_msgs "$TRANSCRIPT_PATH" "$CURSOR")"
-  if (( COUNT < THRESH )); then
-    ss_log "hook: skip job=$JOB session=$SESSION_ID count=$COUNT thresh=$THRESH"
-    continue
+# Project p: H_PPID, H_PLEADS (the export dirs of the lock file that hold a lead agent).
+H_PPID=() H_PLEADS=()
+H_RELPRE=''   # the lock key prefix: the key of <pid>/<job> is <prefix><pid>/<job>
+
+# _lock_has_lead <pid> <job>: exit 0 when the lock file of the project holds a lead agent of
+# the job pair. One jq call for each project. The same keys as ss_lock_ids.
+_lock_has_lead() {
+  local i=0 rel lock
+  while [ "$i" -lt "${#H_PPID[@]}" ] && [ "${H_PPID[$i]}" != "$1" ]; do i=$((i + 1)); done
+  if [ -z "$H_RELPRE" ]; then
+    # The export root and the state dir are fixed, so only <pid>/<job> at the end differs.
+    rel=$(ss_export_dir_rel "$1" "$2") || return 1
+    H_RELPRE=${rel%"$1/$2"}
+  fi
+  if [ "$i" = "${#H_PPID[@]}" ]; then
+    lock=$(ss_lockfile "$1")
+    H_PPID[$i]=$1 H_PLEADS[$i]=''
+    [ ! -f "$lock" ] || H_PLEADS[$i]=$(jq -r '.resources // {} | to_entries[]
+      | select(.value.kind == "agent" and .value.id != null and (.key | endswith("/src/agent.md")))
+      | .key | rtrimstr("/src/agent.md")' "$lock" 2>/dev/null)
+  fi
+  case "$SS_NL${H_PLEADS[$i]}$SS_NL" in *"$SS_NL$H_RELPRE$1/$2$SS_NL"*) return 0 ;; esac
+  return 1
+}
+
+# _jobs_row <pid> <job>: sets _row to the jobs row, empty when none. No fork.
+_jobs_row() {
+  local l f="$SS_STATE_DIR/$1/jobs"
+  _row=''
+  [ -f "$f" ] || return 0
+  while IFS= read -r l || [ -n "$l" ]; do
+    case $l in "$2$SS_TAB"* | "$2") _row=$l; return 0 ;; esac
+  done < "$f"
+}
+
+# --- The source and the hash of each job (pass 1) ---
+# _source <i>: sets J_SRC[i], J_LDIFF[i] and, for a disk job, J_JH[i]. For a git job, writes the
+# tree lines of the job dir to $H_TMP/<i>, in the form of ss_job_hash. The same values as
+# ss_job_source and ss_job_hash.
+_source() {
+  local i="$1" root="${J_ROOT[$1]}" jd="${J_DIR[$1]}" rel
+  J_SRC[$i]=disk J_LDIFF[$i]=0 J_JH[$i]=''
+  rel=${jd#"$root"/}/
+  _root_idx "$root" git
+  if [ "$rel" = "$jd/" ] || [ "${H_TOK[$_ri]}" = 2 ]; then
+    J_SRC[$i]=$(ss_job_source "$jd")
+    J_JH[$i]=$(ss_job_hash "$jd" "${J_SRC[$i]}")
+    [ "${J_SRC[$i]}" = disk ] || git -C "$jd" diff --quiet HEAD -- agent.md 2>/dev/null || J_LDIFF[$i]=1
+    return 0
+  fi
+  if [ "${H_TOK[$_ri]}" = 1 ] && _ss_job_files "$jd" | SS_TREE="${H_TREE[$_ri]}" SS_P="$rel" awk -F'\t' -v out="$H_TMP/$i" '
+      BEGIN { p = ENVIRON["SS_P"]; n = split(ENVIRON["SS_TREE"], l, "\n")
+        for (k = 1; k <= n; k++) {
+          split(l[k], f, "\t")
+          if (index(f[2], p) != 1) continue
+          r = substr(f[2], length(p) + 1); print f[1] "\t" r > out
+          if (f[1] ~ / blob /) have[r] = 1
+        } }
+      { any = 1; if (!($0 in have)) { miss = 1; exit } }
+      END { exit (miss || !any) }'; then
+    J_SRC[$i]=git
+    case "$SS_NL${H_DIFF[$_ri]}$SS_NL" in *"$SS_NL${rel}agent.md$SS_NL"*) J_LDIFF[$i]=1 ;; esac
+    return 0
+  fi
+  rm -f "$H_TMP/$i"
+  J_JH[$i]=$(ss_job_hash "$jd" disk)
+}
+
+# _pid_of <root> <n>: the project ID of a root. The job set gives it when a job has that root.
+_pid_of() {
+  local i=0
+  while [ "$i" -lt "$2" ]; do
+    [ "${J_ROOT[$i]}" = "$1" ] && { printf '%s\n' "${J_PID[$i]}"; return 0; }
+    i=$((i + 1))
+  done
+  ss_encode "$1"
+}
+
+# --- The ask texts (D2) ---
+_ask_text() {
+  local job="$1" root="$2" kind="$3" svcs="$4," apply cd svc
+  cd="cd $(_q "$root") &&"
+  apply="$(_q "$SS_PLUGIN_ROOT/scripts/apply")"
+  if [ "$kind" = credential ]; then
+    _say "cc-session-scribe: job $job needs a credential."
+    while [ -n "$svcs" ]; do
+      svc=${svcs%%,*} svcs=${svcs#*,}
+      [ -z "$svc" ] || _say "Run $cd $(_q "$SS_PLUGIN_ROOT/scripts/credential") set $job $svc for the service $svc, when it has no credential."
+    done
+    _say "Or change the services of the job, then run $cd $apply $job."
+    return 0
+  fi
+  _say "cc-session-scribe: job $job is new or changed. Run $cd $apply $job to show the apply plan. Show the plan to the user and ask. On a yes, run $cd $apply $job --yes."
+  [ "$kind" != recovery ] || _say "The lock file of the project is missing. The plan shows which cloud pieces the recovery finds."
+}
+
+# _ask <pid> <job> <root> <kind> <job-hash> [<services>]: the ask path.
+_ask() {
+  [ "$H_ACTIVE" = true ] && return 0
+  _ask_text "$2" "$3" "$4" "${6:-}"
+  [ "$4" = credential ] && return 0
+  ss_jobs_set --wait "$SS_HOOK_FILE_LOCK_WAIT" "$1" "$2" "job-hash=$5" state=asked ||
+    ss_log "$1" "$2" hook-write-skipped reason=file-lock
+}
+
+# --- The removal step and the unreadable leads ---
+# _removal <pid> <root>: remove each row of the jobs file of the project whose job is not in the
+# job set of that project, and whose job dir is gone or has no key.
+_removal() {
+  local pid="$1" job rows
+  rows=$(ss_jobs_list "$pid")
+  [ -n "$rows" ] || return 0
+  while IFS= read -r job; do
+    [ -n "$job" ] || continue
+    case "$SS_NL$H_JSET" in *"$SS_NL$job$SS_TAB$pid$SS_TAB"*) continue ;; esac
+    _root_idx "$2" names
+    case "$SS_NL${H_NAMES[$_ri]}" in *"$SS_NL$job$SS_TAB"*) continue ;; esac
+    if ! ss_jobs_del --wait "$SS_HOOK_FILE_LOCK_WAIT" "$pid" "$job"; then
+      ss_log "$pid" "$job" hook-write-skipped reason=file-lock
+      continue
+    fi
+    "$H_SCHED" remove "$pid" "$job" >/dev/null 2>&1 || ss_log "$pid" "$job" ERROR "schedule remove failed"
+    ss_log "$pid" "$job" removed
+  done <<< "$rows"
+}
+
+# _unreadable <root> <pid>: log each lead of the root that the job set left out because the
+# frontmatter reader cannot read it. Only a lead outside the job set costs a fork.
+_unreadable() {
+  local f line job dir out=0
+  for f in "$1"/.claude/agents/*/agent.md; do
+    [ -f "$f" ] || continue
+    case "$H_JSET$SS_NL" in *"$SS_TAB${f%/agent.md}$SS_TAB"*) ;; *) out=1; break ;; esac
+  done
+  [ "$out" = 1 ] || return 0
+  _root_idx "$1" names
+  while IFS= read -r line; do
+    [ -n "$line" ] || continue
+    job=${line%%"$SS_TAB"*} dir=${line#*"$SS_TAB"}
+    case "$H_JSET$SS_NL" in *"$SS_TAB$dir$SS_TAB"*) continue ;; esac
+    ss_fm_json "$dir/agent.md" >/dev/null 2>&1 || ss_log "$2" "$job" hook-skip "job=$job" reason=frontmatter
+  done <<< "${H_NAMES[$_ri]}"
+}
+
+# --- One job (pass 2): the notices, the gate and the cadence ---
+_job() {
+  local i="$1" sid="$2" tp="$3" job="${J_JOB[$1]}" pid="${J_PID[$1]}" root="${J_ROOT[$1]}"
+  local jh="${J_JH[$1]}" src="${J_SRC[$1]}" fm="${J_FM[$1]}" keys cad nsk svcs state ojh osh
+  local sh='' ar gcase n c count df d
+  keys=${J_KEYS[$1]:-}
+  [ -n "$keys" ] || return 0
+  [ -n "$jh" ] || { ss_log "$pid" "$job" hook-skip "job=$job" reason=no-hash; return 0; }
+  _field "$keys" 1; cad=$_f
+  _field "$keys" 2; nsk=$_f
+  _field "$keys" 3; svcs=$_f
+  _jobs_row "$pid" "$job"
+  _field "$_row" 2; ojh=$_f
+  _field "$_row" 3; osh=$_f
+  _field "$_row" 4; state=$_f
+
+  # Step 4: the notices (D11).
+  n="$SS_STATE_DIR/$pid/$job/notice"
+  if [ "$H_ACTIVE" != true ] && [ -f "$n" ] && mv "$n" "$n.$$" 2>/dev/null; then
+    while IFS= read -r c || [ -n "$c" ]; do
+      [ -z "$c" ] || _say "cc-session-scribe: job $job: write-back error: $c"
+    done < "$n.$$"
+    rm -f "$n.$$"
   fi
 
-  DISPATCH_FILE="$(printf '%s.%s.%s.%s.%s.txt' "$SS_TMP_PREFIX" "$SESSION_ID" "$JOB" "$NOW_TS" "$$")"
-  {
-    # Hand the worker the COMPONENT SET; it composes its own scribe-out path.
-    # store: is the opaque store-BASE (not a resolved path); date: is today.
-    # The worker ends its turn with a bare SCRIBE_RESULT: wrote|noop sentinel; the
-    # headless driver reads it from the process's own .result, never a shared pane,
-    # so a diff echoing a literal SCRIBE_RESULT cannot false-complete the turn.
-    # (spec: scribe.md driving/completion-signal.)
-    printf '[scribe diff session:%s job:%s project:%s date:%s now:%s cursor:%d->%d store:%s]\n' \
-      "$SESSION_ID" "$JOB" "$PROJECT" "$DATE" "$NOW_HM" "$CURSOR" "$CURRENT" "$SS_STORE"
-    ss_extract_diff "$TRANSCRIPT_PATH" "$CURSOR" "$CURRENT"
-  } > "$DISPATCH_FILE"
+  # Step 5: the gate. The first case that matches.
+  gcase=8
+  if [ "$nsk" != 0 ] && ! sh=$(ss_skill_hash "$root" "$fm" 2>/dev/null); then
+    ss_log "$pid" "$job" hook-skip "job=$job" reason=skill-unresolved
+  else
+    case $state in applied | needs-credential) ar=1 ;; *) ar=0 ;; esac
+    if [ "$ar" = 1 ] && ! _lock_has_lead "$pid" "$job"; then gcase=1
+    elif [ -z "$_row" ]; then gcase=2
+    elif [ "$src" = git ] && [ "$ar" = 1 ] && { [ "$jh" != "$ojh" ] || [ "$sh" != "$osh" ]; }; then gcase=3
+    elif [ "$src" = git ] && [ "$state" = asked ] && [ "$jh" != "$ojh" ]; then gcase=4
+    elif [ "$src" = disk ] && [ "$ar" = 1 ] && [ "$jh" = "$ojh" ] && [ "$sh" != "$osh" ]; then gcase=5
+    elif [ "$src" = disk ] && [ "$jh" != "$ojh" ]; then gcase=6
+    elif [ "$state" = needs-credential ]; then gcase=7
+    fi
+  fi
+  case $gcase in
+    1) _ask "$pid" "$job" "$root" recovery "$jh" ;;
+    2 | 4 | 6) _ask "$pid" "$job" "$root" changed "$jh" ;;
+    3 | 5) _fork "$SS_APPLY_CMD" --background "$root" "$job"; ss_log "$pid" "$job" hook-apply "case=$gcase" ;;
+    7) _ask "$pid" "$job" "$root" credential "$jh" "$svcs" ;;
+  esac
 
-  # Advance the cursor AT DISPATCH (decision S5: lossy-by-design sampling, not
-  # coupled to worker success; dream is the crash-safe ledger, scribe is not).
-  ss_flock cursors ss_cursor_set "$SESSION_ID" "$JOB" "$CURRENT" "$NOW_TS"
+  # Step 6: the cadence. Only an applied row that the gate did not ask about.
+  [ "$state" = applied ] && [ -n "$sid" ] || return 0
+  case $gcase in 3 | 5 | 8) ;; *) return 0 ;; esac
+  c=$(ss_cadence_parse "$cad") || { ss_log "$pid" "$job" hook-skip "job=$job" reason=cadence; return 0; }
+  [ "$c" != off ] || return 0
+  df="$SS_STATE_DIR/$pid/$job/dispatch/$sid"
+  d=0
+  if [ -f "$df" ]; then
+    read -r d < "$df" || true
+  else
+    printf '0\n' | ss_atomic_write "$df" || ss_log "$pid" "$job" dispatch-write-failed "cc-session=$sid"
+  fi
+  [[ $d =~ ^[0-9]+$ ]] || d=0
+  count=${c#count=}
+  count=${count%% *}
+  [ "$count" != - ] || return 0
+  if [ -z "$H_LINES" ]; then
+    H_LINES=$(wc -l < "$tp" 2>/dev/null) || H_LINES=''
+    H_LINES=${H_LINES//[[:space:]]/}
+  fi
+  [[ $H_LINES =~ ^[0-9]+$ ]] || return 0
+  [ $((H_LINES - d)) -ge "$count" ] || return 0
+  _fork "$SS_SEND_CMD" "$root" "$job" scribe --cc-session "$sid" --lines "$H_LINES"
+  ss_log "$pid" "$job" hook-send "cc-session=$sid" "lines=$H_LINES"
+}
 
-  ss_log "hook: dispatch job=$JOB session=$SESSION_ID cursor=${CURSOR}->${CURRENT}"
-  nohup "$SS_DISPATCHER" "$SESSION_ID" "$JOB" "$WORKER" "$PROJECT" "$CWD" "$MANIFEST" "$DISPATCH_FILE" \
-    >> "$SS_LOG" 2>&1 &
-  disown
-done < <(ss_list_jobs)
+hook_main() {
+  local ev sid='' tp='' cwd='' roots main wt croot line i=0 n h f tmp root pid done=''
+  # Step 1: one jq call on the event.
+  ev=$(jq -r 'def s: if type == "string" then . else "" end;
+    @sh "sid=\(.session_id | s) tp=\(.transcript_path | s) cwd=\(.cwd | s) H_ACTIVE=\(if .stop_hook_active == true then "true" else "false" end)"' \
+    2>/dev/null) || ev=''
+  [ -z "$ev" ] || eval "$ev"
+  if [ -z "$ev" ] || [ -z "$cwd" ]; then
+    ss_log - - hook-skip reason=input
+    return 0
+  fi
+  if [ -n "$sid" ] && { ! _ss_name_ok "$sid" || [ "$sid" = . ] || [ "$sid" = .. ]; }; then
+    ss_log - - hook-skip reason=session-id
+    sid=''  # no dispatch file and no send for this event
+  fi
+  # Step 2: the job set. J_* hold one entry for each job.
+  H_JSET=$(ss_job_set "$cwd")
+  roots=$(ss_roots "$cwd")
+  main=${roots%%"$SS_TAB"*} wt=${roots#*"$SS_TAB"} croot=$(ss_claude_root)
+  H_TMP=$(mktemp -d "${TMPDIR:-/tmp}/ss-hook.XXXXXX") || return 0
+  J_JOB=() J_PID=() J_ROOT=() J_DIR=() J_FM=() J_SRC=() J_JH=() J_LDIFF=()
+  while IFS= read -r line; do
+    [ -n "$line" ] || continue
+    _field "$line" 1; J_JOB[$i]=$_f
+    _field "$line" 2; J_PID[$i]=$_f
+    _field "$line" 3; J_ROOT[$i]=$_f
+    _field "$line" 4; J_DIR[$i]=$_f
+    if J_FM[$i]=$(ss_fm_json "${J_DIR[$i]}/agent.md" 2>/dev/null); then
+      _source "$i"
+    else
+      J_FM[$i]=-
+      ss_log "${J_PID[$i]}" "${J_JOB[$i]}" hook-skip "job=${J_JOB[$i]}" reason=frontmatter
+    fi
+    i=$((i + 1))
+  done <<< "$H_JSET"
+  n=$i
+  # One shasum call for each git job.
+  set -- "$H_TMP"/[0-9]*
+  if [ -e "$1" ]; then
+    while IFS= read -r line; do
+      h=${line%% *} f=${line##*/}
+      J_JH[$f]=$h
+    done <<< "$(shasum -a 256 -- "$@")"
+  fi
+  # The keys of a tracked job come from HEAD: an uncommitted edit never changes the gate.
+  i=0
+  while [ "$i" -lt "$n" ]; do
+    if [ "${J_FM[$i]}" != - ] && [ "${J_LDIFF[$i]}" = 1 ]; then
+      tmp="$H_TMP/lead.$i"
+      if ! git -C "${J_DIR[$i]}" show HEAD:./agent.md > "$tmp" 2>/dev/null || ! J_FM[$i]=$(ss_fm_json "$tmp" 2>/dev/null); then
+        J_FM[$i]=-
+        ss_log "${J_PID[$i]}" "${J_JOB[$i]}" hook-skip "job=${J_JOB[$i]}" reason=frontmatter
+      fi
+    fi
+    i=$((i + 1))
+  done
+  # The keys of all jobs, with one jq call. A skipped job gives {} and is not used.
+  J_KEYS=()
+  if [ "$n" -gt 0 ]; then
+    i=0
+    while IFS= read -r line; do J_KEYS[$i]=$line; i=$((i + 1)); done <<< "$(
+      i=0
+      while [ "$i" -lt "$n" ]; do
+        if [ "${J_FM[$i]}" = - ]; then echo '{}'; else printf '%s\n' "${J_FM[$i]}"; fi
+        i=$((i + 1))
+      done | jq -r '[(."scribe-cadence" // "" | tostring), ((.skills // []) | length),
+        ([(.services // [])[] | .name? // empty | tostring] | join(","))] | @tsv' 2>/dev/null)"
+  fi
+  # Step 3: the removal step, for the project of the cwd and for ~/.claude. Before it, log each
+  # lead that the job set left out for its frontmatter.
+  for root in "$main" "$wt" "$croot"; do
+    case "$SS_NL$done$SS_NL" in *"$SS_NL$root$SS_NL"*) continue ;; esac
+    done="$done$SS_NL$root"
+    pid=$(_pid_of "$root" "$n")
+    _unreadable "$root" "$pid"
+    _removal "$pid" "$root"
+  done
+  # Steps 4 to 6, for each job.
+  i=0
+  while [ "$i" -lt "$n" ]; do
+    [ "${J_FM[$i]}" = - ] || _job "$i" "$sid" "$tp"
+    i=$((i + 1))
+  done
+  rm -rf "$H_TMP"
+  # Step 7.
+  [ -z "$H_MSG" ] || jq -nc --arg r "$H_MSG" '{decision: "block", reason: $r}' >&3
+}
 
+exec 3>&1 >/dev/null 2>&1
+( hook_main )
 exit 0
