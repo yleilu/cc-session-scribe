@@ -5,6 +5,8 @@ description: Use when the user wants to create, copy from a template, edit, chec
 
 # job-author
 
+`<plugin-root>` is the directory two levels above this skill directory. This skill directory is `<plugin-root>/skills/job-author/`.
+
 This skill helps the user write a cc-session-scribe job. A job is a program that the user owns. The framework only runs it. This skill copies no spec text. Read the specs for the exact rules and the grammars:
 
 - `docs/specs/job-agent.md`: the contract (job dir, framework keys, cloud fields, `job-verify`).
@@ -16,12 +18,12 @@ Write no secret into a file, a prompt, a message or a command argument. Never. S
 ## The steps
 
 1. Pick a template under `<plugin-root>/skills/job-author/examples/`. The templates are `daily-journal`, `doc-updater` and `insight-observer`. Read `<plugin-root>/skills/job-author/changes.md` for the version of the template.
-2. Copy the template dir to `<repo>/.claude/agents/<job>/`. A global job goes to `~/.claude/agents/<job>/`. Do not recommend a global job. Keep the `template: <name>@v<n>` key and the literal `<project-id>` placeholder. The export fills the placeholder.
+2. Copy the template dir to `<repo>/.claude/agents/<job>/`. A global job goes to `~/.claude/agents/<job>/`. A global job is allowed. Do not recommend it. `insight-observer` is the one template that is meant for `~/.claude`. Keep the `template: <name>@v<n>` key and the literal `<project-id>` placeholder. The export fills the placeholder.
 3. Edit the copy for the needs of the project. Change `cc-session-scribe: <job>` and each `name` and `metadata` field to the new job name.
 4. From the project root, run `"<skill dir>/job-verify" <job-dir>`. `<skill dir>` is `<plugin-root>/skills/job-author`.
-5. Show each finding to the user, one by one. Fix each `ERROR`. Ask the user to confirm each `FLAG`. Explain each `WARN`.
+5. Report each finding to the user, one by one. Fix each `ERROR`. Ask the user to confirm each `FLAG`. Explain each `WARN`.
 6. Ask the user to commit the job dir. Do not commit for the user.
-7. Run the apply by path, from the project root: `cd '<project-root>' && '<plugin-root>/scripts/apply' <job>`. This prints the plan and changes nothing. Show the plan. After a yes from the user, run the same command with `--yes`.
+7. Run the apply by path, from the project root: `cd '<project-root>' && '<plugin-root>/scripts/apply' <job>`. This prints the plan and changes nothing. Report the plan to the user. After a yes from the user, run the same command with `--yes`.
 8. For each service of the job, set the credential (see *Credentials*).
 
 There is no `/verify-job` command and no `job-author` agent. This skill is the only guide.
@@ -38,7 +40,7 @@ A job dir is `.claude/agents/<job>/`. It holds these files:
 Rules for the job dir:
 
 - Only the lead holds the `cc-session-scribe` key. A helper never holds it.
-- No cloud `agent.md` holds a `description` field. Claude Code would register the file as a local agent.
+- No cloud `agent.md` holds a `description` field. Claude Code registers the file as a local agent.
 - The job dir holds no skill, no `vault.yaml` and no credential.
 - A directory with cloud files and no lead with the key is not a job.
 
@@ -54,8 +56,8 @@ Bash reads only the framework keys of the lead frontmatter. It ignores each othe
 - `write-back`: a list of `{from, to, method}` entries. Each entry is an opt-in.
 - `skills`: the declared skills, by name.
 - `services`: the third-party services. Each entry is an opt-in.
-- `compact-after-dream`: `true` compacts the dream helper thread after each dream.
-- `compact-at`: the context fill that starts a compaction, for example `50%`.
+- `compact-after-dream`: `true` compacts the dream helper thread after each dream, when a client can trigger the native compaction.
+- `compact-at`: the context fill that starts a compaction, for example `50%`. The same condition applies.
 - `session-budget-usd`: the budget of each job session. The default is 20.
 - `monthly-budget-usd`: the monthly budget of the job pair. No default.
 - `template`: the source template and its version.
@@ -69,7 +71,7 @@ The frontmatter of each `agent.md` holds the agent config. The body is the syste
 
 - `name`, `model`, `tools` and `metadata` are in each agent. The lead also holds `multiagent`.
 - A helper holds no `multiagent`, no `skills` and no framework key.
-- The `tools` field uses the toolset `agent_toolset_20260401`. The templates use `always_allow` and turn `web_search` and `web_fetch` off.
+- The `tools` field uses the toolset `agent_toolset_20260401`. The templates use `always_allow` and disable `web_search` and `web_fetch`.
 - `environment.yaml` uses `networking: {type: limited}` and no `allowed_hosts` in the templates.
 - `model` is a cloud field. Each role uses the model that the job sets for it.
 
@@ -106,7 +108,7 @@ Each upload mounts read-only. The framework releases each upload after the colle
 
 ## The outputs
 
-A helper writes each output file directly into `/mnt/session/outputs/`. The file name is `<from>--<name>`. `<from>` is the `from` prefix of a `write-back` entry. The output list shows no sub-directory, so a path with a slash does not work.
+A helper writes each output file directly into `/mnt/session/outputs/`. The file name is `<from>--<name>`. `<from>` is the `from` prefix of a `write-back` entry. The output list shows no sub-directory. A path with a slash does not work.
 
 - `method: copy` writes the file to the `to` path on the local host.
 - `method: git` carries a bundle. It needs a `ref`. Without `allow`, the framework only creates or fast-forwards the ref. It never forces a ref.
@@ -114,7 +116,7 @@ A helper writes each output file directly into `/mnt/session/outputs/`. The file
 
 ## The safety envelope and the opt-ins
 
-A job runs in a private sandbox, with limited networking and no web tools. Each change that widens this is an opt-in. `job-verify` prints a `FLAG` line for each one. Show each flag to the user and ask for a yes. The opt-ins are:
+A job runs in a private sandbox, with limited networking and no web tools. Each change that widens this is an opt-in. `job-verify` prints a `FLAG` line for each one. Report each flag to the user and ask for a yes. The opt-ins are:
 
 - An `allowed_hosts` entry in `environment.yaml`. The host is open to the sandbox and to the web tools.
 - A networking mode other than `limited`.
@@ -149,9 +151,11 @@ A credential never goes into a file. This holds for the job dir, the exported fi
 
 The command reads the secret from stdin. To read it from a local environment variable instead, add `--from-env <VAR>`. `<VAR>` is a local name. The secret never goes into an argument.
 
-A user with a Keychain pipes the secret in:
+A user with a Keychain sends the secret on stdin:
 
-`security find-generic-password -s <service> -a <account> -w | '<plugin-root>/scripts/credential' set <job> <service>`
+`cd '<project-root>' && security find-generic-password -s <service> -a <account> -w | '<plugin-root>/scripts/credential' set <job> <service>`
+
+A `static_bearer` service takes the raw token on stdin. An `mcp_oauth` service takes a JSON object on stdin. The object holds the OAuth credential fields of the vault API. The script adds `type` and `mcp_server_url` itself. It rejects a value that is not a JSON object.
 
 Until each declared credential is set, the job state is `needs-credential`, and the sender skips the job. The user sets the same key one time for each job that uses it, because each job pair has its own vault.
 
