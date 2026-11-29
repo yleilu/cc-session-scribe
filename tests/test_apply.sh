@@ -203,6 +203,82 @@ test_orphan_report_never_deletes() {
   assert_not_contains "$(call_keys)" 'delete'
 }
 
+# orphan_lists: the lists of the job pair, plus one extra piece of each kind.
+orphan_lists() {
+  stub_lists_with_names "$PID" j
+  local k f m
+  m=$(jq -nc --arg p "$PID" '{project: $p, job: "j"}')
+  for k in beta:environments.list:env_01TEST9 beta:memory-stores.list:memstore_01TEST9 beta:vaults.list:vlt_01TEST9; do
+    f="$HOME/${k%%:*}"
+    cp "$STUB_ANT_DIR/${k%:*}.default" "$f"
+    jq -nc --arg id "${k##*:}" --argjson m "$m" '{id: $id, name: "old", metadata: $m, archived_at: null}' >> "$f"
+    stub_ant_default "${k%:*}" "$f"
+  done
+}
+
+test_orphan_report_covers_each_kind() {
+  setup_apply
+  orphan_lists
+  jq -nc --arg p "$PID" '{id: "skill_01TEST9", display_title: "s", metadata: {project: $p, job: "j"}, archived_at: null}' |
+    stub_ant_default beta:skills.list -
+  local out
+  out=$(apply_cmd j --yes)
+  assert_contains "$out" 'orphan environment env_01TEST9 old'
+  assert_contains "$out" 'orphan memory_store memstore_01TEST9 old'
+  assert_contains "$out" 'orphan vault vlt_01TEST9 old'
+  assert_contains "$out" 'orphan skill skill_01TEST9 s'
+  assert_not_contains "$out" 'orphan environment env_01TEST1'
+  assert_contains "$(stub_ant_argv beta:skills.list 1)" '"--source","custom"'
+  assert_eq '["beta:environments","list","--max-items","-1","--format","jsonl"]' "$(stub_ant_argv beta:environments.list 1)"
+}
+
+test_orphan_report_skips_kind_without_metadata() {
+  setup_apply
+  orphan_lists
+  printf '{"id":"skill_01TEST9","display_title":"s"}\n' | stub_ant_default beta:skills.list -
+  local out
+  out=$(apply_cmd j --yes)
+  assert_not_contains "$out" 'orphan skill'
+  assert_contains "$(cat "$SS_LOG")" 'orphan-report-skip kind=skill reason=no-metadata'
+  assert_contains "$out" 'orphan vault vlt_01TEST9'
+}
+
+test_orphan_report_never_names_kept_store() {
+  setup_apply
+  local lock k
+  lock=$(ss_lockfile "$PID")
+  k="$(ss_export_dir_rel "$PID" j)/src/memory_store.yaml"
+  jq --arg k "$k" 'del(.resources[$k])' "$lock" > "$lock.new" && mv "$lock.new" "$lock"
+  orphan_lists
+  local out
+  out=$(apply_cmd j --yes)
+  assert_not_contains "$out" 'orphan memory_store memstore_01TEST1'
+  assert_contains "$out" 'orphan memory_store memstore_01TEST9'
+}
+
+test_credential_list_failure_keeps_state() {
+  setup_apply
+  recommit_job "${SVC[@]}"
+  mk_lockfile_for "$PID" j 1 vlt_01TEST1
+  ss_jobs_set "$PID" j job-hash=old state=applied
+  stub_ant_default beta:vaults:credentials.list - <<< 'boom'
+  printf '5\n' > "$STUB_ANT_DIR/beta:vaults:credentials.list.default.exit"
+  apply_cmd j --yes > /dev/null 2>&1
+  assert_eq applied "$(row_col 4)"
+  assert_ne old "$(row_col 2)"
+  assert_contains "$(cat "$SS_LOG")" 'credential list failed'
+}
+
+test_credential_list_failure_first_apply_needs_credential() {
+  setup_apply
+  recommit_job "${SVC[@]}"
+  mk_lockfile_for "$PID" j 1 vlt_01TEST1
+  stub_ant_default beta:vaults:credentials.list - <<< 'boom'
+  printf '5\n' > "$STUB_ANT_DIR/beta:vaults:credentials.list.default.exit"
+  apply_cmd j --yes > /dev/null 2>&1
+  assert_eq needs-credential "$(row_col 4)"
+}
+
 test_background_applies() {
   setup_apply
   local out

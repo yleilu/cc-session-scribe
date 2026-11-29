@@ -147,17 +147,79 @@ test_recovery_fallback_after_yes() {
   assert_eq 0 "$(jq '.resources | length' "$(ss_lockfile "$PID")")"
 }
 
-# After a fallback, the lock file holds agents of the job and no memory store. A later apply
-# must not create a second store.
-test_fallback_lock_leaves_store_out() {
-  setup_apply
+# drop_store_entry: the lock file of the project loses the memory store of j.
+drop_store_entry() {
   local lock k
   lock=$(ss_lockfile "$PID")
   k="$(ss_export_dir_rel "$PID" j)/src/memory_store.yaml"
   jq --arg k "$k" 'del(.resources[$k])' "$lock" > "$lock.new" && mv "$lock.new" "$lock"
+}
+
+# The lock file holds no store of the job, and the cloud holds one: the apply must not create
+# a second store.
+test_store_in_cloud_leaves_store_out() {
+  setup_apply
+  drop_store_entry
+  stub_lists_with_names "$PID" j
   apply_cmd j --yes > /dev/null
   assert_not_contains "$(stub_ant_argv apply 1)" 'memory_store.yaml'
   assert_contains "$(stub_ant_argv apply 1)" '"src/agent.md"'
+}
+
+test_store_in_cloud_leaves_store_out_of_plan() {
+  setup_apply
+  drop_store_entry
+  stub_lists_with_names "$PID" j
+  apply_cmd j > /dev/null
+  assert_contains "$(stub_ant_argv apply 1)" '"--dry-run"'
+  assert_not_contains "$(stub_ant_argv apply 1)" 'memory_store.yaml'
+}
+
+# The agents exist, the store create failed: no store in the lock file or in the cloud.
+test_agents_without_store_creates_store() {
+  setup_apply
+  drop_store_entry
+  empty_lists
+  apply_cmd j --yes > /dev/null
+  assert_contains "$(stub_ant_argv apply 1)" '"src/memory_store.yaml"'
+}
+
+test_store_list_failure_stops() {
+  setup_apply
+  drop_store_entry
+  stub_ant_reply beta:memory-stores.list - 1 <<< 'boom'
+  assert_exit 1 apply_cmd j --yes
+  assert_eq 0 "$(stub_ant_count apply)"
+}
+
+test_fallback_then_failed_yes_no_second_store() {
+  setup_lost
+  stub_lists_with_names "$PID" j
+  stub_ant_reply apply "$(fixture apply-dry-run-new.txt)"
+  stub_ant_reply apply - 1 <<< 'boom'
+  assert_exit 1 apply_cmd j --yes
+  apply_cmd j --yes > /dev/null
+  assert_eq 3 "$(stub_ant_count apply)"
+  assert_contains "$(stub_ant_argv apply 3)" '"--yes"'
+  assert_not_contains "$(stub_ant_argv apply 3)" 'memory_store.yaml'
+}
+
+test_fallback_without_found_store_names_store() {
+  setup_lost
+  stub_lists_with_names "$PID" j
+  : > "$HOME/empty.jsonl"
+  stub_ant_default beta:memory-stores.list "$HOME/empty.jsonl"
+  stub_ant_reply apply "$(fixture apply-dry-run-new.txt)"
+  apply_cmd j --yes > /dev/null
+  assert_contains "$(stub_ant_argv apply 2)" '"src/memory_store.yaml"'
+}
+
+test_recovery_yes_without_state_dir() {
+  setup_lost
+  rm -rf "${SS_STATE_DIR:?}/$PID"
+  stub_lists_with_names "$PID" j
+  apply_cmd j --yes > /dev/null
+  assert_file "$(ss_lockfile "$PID")"
 }
 
 test_new_job_names_store() {

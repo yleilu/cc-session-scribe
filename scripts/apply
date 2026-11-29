@@ -14,6 +14,8 @@ AP_BG=0 AP_PID=- AP_JOB=- AP_ROOT='' AP_JD='' AP_ED='' AP_SOURCE='' AP_KEYS=''
 AP_FILES=''          # the files that ant apply names, one per line
 AP_OMIT_STORE=0      # 1: leave src/memory_store.yaml out (D15)
 AP_FOUND=''          # the agent and environment files that the recovery found, one per line
+AP_REC_STORE=''      # the memory store ID that the recovery found
+AP_KEPT_STORE=''     # the memory store that the apply keeps out of ant apply (D15)
 
 say() { [ "$AP_BG" = 1 ] || printf '%s\n' "$*"; }
 err() {
@@ -54,10 +56,22 @@ _export() {
   AP_KEYS=$(cat "$AP_ED/keys.json") || return 1
 }
 
-# _store_out: 1 when the lock file holds the lead of the job pair and no memory store. That is
-# the state after a recovery fallback, and a later apply must not create a second store.
-_store_out() {
-  ss_lock_ids "$AP_PID" "$AP_JOB" | jq -r 'if .lead != null and .memory_store == null then 1 else 0 end'
+# _kept_store: when the lock file holds no memory store of the job pair, print the ID of a
+# store of the pair in the cloud (by name or metadata). That store stays out of ant apply, and
+# the session create finds it by name (D15). Exit 1 on a list error: never risk a second store.
+_kept_store() {
+  local rows
+  [ -z "$(ss_lock_ids "$AP_PID" "$AP_JOB" | jq -r '.memory_store // empty')" ] || return 0
+  rows=$(ss_ant_list beta:memory-stores list) || { err "the memory store list failed, nothing applied"; return 1; }
+  printf '%s\n' "$rows" | jq -sr --arg n "cc-session-scribe/$AP_PID/$AP_JOB" --arg p "$AP_PID" --arg j "$AP_JOB" '
+    map(select(type == "object" and .archived_at == null
+      and (.name == $n or (.metadata.project == $p and .metadata.job == $j)))) | first | .id // empty'
+}
+
+# _use_kept_store: set AP_KEPT_STORE and AP_OMIT_STORE from the lock file and the cloud.
+_use_kept_store() {
+  AP_KEPT_STORE=$(_kept_store) || return 1
+  [ -z "$AP_KEPT_STORE" ] || AP_OMIT_STORE=1
 }
 
 # _ant_apply <lock> <flag>...: ant apply from the export dir, on each named file. Output on stdout.
@@ -126,7 +140,10 @@ ss_recover() {
     ver=$(printf '%s\n' "$hit" | cut -f2)
     res=$(printf '%s' "$res" | jq -c --arg key "$prefix$file" --arg kind "$kind" --arg id "$id" --arg v "$ver" '
       . + {($key): ({kind: $kind, id: $id} + (if $v != "" then {version: $v} else {} end))}') || return 1
-    case $kind in agent | environment) AP_FOUND="$AP_FOUND$file$SS_NL" ;; esac
+    case $kind in
+      agent | environment) AP_FOUND="$AP_FOUND$file$SS_NL" ;;
+      memory_store) AP_REC_STORE=$id ;;
+    esac
     say "recovered $kind $id"
   done <<< "$spec"
   _write_lock "$out" "$res"
@@ -160,7 +177,8 @@ _recover_into() {
   plan=$(_ant_apply "$lock" --dry-run -v) || { printf '%s\n' "$plan"; err "ant apply --dry-run failed"; return 1; }
   if _fallback_needed "$plan"; then
     _write_lock "$lock" '{}' || return 1
-    AP_OMIT_STORE=1
+    # Keep the store out only when the recovery found one. Else this apply creates it.
+    if [ -n "$AP_REC_STORE" ]; then AP_OMIT_STORE=1 AP_KEPT_STORE=$AP_REC_STORE; fi
     say 'recovery fallback: only the memory store is kept'
     ss_log "$AP_PID" "$AP_JOB" recovery-fallback
     [ "$replan" = 1 ] || { printf '%s\n' "$plan"; return 0; }
@@ -176,7 +194,7 @@ do_plan() {
   _export || return 1
   lock=$(ss_lockfile "$AP_PID")
   if [ -f "$lock" ]; then
-    AP_OMIT_STORE=$(_store_out) || return 1
+    _use_kept_store || return 1
     plan=$(_ant_apply "$lock" --dry-run -v) || { say "$plan"; err "ant apply --dry-run failed"; return 1; }
   else
     # No $(...) here: the fallback sets AP_OMIT_STORE in this shell.
@@ -186,21 +204,38 @@ do_plan() {
   say "$plan"
 }
 
-# _orphans: overview -> the orphan report. It only reads and prints.
+# _orphans: overview -> the orphan report. Each agent, environment, memory store, vault and
+# custom skill of the job pair (by name or metadata) whose ID the lock file does not hold, minus
+# the kept store. A kind whose list holds no metadata is skipped, with a log line. It only reads.
 _orphans() {
-  local ids rows kind
+  local ids rows kind cmd opts
   ids=$(jq -r '.resources[].id' "$(ss_lockfile "$AP_PID")" 2>/dev/null) || ids=''
-  for kind in agent memory_store; do
-    if [ "$kind" = agent ]; then rows=$(ss_ant_list beta:agents list); else rows=$(ss_ant_list beta:memory-stores list); fi || {
+  [ -z "$AP_KEPT_STORE" ] || ids="$ids$SS_NL$AP_KEPT_STORE"
+  # One line for each kind: <kind> <list command> [<option>...]. ss_ant closes the stdin of ant.
+  while read -r kind cmd opts; do
+    # shellcheck disable=SC2086 # opts is a fixed word list of this function
+    rows=$(ss_ant_list "$cmd" list $opts 2>/dev/null) || {
       say "orphan report: the $kind list failed"
       continue
     }
-    printf '%s\n' "$rows" | jq -r --arg p "$AP_PID" --arg j "$AP_JOB" '
-      select(type == "object" and .archived_at == null and .metadata.project == $p and .metadata.job == $j)
-      | "\(.id)\t\(.name // "")"' | while IFS= read -r line; do
+    if ! printf '%s\n' "$rows" | jq -se 'any(.[]; type == "object" and has("metadata"))' >/dev/null; then
+      ss_log "$AP_PID" "$AP_JOB" orphan-report-skip "kind=$kind" reason=no-metadata
+      continue
+    fi
+    printf '%s\n' "$rows" | jq -r --arg n "cc-session-scribe/$AP_PID/$AP_JOB" --arg p "$AP_PID" --arg j "$AP_JOB" '
+      select(type == "object" and .archived_at == null)
+      | (.name // .display_name // .display_title // "") as $x
+      | select((.metadata.project == $p and .metadata.job == $j) or $x == $n or ($x | startswith($n + "/")))
+      | "\(.id)\t\($x)"' | while IFS= read -r line; do
       printf '%s\n' "$ids" | grep -Fxq -- "${line%%"$SS_TAB"*}" || say "orphan $kind ${line%%"$SS_TAB"*} ${line#*"$SS_TAB"}"
     done
-  done
+  done <<'EOF'
+agent beta:agents
+environment beta:environments
+memory_store beta:memory-stores
+vault beta:vaults
+skill beta:skills --source custom
+EOF
 }
 
 # do_yes: steps 1 to 10. The caller holds the apply lock.
@@ -209,11 +244,12 @@ do_yes() {
   _export || return 1
   lock=$(ss_lockfile "$AP_PID")
   if [ -f "$lock" ]; then
-    AP_OMIT_STORE=$(_store_out) || return 1
+    _use_kept_store || return 1
   elif [ "$AP_BG" = 1 ]; then
     ss_log "$AP_PID" "$AP_JOB" apply-skip reason=no-lock-file
     return 0
   else
+    mkdir -p "$SS_STATE_DIR/$AP_PID" || return 1
     tmp=$(mktemp "$SS_STATE_DIR/$AP_PID/.claude-lock.XXXXXX") || return 1
     _recover_into "$tmp" 0 || { rm -f "$tmp"; return 1; }
     mv "$tmp" "$lock" || { rm -f "$tmp"; return 1; }
@@ -235,9 +271,11 @@ do_yes() {
   # Step 7.
   jh=$(ss_job_hash "$AP_JD" "$AP_SOURCE") || return 1
   sh=$(ss_skill_hash "$AP_ROOT" "$AP_KEYS") || return 1
+  # A failed list keeps an applied state. Only a first apply writes needs-credential then.
   state=$(ss_cred_state "$AP_PID" "$AP_JOB" "$AP_JD") || {
-    err "the credential list failed, state needs-credential"
-    state=needs-credential
+    state=$(ss_jobs_get "$AP_PID" "$AP_JOB" | cut -f4) || state=''
+    case $state in applied | needs-credential) ;; *) state=needs-credential ;; esac
+    err "the credential list failed, the state is $state"
   }
   ss_jobs_set "$AP_PID" "$AP_JOB" "job-hash=$jh" "skill-hash=$sh" "state=$state" || { err "write of the jobs row failed"; return 1; }
   [ "$state" = applied ] || say "needs-credential: run 'credential set $AP_JOB <service>' for each service that has no credential"
