@@ -162,3 +162,50 @@ test_export_strips_multiline_framework_key() {
   assert_not_contains "$(cat "$(ss_export_dir "$PID" j)/src/agent.md")" 'project-root'
   assert_contains "$(jq -c '.["write-back"]' "$(ss_export_dir "$PID" j)/keys.json")" 'project-root'
 }
+
+# A file name with a space or a non-ASCII character exports whole (git ls-tree -z).
+test_export_special_file_names() {
+  load_lib
+  mk_repo "$HOME/r"
+  JD="$HOME/r/.claude/agents/j"
+  mk_job_files "$JD"
+  PID=$(ss_encode "$(_ss_canon "$HOME/r")")
+  echo a > "$JD/scribe/my notes.md"
+  echo b > "$JD/scribe/caf$(printf '\303\251').md"
+  echo c > "$JD/scribe/tab$(printf '\t')x.md"
+  git -C "$HOME/r" add .claude
+  git -C "$HOME/r" commit -q -m job
+  assert_eq git "$(ss_job_source "$JD")"
+  local d
+  ss_export "$PID" j "$JD" git > /dev/null
+  d=$(ss_export_dir "$PID" j)
+  assert_eq a "$(cat "$d/src/scribe/my notes.md")"
+  assert_eq b "$(cat "$d/src/scribe/caf$(printf '\303\251').md")"
+  assert_eq c "$(cat "$d/src/scribe/tab$(printf '\t')x.md")"
+}
+
+test_export_special_file_names_disk() {
+  load_lib
+  mk_repo "$HOME/r"
+  JD="$HOME/r/.claude/agents/j"
+  mk_job_files "$JD"
+  PID=$(ss_encode "$(_ss_canon "$HOME/r")")
+  echo a > "$JD/scribe/my notes.md"
+  echo b > "$JD/scribe/caf$(printf '\303\251').md"
+  assert_eq disk "$(ss_job_source "$JD")"
+  ss_export "$PID" j "$JD" disk > /dev/null
+  assert_eq b "$(cat "$(ss_export_dir "$PID" j)/src/scribe/caf$(printf '\303\251').md")"
+}
+
+# A repo-relative prefix with "|" or "&" must not break the batch check of the source.
+test_source_git_with_special_prefix() {
+  load_lib
+  mk_repo "$HOME/r"
+  JD="$HOME/r/a|b&c/j"
+  mk_job_files "$JD"
+  git -C "$HOME/r" add .
+  git -C "$HOME/r" commit -q -m job
+  assert_eq git "$(ss_job_source "$JD")"
+  echo extra > "$JD/new.md"
+  assert_eq disk "$(ss_job_source "$JD")"
+}
