@@ -7,6 +7,7 @@
 # The script reads the object IDs from the spike note at run time. No committed file holds one.
 # Raw output stays in $RAW. Only sanitize.sh output goes to $OUT.
 set -eu
+set -o pipefail
 
 note="${1:?usage: record-fixtures.sh <spike-note>}"
 base="${SS_VMTEST_DIR:-$HOME/vmtest}"

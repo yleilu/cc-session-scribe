@@ -20,7 +20,7 @@ The four list outputs keep only the objects whose name starts with `cc-session-s
 
 | Fixture | Source |
 |---|---|
-| `session-s2.json` | `ant beta:sessions retrieve` of a `terminated` spike session. The shape source of the session fixtures. The embedded agent snapshot holds the spike prompts |
+| `session-s2.json` | `ant beta:sessions retrieve` of a `terminated` spike session. The shape source of the session fixtures. The embedded agent snapshot holds the spike prompts. The memory store `mount_path` keeps the unsanitized spike name `cc-session-scribe-spike-spike-spikejob` (the mapping changes only `/`-form names) |
 | `events-s2.jsonl` | `ant beta:sessions:events list` of the same session. 144 events of 15 types |
 | `threads-s2.jsonl` | `ant beta:sessions:threads list` of the same session |
 | `files-scope-s2.jsonl` | `ant beta:files list --scope-id` of the same session |

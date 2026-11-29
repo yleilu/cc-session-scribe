@@ -12,9 +12,13 @@ events-send.json credential-create.json apply-dry-run-new.txt apply-yes.txt"
 
 # scan_cloud_ids <dir>: print each real cloud ID under <dir>. A _01TEST ID is a fixture ID.
 scan_cloud_ids() {
-  grep -rEoh --exclude-dir=.git \
+  local out rc=0
+  out=$(grep -rEoh --exclude-dir=.git \
     '(sesn|agent|env|memstore|file|sesrsc|vlt|sthr|skill)_01[A-Za-z0-9]{8,}|wrkspc_[A-Za-z0-9]{8,}' \
-    "$1" 2>/dev/null | grep -v '_01TEST' || true
+    "$1") || rc=$?
+  # grep exits 1 when nothing matches. Any other code is a read error.
+  [ "$rc" -le 1 ] || fail "scan_cloud_ids: grep failed with $rc on $1"
+  printf '%s\n' "$out" | grep -v '_01TEST' || true
 }
 
 test_no_cloud_ids_committed() {
@@ -65,11 +69,12 @@ test_fixture_names_scoped() {
 test_fixtures_readme_marks_synthetic() {
   local readme="$REPO/tests/fixtures/README.md" f
   assert_file "$readme"
+  # Each README row starts with the fixture name in backticks.
   for f in $SYNTHETIC_FIXTURES; do
-    grep -F -- "$f" "$readme" | grep -q 'synthetic' || fail "README: $f has no line with synthetic"
+    grep -E -- "^\| \`$f\`" "$readme" | grep -q 'synthetic' || fail "README: row of $f is not marked synthetic"
   done
-  # positive: a recorded fixture has a README line that does not say synthetic
+  # positive: a recorded fixture has a row that does not say synthetic
   for f in $RECORDED_FIXTURES; do
-    grep -F -- "$f" "$readme" | grep -vq 'synthetic' || fail "README: $f has no line without synthetic"
+    grep -E -- "^\| .*\`$f\`" "$readme" | grep -vq 'synthetic' || fail "README: no row without synthetic for $f"
   done
 }
