@@ -1,0 +1,254 @@
+# Tests of scripts/lib-cloud.sh: ss_ant, export dir, lock-file reads, session facts, credential state.
+
+canon() { (cd "$1" && pwd -P); }
+
+test_ant_wrapper_closes_stdin() {
+  load_lib
+  stub_ant_default files.list - <<< '{}'
+  local out
+  out=$(printf 'a\nb\nc\n' | while read -r line; do ss_ant files list >/dev/null; echo "$line"; done)
+  assert_eq 3 "$(printf '%s\n' "$out" | wc -l | tr -d ' ')"
+  assert_eq 3 "$(stub_ant_count files.list)"
+  assert_eq '' "$(stub_ant_stdin files.list 1)"
+}
+
+test_ant_body_passes_stdin() {
+  load_lib
+  printf 'body-text' | ss_ant_body beta:agents create >/dev/null
+  assert_eq body-text "$(stub_ant_stdin beta:agents.create 1)"
+}
+
+test_ant_logs_failure_and_returns_code() {
+  load_lib
+  stub_ant_reply beta:agents.list - 7 <<< '{}'
+  local rc=0
+  ss_ant beta:agents list --max-items 1 >/dev/null || rc=$?
+  assert_eq 7 "$rc"
+  assert_contains "$(cat "$SS_LOG")" 'ant-error cmd=beta:agents list rc=7'
+}
+
+test_ant_success_logs_nothing() {
+  load_lib
+  ss_ant beta:agents list >/dev/null
+  assert_no_file "$SS_LOG"
+}
+
+test_ant_list_adds_max_items() {
+  load_lib
+  ss_ant_list beta:agents list >/dev/null
+  local argv
+  argv=$(stub_ant_argv beta:agents.list 1)
+  assert_eq '["--max-items","-1"]' "$(printf '%s' "$argv" | jq -c '[.[] | select(. == "--max-items" or . == "-1")]')"
+  assert_eq jsonl "$(printf '%s' "$argv" | jq -r '.[index("--format") + 1]')"
+  assert_eq -1 "$(printf '%s' "$argv" | jq -r '.[index("--max-items") + 1]')"
+}
+
+test_export_dir_stable_and_rel() {
+  load_lib
+  local a b
+  a=$(ss_export_dir P j)
+  b=$(ss_export_dir P j)
+  assert_eq "$a" "$b"
+  assert_eq "$(canon "$SS_EXPORT_ROOT")/P/j" "$a"
+  [ -d "$a" ] || fail "export dir not created"
+  local rel
+  rel=$(ss_export_dir_rel P j)
+  assert_eq "$a" "$(cd "$SS_STATE_DIR/P" && cd "$rel" && pwd -P)"
+}
+
+test_export_dir_default_tmp() {
+  unset SS_EXPORT_ROOT
+  mkdir -p "$HOME/t"
+  TMPDIR="$HOME/t"
+  export TMPDIR
+  load_lib
+  local want
+  want="$(canon "$HOME/t")/cc-session-scribe-$(id -u)/export/"
+  case "$(ss_export_dir P j)" in
+    "$want"*) ;;
+    *) fail "export dir [$(ss_export_dir P j)] does not start with [$want]" ;;
+  esac
+}
+
+test_export_dir_path_with_space() {
+  SS_EXPORT_ROOT="$HOME/my exports"
+  load_lib
+  local d
+  d=$(ss_export_dir P j)
+  assert_eq "$(canon "$HOME/my exports")/P/j" "$d"
+  local rel
+  rel=$(ss_export_dir_rel P j)
+  assert_eq "$d" "$(cd "$SS_STATE_DIR/P" && cd "$rel" && pwd -P)"
+}
+
+# mk_lock <project-id> <job>: the spike lock file with <EXPORT> replaced.
+mk_lock() {
+  local rel
+  rel=$(ss_export_dir_rel "$1" "$2")
+  mkdir -p "$SS_STATE_DIR/$1"
+  sed "s#<EXPORT>#$rel#g" "$(fixture lock-spike.json)" > "$(ss_lockfile "$1")"
+}
+
+test_lockfile_path() {
+  load_lib
+  assert_eq "$SS_STATE_DIR/P/claude-lock.json" "$(ss_lockfile P)"
+}
+
+test_lock_ids() {
+  load_lib
+  mk_lock -test-project testjob
+  local j
+  j=$(ss_lock_ids -test-project testjob)
+  assert_eq agent_01TEST1 "$(printf '%s' "$j" | jq -r .lead)"
+  assert_eq agent_01TEST2 "$(printf '%s' "$j" | jq -r .helpers.scribe)"
+  assert_eq agent_01TEST3 "$(printf '%s' "$j" | jq -r .helpers.dream)"
+  assert_eq env_01TEST1 "$(printf '%s' "$j" | jq -r .environment)"
+  assert_eq memstore_01TEST1 "$(printf '%s' "$j" | jq -r .memory_store)"
+  assert_eq vlt_01TEST1 "$(printf '%s' "$j" | jq -r .vault)"
+  assert_eq 1 "$(printf '%s' "$j" | jq -r '.versions["src/scribe/agent.md"]')"
+}
+
+test_lock_ids_other_job_not_selected() {
+  load_lib
+  mk_lock -test-project testjob
+  local j
+  j=$(ss_lock_ids -test-project test)
+  assert_eq null "$(printf '%s' "$j" | jq -c .lead)"
+  assert_eq null "$(printf '%s' "$j" | jq -c .memory_store)"
+  assert_eq null "$(printf '%s' "$j" | jq -c .vault)"
+  assert_eq '{}' "$(printf '%s' "$j" | jq -c .helpers)"
+}
+
+test_lock_ids_no_lock_file() {
+  load_lib
+  local j
+  j=$(ss_lock_ids P j)
+  assert_eq null "$(printf '%s' "$j" | jq -c .lead)"
+}
+
+test_cost_and_budget() {
+  load_lib
+  local b i
+  b=$(cat "$(fixture session-budget-reached.json)")
+  i=$(cat "$(fixture session-idle.json)")
+  ss_at_budget "$b"
+  assert_eq 4 "$(ss_cost_cents "$b")"
+  assert_exit 1 ss_at_budget "$i"
+  assert_eq 2000 "$(ss_budget_cents "$i")"
+  assert_eq 3 "$(ss_cost_cents "$i")"
+  assert_eq idle "$(ss_session_status "$i")"
+  assert_eq running "$(ss_session_status "$(cat "$(fixture session-running.json)")")"
+}
+
+test_session_json_retrieves() {
+  load_lib
+  stub_ant_default beta:sessions.retrieve "$(fixture session-idle.json)"
+  assert_eq idle "$(ss_session_status "$(ss_session_json sesn_01TEST1)")"
+  assert_contains "$(stub_ant_argv beta:sessions.retrieve 1)" sesn_01TEST1
+}
+
+test_child_threads() {
+  load_lib
+  stub_ant_default beta:sessions:threads.list "$(fixture threads-s2.jsonl)"
+  assert_eq 2 "$(ss_child_threads sesn_01TEST1)"
+}
+
+test_events_lists_jsonl() {
+  load_lib
+  stub_ant_default beta:sessions:events.list "$(fixture events-s2.jsonl)"
+  assert_eq 144 "$(ss_events sesn_01TEST1 | wc -l | tr -d ' ')"
+}
+
+test_last_turn_failed_cases() {
+  load_lib
+  assert_exit 1 ss_last_turn_failed "$(fixture events-s2.jsonl)"
+  assert_exit 0 ss_last_turn_failed "$(fixture events-s6.jsonl)"
+}
+
+test_last_turn_failed_session_error() {
+  load_lib
+  local f="$HOME/ev.jsonl"
+  {
+    echo '{"type":"user.message","processed_at":"t1"}'
+    echo '{"type":"session.status_idle","stop_reason":{"type":"end_turn"},"processed_at":"t2"}'
+    echo '{"type":"user.message","processed_at":"t3"}'
+    echo '{"type":"session.error","processed_at":"t4"}'
+  } > "$f"
+  assert_exit 0 ss_last_turn_failed "$f"
+  # an error before the last message does not count, and an ok idle ends the turn
+  {
+    echo '{"type":"user.message","processed_at":"t1"}'
+    echo '{"type":"session.error","processed_at":"t2"}'
+    echo '{"type":"user.message","processed_at":"t3"}'
+    echo '{"type":"session.status_idle","stop_reason":{"type":"end_turn"},"processed_at":"t4"}'
+  } > "$f"
+  assert_exit 1 ss_last_turn_failed "$f"
+  : > "$f"
+  assert_exit 1 ss_last_turn_failed "$f"
+}
+
+test_all_processed() {
+  load_lib
+  assert_exit 0 ss_all_processed "$(fixture events-s2.jsonl)"
+  local f="$HOME/ev.jsonl"
+  echo '{"type":"user.message","processed_at":null}' > "$f"
+  assert_exit 1 ss_all_processed "$f"
+}
+
+test_fingerprint_reads_list_only() {
+  load_lib
+  stub_ant_default beta:memory-stores:memories.list "$(fixture memories.jsonl)"
+  local a b
+  a=$(ss_store_fingerprint memstore_01TEST1)
+  b=$(ss_store_fingerprint memstore_01TEST1)
+  assert_eq "$a" "$b"
+  assert_eq 64 "${#a}"
+  assert_eq 2 "$(stub_ant_count beta:memory-stores:memories.list)"
+  assert_eq 0 "$(stub_ant_count beta:memory-stores:memories.retrieve)"
+  assert_not_contains "$(cat "$STUB_ANT_LOG")" '--view'
+  assert_not_contains "$(cat "$STUB_ANT_LOG")" '--beta'
+  assert_contains "$(stub_ant_argv beta:memory-stores:memories.list 1)" '"--path-prefix","/"'
+}
+
+test_fingerprint_changes_with_hash() {
+  load_lib
+  stub_ant_default beta:memory-stores:memories.list "$(fixture memories.jsonl)"
+  local a b
+  a=$(ss_store_fingerprint memstore_01TEST1)
+  sed 's/"content_sha256":"da58/"content_sha256":"db58/' "$(fixture memories.jsonl)" > "$STUB_ANT_DIR/beta:memory-stores:memories.list.default"
+  b=$(ss_store_fingerprint memstore_01TEST1)
+  assert_ne "$a" "$b"
+}
+
+test_cred_state_cases() {
+  load_lib
+  local root="$HOME/r" dir
+  mk_job "$root" jobA
+  dir="$root/.claude/agents/jobA"
+  # no service: applied
+  assert_eq applied "$(ss_cred_state P jobA "$dir")"
+  # one service, a vault in the lock file, an empty list: needs-credential
+  mk_job "$root" jobB 'services:' '  - name: linear' '    hosts: [api.linear.app]'
+  dir="$root/.claude/agents/jobB"
+  mk_lock P jobB
+  : > "$HOME/empty.jsonl"
+  stub_ant_default beta:vaults:credentials.list "$HOME/empty.jsonl"
+  assert_eq needs-credential "$(ss_cred_state P jobB "$dir")"
+  assert_contains "$(stub_ant_argv beta:vaults:credentials.list 1)" '"--vault-id","vlt_01TEST1"'
+  # the credential is set
+  printf '{"id":"vcrd_01TEST1","display_name":"linear","type":"vault_credential"}\n' > "$HOME/set.jsonl"
+  stub_ant_default beta:vaults:credentials.list "$HOME/set.jsonl"
+  assert_eq applied "$(ss_cred_state P jobB "$dir")"
+  # a credential of another service does not count
+  printf '{"id":"vcrd_01TEST2","display_name":"other"}\n' > "$HOME/set.jsonl"
+  stub_ant_default beta:vaults:credentials.list "$HOME/set.jsonl"
+  assert_eq needs-credential "$(ss_cred_state P jobB "$dir")"
+}
+
+test_cred_state_no_vault_is_applied() {
+  load_lib
+  local root="$HOME/r"
+  mk_job "$root" jobC 'services:' '  - name: linear' '    hosts: [api.linear.app]'
+  assert_eq applied "$(ss_cred_state P jobC "$root/.claude/agents/jobC")"
+  assert_eq 0 "$(stub_ant_count beta:vaults:credentials.list)"
+}
