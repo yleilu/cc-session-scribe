@@ -19,9 +19,12 @@ usage() {
 R_JOB=$1 R_PHASE=$2
 shift 2
 case "$R_PHASE" in scribe | dream) ;; *) usage ;; esac
+# The second guard: the job word is a plain name, whatever the command text did.
+[[ "$R_JOB" =~ ^[A-Za-z0-9._-]+$ ]] || usage
 
-R_ROOT=$PWD
-ss_job_set "$R_ROOT" | awk -F'\t' -v j="$R_JOB" '($1 "") == (j "") { f = 1 } END { exit !f }' || {
+# The project root is column 3 of the job row, not the cwd.
+R_ROOT=$(ss_job_set "$PWD" | awk -F'\t' -v j="$R_JOB" '($1 "") == (j "") { print $3; exit }')
+[ -n "$R_ROOT" ] || {
   echo "run: no job named '$R_JOB' in this project" >&2
   exit 2
 }

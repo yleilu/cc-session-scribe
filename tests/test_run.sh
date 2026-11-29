@@ -78,6 +78,35 @@ test_run_cap_reached_no_message() {
   assert_eq 1 "$(stub_ant_count beta:sessions:events.send)"
 }
 
+test_run_rejects_bad_job_word() {
+  local rc=0
+  setup_run
+  SS_SEND_CMD="$REPO/tests/stub/record-send"
+  export SS_SEND_CMD
+  run_r 'j;touch x' scribe 2>/dev/null || rc=$?
+  assert_eq 2 "$rc"
+  rc=0
+  run_r 'j k' scribe 2>/dev/null || rc=$?
+  assert_eq 2 "$rc"
+  assert_eq '' "$(sent_log)"
+  # positive: a plain job word goes through
+  run_r j scribe
+  assert_contains "$(sent_log)" 'j scribe'
+}
+
+test_run_root_is_the_job_row_root() {
+  local root
+  setup_run
+  SS_SEND_CMD="$REPO/tests/stub/record-send"
+  export SS_SEND_CMD
+  root=$(ss_job_set "$HOME/r" | awk -F'\t' '$1 == "j" { print $3; exit }')
+  [ -n "$root" ] || fail 'no job row'
+  mkdir -p "$HOME/r/sub/deep"
+  cd "$HOME/r/sub/deep" || return 1
+  run_r j scribe
+  assert_contains "$(sent_log)" "$root j scribe"
+}
+
 test_command_file() {
   local f="$REPO/commands/run.md" fm
   [ -f "$f" ] || fail 'commands/run.md is missing'
@@ -86,4 +115,8 @@ test_command_file() {
   assert_contains "$fm" 'argument-hint: <job> scribe|dream [note]'
   assert_not_contains "$fm" 'name:'
   assert_contains "$(cat "$f")" '${CLAUDE_PLUGIN_ROOT}/scripts/run'
+  assert_contains "$(cat "$f")" '^[A-Za-z0-9._-]+$'
+  assert_contains "$(cat "$f")" 'exactly `scribe` or `dream`'
+  assert_contains "$(cat "$f")" 'single quotes'
+  assert_contains "$(cat "$f")" "'\\''"
 }
