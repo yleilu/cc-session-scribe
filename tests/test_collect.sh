@@ -331,24 +331,6 @@ test_release_turn_uses_resource_delete() {
   assert_eq released "$(upload_state)"
 }
 
-# The stub ant replies through a shell variable, which drops the NUL bytes of a bundle.
-# This shim copies the bundle file for a download and passes each other call to the stub.
-# It calls the stub by path: under bash 3.2 and set -e, a failing "command ant" as the last
-# command of a function exits the shell, also in a context that ignores errexit.
-ant() {
-  local a prev='' out=''
-  if [ "${1:-} ${2:-}" = 'files download' ] && [ -n "${SS_TEST_BUNDLE:-}" ]; then
-    for a in "$@"; do
-      [ "$prev" = --output ] && out=$a
-      prev=$a
-    done
-    "$REPO/tests/stub/ant" "$@" >/dev/null
-    cp "$SS_TEST_BUNDLE" "$out"
-    return 0
-  fi
-  "$REPO/tests/stub/ant" "$@"
-}
-
 test_collect_git_entry_uses_wb_git() {
   load_lib
   mk_bundle_repo
@@ -361,7 +343,7 @@ test_collect_git_entry_uses_wb_git() {
   stub_ant_default beta:sessions.retrieve "$(fixture session-idle.json)"
   stub_ant_default beta:sessions:events.list "$(fixture events-s2.jsonl)"
   list_with 'if .downloadable then .filename = "insight--branch.bundle" else . end' | stub_ant_default beta:files.list -
-  SS_TEST_BUNDLE="$HOME/b.bundle"
+  stub_ant_reply files.download "$HOME/b.bundle"
   ss_collect "$CP" "$J" "$CR" sesn_01TEST2 >/dev/null
   assert_eq "$(git -C "$HOME/src" rev-parse HEAD)" "$(git -C "$HOME/t" rev-parse refs/heads/scribe/insight-observer)"
   assert_eq insight--branch.bundle "$(down_lines | cut -f2)"

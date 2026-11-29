@@ -92,8 +92,10 @@ for f in "$TESTS_DIR"/test_*.sh; do
   fns=$(printf '%s\n' "$decl" | awk '{print $3}' | grep '^test_' | grep -E -- "$name_re")
   for fn in $fns; do
     total=$((total + 1))
-    rc=0
-    out=$( ( sandbox_enter; load_libs; . "$f"; set -e; "$fn" ) 2>&1 </dev/null ) || rc=$?
+    # No "||", "&&" or "if" around the test: each of them turns errexit off inside it.
+    # The runner has no errexit, so the status is read on the next line.
+    out=$( ( sandbox_enter; load_libs; . "$f"; set -e; "$fn" ) 2>&1 </dev/null )
+    rc=$?
     if [ "$rc" = "$GUARD_RC" ]; then
       printf '%s\n' "$out" >&2
       exit 2

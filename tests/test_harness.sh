@@ -129,3 +129,24 @@ test_runner_fails_on_unsourceable_file() {
   printf 'test_y() { :; }\n' > "$HOME/td/test_fine.sh"
   assert_eq 'ok fine:test_y' "$(SS_TESTS_DIR="$HOME/td" bash "$REPO/tests/run.sh" fine 2>/dev/null)"
 }
+
+test_stub_download_is_binary_safe() {
+  printf 'a\0b\0\nc' > "$HOME/bin.dat"
+  stub_ant_reply files.download "$HOME/bin.dat"
+  stub_ant_reply beta:files.download "$HOME/bin.dat"
+  ant files download --file-id file_01TEST1 --output "$HOME/o1" >/dev/null
+  ant beta:files download --file-id file_01TEST1 --output "$HOME/o2" >/dev/null
+  cmp "$HOME/bin.dat" "$HOME/o1"
+  cmp "$HOME/bin.dat" "$HOME/o2"
+}
+
+test_runner_errexit_is_on_in_a_test() {
+  mkdir "$HOME/td"
+  printf 'test_bare() { false; echo reached > "$HOME/reached"; }\ntest_ok() { true; }\n' > "$HOME/td/test_ee.sh"
+  local out rc=0
+  out=$(SS_TESTS_DIR="$HOME/td" bash "$REPO/tests/run.sh" ee 2>/dev/null) || rc=$?
+  assert_eq 1 "$rc"
+  assert_contains "$out" 'not ok ee:test_bare'
+  # positive: the passing test in the same file is ok
+  assert_contains "$out" 'ok ee:test_ok'
+}

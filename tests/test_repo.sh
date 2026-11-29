@@ -8,7 +8,7 @@ memory-stores.jsonl vaults.jsonl apply-dry-run-unchanged.txt"
 
 SYNTHETIC_FIXTURES="session-idle.json session-budget-reached.json session-running.json
 events-s6.jsonl lock-spike.json session-create.json resource-add.json file-upload.json
-events-send.json credential-create.json apply-dry-run-new.txt apply-yes.txt"
+events-send.json credential-create.json apply-dry-run-new.txt apply-yes.txt files-scope-journal.jsonl"
 
 # scan_cloud_ids <dir>: print each real cloud ID under <dir>. A _01TEST ID is a fixture ID.
 scan_cloud_ids() {

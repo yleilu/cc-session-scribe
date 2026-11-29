@@ -34,7 +34,7 @@ jq -nc --arg key "$key" --argjson argv "$argv_json" --rawfile stdin "$stdin_file
   '{key:$key, argv:$argv, stdin:$stdin}' >> "$STUB_ANT_LOG"
 rm -f "$stdin_file"
 
-reply="" code=0
+reply="" code=0 reply_path=""
 q="$STUB_ANT_DIR/$key"
 if [ -d "$q" ]; then
   first=$(ls "$q" 2>/dev/null | grep -E '^[0-9]{4}$' | sort | head -n 1)
@@ -44,12 +44,14 @@ if [ -d "$q" ]; then
     mkdir -p "$q/used"
     out=$(cat "$reply")
     mv "$reply" "$q/used/"
+    reply_path="$q/used/$first"
     [ ! -f "$q/$first.exit" ] || mv "$q/$first.exit" "$q/used/"
   fi
 fi
 if [ -z "${out+x}" ]; then
   if [ -f "$STUB_ANT_DIR/$key.default" ]; then
     out=$(cat "$STUB_ANT_DIR/$key.default")
+    reply_path="$STUB_ANT_DIR/$key.default"
     [ ! -f "$STUB_ANT_DIR/$key.default.exit" ] || code=$(cat "$STUB_ANT_DIR/$key.default.exit")
   else
     out='{}'
@@ -64,7 +66,8 @@ case "$key" in files.download|beta:files.download)
     prev="$a"
   done
   if [ -n "$target" ]; then
-    printf '%s\n' "$out" > "$target"
+    # Copy the bytes of the reply file. A shell variable would drop NUL bytes.
+    if [ -n "$reply_path" ]; then cp "$reply_path" "$target"; else printf '{}\n' > "$target"; fi
     exit "$code"
   fi
   ;;
