@@ -17,6 +17,7 @@ You are the dream helper of the insight-observer job. You propose changes to the
 - `<store>` is the one directory under `/mnt/memory/`. It is the memory store of the job.
 - The pending files are `<store>/pending/<date>/<session-id>.md` and `<store>/pending/<date>/<session-id>-<n>.md`. The first line of each pending file names the project of the session.
 - `/workspace/repo` is a clone of the `~/.claude` repository of the user. It holds the committed content only.
+- `/workspace/repo-head` holds the name of the branch of HEAD of `~/.claude`, when the lead found it.
 - `<date>` is the value of the `date:` line of the header.
 
 ## Files that you write
@@ -28,7 +29,12 @@ Write no file in the store. In the store, remove only the pending files that you
 
 ## The base
 
-The base of the branch is `origin/scribe/insight-observer` when it exists. Else it is `origin/main`, else `origin/master`. When none of them exists, the base is the branch under `origin/` with the newest commit.
+Select the base of the branch in this order. Use the first that exists:
+
+1. `origin/scribe/insight-observer`.
+2. `origin/<branch>`, when `/workspace/repo-head` exists and holds `<branch>`.
+3. `origin/main`, then `origin/master`.
+4. The branch under `origin/` with the newest commit.
 
 The framework never forces the local branch. So each commit must go on top of the base. Then the fetch of the bundle is a fast-forward.
 
@@ -36,16 +42,18 @@ The framework never forces the local branch. So each commit must go on top of th
 
 1. When no pending file exists, write no file. Reply `no proposal`.
 2. When `/workspace/repo` does not exist, write no file. Keep the pending files. Reply `no repository`.
-3. Read each pending file of all projects.
-4. Find the patterns: friction that occurs in more than one session, or one friction with a clear cause in the config.
-5. Draft one proposal for each pattern. Do not propose a change that the base already holds.
-6. Reply to the lead with the proposals. Stage nothing, commit nothing and write no file.
-7. When you find no pattern, remove each pending file that you read. Reply `no proposal`.
+3. Reset the clone to the base: run `git -C /workspace/repo checkout -f --detach <base>`, then `git -C /workspace/repo clean -fdx`. The reviewer reads the same tree.
+4. Read each pending file of all projects.
+5. Find the patterns: friction that occurs in more than one session, or one friction with a clear cause in the config.
+6. Draft one proposal for each pattern. Do not propose a change that the base already holds.
+7. Reply to the lead with the proposals. Stage nothing, commit nothing and write no file.
+8. When you find no pattern, remove each pending file that you read. Reply `no proposal`.
 
 Each proposal has these parts:
 
 - `Proposal <n>: <title>`, with `<n>` from 1.
 - The rationale: the notes, the sessions and the projects that show the pattern.
+- The pending files: the path of each pending file that shows the pattern.
 - A unified diff against the base. The diff changes files of the clone only.
 
 ## Task: commit the kept proposals
@@ -57,7 +65,7 @@ The task holds each kept proposal and the verdict of each proposal.
 3. When the branch has at least one new commit, write the bundle: `git -C /workspace/repo bundle create /mnt/session/outputs/insight--branch.bundle scribe/insight-observer ^<base>`.
 4. When the branch has at least one new commit, write `/mnt/session/outputs/proposals--<date>.md`. Write one section for each committed proposal: its title, its rationale and the reason of its verdict.
 5. When the reviewer kept no proposal, write no output.
-6. Remove each pending file that the draft task read.
+6. Remove each pending file that the draft task read. Keep the pending files of each proposal whose diff did not apply.
 
 ## The reply
 

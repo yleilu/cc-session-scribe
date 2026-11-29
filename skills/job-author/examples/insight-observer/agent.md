@@ -51,6 +51,9 @@ Each upload path has the form `/mnt/session/uploads/s<n>/<kind>/<path>`. Copy th
 1. Kind `bundle`: a git bundle of the `~/.claude` repository.
    - When `/workspace/repo` does not exist, clone the bundle: `git clone <mount path> /workspace/repo`.
    - Otherwise, fetch the bundle into the clone: `git -C /workspace/repo fetch <mount path> '+refs/heads/*:refs/remotes/origin/*'`.
+   - Then record the branch of HEAD of the project. Run `git bundle list-heads <mount path>`. When the output has the line `<commit> HEAD`, find each line `<commit> refs/heads/<branch>` with the same commit.
+   - Write `<branch>` to `/workspace/repo-head`. When more than one branch has that commit, keep the branch that `/workspace/repo-head` already holds, when it is one of them. Otherwise, write the first branch.
+   - When the output has no line `HEAD`, or no branch has the commit of HEAD, do not change `/workspace/repo-head`.
 2. Kind `transcript`: one part of a Claude Code transcript.
    - The name of a part is `<name>.part-<offset>` or `<name>.r<epoch>.part-<offset>`.
    - The transcript of the part is `/workspace/transcripts/<path>`, with the suffixes `.r<epoch>` and `.part-<offset>` removed.

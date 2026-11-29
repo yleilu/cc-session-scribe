@@ -122,7 +122,49 @@ test_template_lead_rules() {
     has_line "$EX/$j/agent.md" '/workspace/repo'
     has_line "$EX/$j/agent.md" "'+refs/heads/*:refs/remotes/origin/*'"
     has_line "$EX/$j/agent.md" '.r<epoch>'
+    has_line "$EX/$j/agent.md" 'git bundle list-heads <mount path>'
+    has_line "$EX/$j/agent.md" '/workspace/repo-head'
   done
+}
+
+# The base of each dream helper that uses the clone is the branch of HEAD of the project.
+test_template_base_from_repo_head() {
+  local f
+  for f in "$EX/doc-updater/dream/agent.md" "$EX/insight-observer/dream/agent.md"; do
+    has_line "$f" '/workspace/repo-head'
+    has_line "$f" 'origin/<branch>'
+    has_line "$f" 'checkout -f --detach <base>'
+    has_line "$f" 'clean -fdx'
+  done
+}
+
+# A new doc file reaches the patch: the helper stages each change, then writes the staged diff.
+test_template_doc_patch_holds_new_files() {
+  local f="$EX/doc-updater/dream/agent.md"
+  has_line "$f" 'git -C /workspace/repo add -A'
+  has_line "$f" 'git -C /workspace/repo diff --cached --binary'
+}
+
+# The draft task starts from a clean tree of the base. A proposal that did not apply keeps
+# its pending files.
+test_template_insight_draft_and_keep() {
+  local f="$EX/insight-observer/dream/agent.md"
+  assert_contains "$(awk '/^## Task: draft the proposals/ { p = 1; next } /^## / { p = 0 } p' "$f")" \
+    'checkout -f --detach <base>'
+  assert_contains "$(awk '/^## Task: commit the kept proposals/ { p = 1; next } /^## / { p = 0 } p' "$f")" \
+    'Keep the pending files of each proposal whose diff did not apply.'
+}
+
+# The journal dir ignores itself, and a bullet keeps its text, so its key stays the same.
+test_template_journal_rules() {
+  local f="$EX/daily-journal/dream/agent.md"
+  has_line "$f" '/mnt/session/outputs/journal--.gitignore'
+  has_line "$f" 'The key of a bullet is its timestamp, its session ID and its text.'
+  has_line "$f" '<store>/journal/<date>-<n>.md'
+  # The collect maps the output name to the journal entry and the name .gitignore.
+  load_lib
+  assert_eq "0${SS_TAB}.gitignore" \
+    "$(ss_wb_entry journal--.gitignore "$(ss_fm_value "$EX/daily-journal/agent.md" write-back)")"
 }
 
 # Each helper names the files that it writes in the store, and says that it writes no other.
@@ -191,7 +233,7 @@ tpl_install() {
 
 test_templates_make_no_jobs_row() {
   load_lib
-  local names
+  local names j
   names=$(ss_job_set "$REPO" | cut -f1)
   for j in $TPL_JOBS; do
     assert_not_contains " $(printf '%s ' $names)" " $j "
@@ -214,6 +256,7 @@ test_templates_installed_make_jobs_rows() {
   mk_transcript "$HOME/t.jsonl" 6
   stop_event "$HOME/r" s1 "$HOME/t.jsonl" | "$REPO/scripts/hook.sh" > "$HOME/out"
   local pid
+  local j
   pid=$(ss_encode "$(cd "$HOME/r" && pwd -P)")
   assert_file "$SS_STATE_DIR/$pid/jobs"
   for j in $TPL_JOBS; do ss_jobs_get "$pid" "$j" >/dev/null || fail "no jobs row of $j"; done
