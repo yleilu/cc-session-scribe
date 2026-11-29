@@ -198,10 +198,14 @@ test_fallback_then_failed_yes_no_second_store() {
   stub_ant_reply apply "$(fixture apply-dry-run-new.txt)"
   stub_ant_reply apply - 1 <<< 'boom'
   assert_exit 1 apply_cmd j --yes
+  # The fallback lock file holds no lead of j, so the second run takes the recovery again
+  # (per job trigger): a dry run, then the apply. The dry run plans the same creates as in the
+  # first run, so the fallback applies again and the store stays out.
+  stub_ant_reply apply "$(fixture apply-dry-run-new.txt)"
   apply_cmd j --yes > /dev/null
-  assert_eq 3 "$(stub_ant_count apply)"
-  assert_contains "$(stub_ant_argv apply 3)" '"--yes"'
-  assert_not_contains "$(stub_ant_argv apply 3)" 'memory_store.yaml'
+  assert_eq 4 "$(stub_ant_count apply)"
+  assert_contains "$(stub_ant_argv apply 4)" '"--yes"'
+  assert_not_contains "$(stub_ant_argv apply 4)" 'memory_store.yaml'
 }
 
 test_fallback_without_found_store_names_store() {
@@ -229,4 +233,31 @@ test_new_job_names_store() {
   jq '.resources = {}' "$lock" > "$lock.new" && mv "$lock.new" "$lock"
   apply_cmd j --yes > /dev/null
   assert_contains "$(stub_ant_argv apply 1)" '"src/memory_store.yaml"'
+}
+
+# The recovery trigger is per job: a lock file that another job wrote again, with no lead of
+# job b, makes "apply b" recover b. The entries of j stay in the lock file.
+test_recovery_per_job_when_lock_lacks_lead() {
+  setup_apply
+  mk_job "$HOME/r" b
+  stub_lists_with_names "$PID" b
+  local out lock relj relb
+  out=$(apply_cmd b)
+  assert_contains "$out" 'recovered agent agent_01TEST1'
+  apply_cmd b --yes > /dev/null
+  lock=$(ss_lockfile "$PID")
+  relj=$(ss_export_dir_rel "$PID" j)
+  relb=$(ss_export_dir_rel "$PID" b)
+  assert_ne null "$(jq -r --arg k "$relj/src/agent.md" '.resources[$k].id' "$lock")"
+  assert_eq agent_01TEST1 "$(jq -r --arg k "$relb/src/agent.md" '.resources[$k].id' "$lock")"
+}
+
+# Positive twin: a lock file that holds the lead of j gives no recovery for j.
+test_recovery_not_run_when_lock_holds_lead() {
+  setup_apply
+  stub_lists_with_names "$PID" j
+  local out
+  out=$(apply_cmd j)
+  assert_not_contains "$out" 'recovered'
+  assert_eq 0 "$(stub_ant_count beta:agents.list)"
 }

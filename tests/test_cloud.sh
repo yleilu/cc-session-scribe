@@ -363,3 +363,14 @@ test_store_by_name_list_error_fails() {
   # positive: the next call succeeds
   assert_exit 0 ss_store_by_name p j
 }
+
+# ss_export_key gives the key of ss_export_dir_rel and creates no dir.
+test_export_key_matches_rel_and_creates_nothing() {
+  load_lib
+  local want
+  want=$(ss_export_dir_rel P j)
+  rm -rf "$SS_EXPORT_ROOT"
+  assert_eq "$want" "$(ss_export_key P j)"
+  assert_no_file "$SS_EXPORT_ROOT"
+  assert_eq "$want" "$(ss_export_key P j)"
+}

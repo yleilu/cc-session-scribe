@@ -26,9 +26,10 @@ _q() {
   printf "'%s'" "${1//$sq/$sq$bs$sq$sq}"
 }
 
-# _fork <cmd> <args...>: run the command in the background, with no stdin and no output.
+# _fork <cmd> <args...>: run the command in the background, with no stdin and no output. It
+# closes fd 3 (the stdout of the hook), so the caller of the hook never waits for the fork.
 _fork() {
-  nohup "$@" </dev/null >/dev/null 2>&1 &
+  nohup "$@" </dev/null >/dev/null 2>&1 3>&- &
 }
 
 # _field <tsv-line> <n>: sets _f to field n (1-based). An empty field stays empty.
@@ -71,28 +72,27 @@ _root_idx() {
   [ "$ok" != 1 ] || H_DIFF[$i]=$(git -C "$1" diff --name-only --relative -z HEAD -- .claude/agents 2>/dev/null | tr '\0' '\n')
 }
 
-# Project p: H_PPID, H_PLEADS (the export dirs of the lock file that hold a lead agent).
-H_PPID=() H_PLEADS=()
-H_RELPRE=''   # the lock key prefix: the key of <pid>/<job> is <prefix><pid>/<job>
+# Project p: H_PPID, H_PBASE (the canonical state dir of the project), H_PLEADS (the export
+# dirs of the lock file that hold a lead agent). H_EXPROOT: the canonical export root.
+H_PPID=() H_PBASE=() H_PLEADS=() H_EXPROOT=
 
 # _lock_has_lead <pid> <job>: exit 0 when the lock file of the project holds a lead agent of
-# the job pair. One jq call for each project. The same keys as ss_lock_ids.
+# the job pair. One jq call for each project. The same keys as ss_lock_ids and ss_export_key.
+# It creates no export dir.
 _lock_has_lead() {
-  local i=0 rel lock
+  local i=0 key lock="$SS_STATE_DIR/$1/claude-lock.json" base
   while [ "$i" -lt "${#H_PPID[@]}" ] && [ "${H_PPID[$i]}" != "$1" ]; do i=$((i + 1)); done
-  if [ -z "$H_RELPRE" ]; then
-    # The export root and the state dir are fixed, so only <pid>/<job> at the end differs.
-    rel=$(ss_export_dir_rel "$1" "$2") || return 1
-    H_RELPRE=${rel%"$1/$2"}
-  fi
+  [ -n "$H_EXPROOT" ] || H_EXPROOT=$(_ss_canon_any "$SS_EXPORT_ROOT") || return 1
   if [ "$i" = "${#H_PPID[@]}" ]; then
-    lock=$(ss_lockfile "$1")
-    H_PPID[$i]=$1 H_PLEADS[$i]=''
+    base=$(_ss_canon_any "$SS_STATE_DIR/$1") || return 1
+    H_PPID[$i]=$1 H_PBASE[$i]=$base H_PLEADS[$i]=''
     [ ! -f "$lock" ] || H_PLEADS[$i]=$(jq -r '.resources // {} | to_entries[]
       | select(.value.kind == "agent" and .value.id != null and (.key | endswith("/src/agent.md")))
       | .key | rtrimstr("/src/agent.md")' "$lock" 2>/dev/null)
   fi
-  case "$SS_NL${H_PLEADS[$i]}$SS_NL" in *"$SS_NL$H_RELPRE$1/$2$SS_NL"*) return 0 ;; esac
+  # The same key as ss_export_key, from the cached canonical dirs.
+  key=$(ss_rel_path "$H_EXPROOT/$1/$2" "${H_PBASE[$i]}")
+  case "$SS_NL${H_PLEADS[$i]}$SS_NL" in *"$SS_NL$key$SS_NL"*) return 0 ;; esac
   return 1
 }
 
@@ -109,33 +109,45 @@ _jobs_row() {
 # --- The source and the hash of each job (pass 1) ---
 # _source <i>: sets J_SRC[i], J_LDIFF[i] and, for a disk job, J_JH[i]. For a git job, writes the
 # tree lines of the job dir to $H_TMP/<i>, in the form of ss_job_hash. The same values as
-# ss_job_source and ss_job_hash.
+# ss_job_source and ss_job_hash. A job dir whose canonical path is not
+# <root>/.claude/agents/<name> (a symlink on the way), or that the tree of the root holds as one
+# entry (a symlink or a commit), takes the lib functions, so the hook and apply always agree.
 _source() {
-  local i="$1" root="${J_ROOT[$1]}" jd="${J_DIR[$1]}" rel
+  local i="$1" root="${J_ROOT[$1]}" jd="${J_DIR[$1]}" rel name rc=0
   J_SRC[$i]=disk J_LDIFF[$i]=0 J_JH[$i]=''
-  rel=${jd#"$root"/}/
+  name=${jd#"$root"/.claude/agents/}
+  rel=.claude/agents/$name/
   _root_idx "$root" git
-  if [ "$rel" = "$jd/" ] || [ "${H_TOK[$_ri]}" = 2 ]; then
+  case $name in "$jd" | */* | '') rc=2 ;; esac
+  # The root is canonical, so the job dir is canonical when no part below the root is a link.
+  [ ! -L "$root/.claude" ] && [ ! -L "$root/.claude/agents" ] && [ ! -L "$jd" ] || rc=2
+  [ "${H_TOK[$_ri]}" != 2 ] || rc=2
+  if [ "$rc" = 0 ] && [ "${H_TOK[$_ri]}" = 1 ]; then
+    _ss_job_files "$jd" | SS_TREE="${H_TREE[$_ri]}" SS_P="$rel" awk -F'\t' -v out="$H_TMP/$i" '
+      BEGIN { p = ENVIRON["SS_P"]; d = substr(p, 1, length(p) - 1); n = split(ENVIRON["SS_TREE"], l, "\n")
+        for (k = 1; k <= n; k++) {
+          split(l[k], f, "\t")
+          if (f[2] == d) { one = 1; continue }
+          if (index(f[2], p) != 1) continue
+          r = substr(f[2], length(p) + 1); print f[1] "\t" r > out
+          if (f[1] ~ / blob /) have[r] = 1
+        }
+        if (one) exit 2 }
+      { any = 1; if (!($0 in have)) { miss = 1; exit } }
+      END { if (one) exit 2; exit (miss || !any) }' || rc=$?
+    if [ "$rc" = 0 ]; then
+      J_SRC[$i]=git
+      case "$SS_NL${H_DIFF[$_ri]}$SS_NL" in *"$SS_NL${rel}agent.md$SS_NL"*) J_LDIFF[$i]=1 ;; esac
+      return 0
+    fi
+  fi
+  rm -f "$H_TMP/$i"
+  if [ "$rc" = 2 ]; then
     J_SRC[$i]=$(ss_job_source "$jd")
     J_JH[$i]=$(ss_job_hash "$jd" "${J_SRC[$i]}")
     [ "${J_SRC[$i]}" = disk ] || git -C "$jd" diff --quiet HEAD -- agent.md 2>/dev/null || J_LDIFF[$i]=1
     return 0
   fi
-  if [ "${H_TOK[$_ri]}" = 1 ] && _ss_job_files "$jd" | SS_TREE="${H_TREE[$_ri]}" SS_P="$rel" awk -F'\t' -v out="$H_TMP/$i" '
-      BEGIN { p = ENVIRON["SS_P"]; n = split(ENVIRON["SS_TREE"], l, "\n")
-        for (k = 1; k <= n; k++) {
-          split(l[k], f, "\t")
-          if (index(f[2], p) != 1) continue
-          r = substr(f[2], length(p) + 1); print f[1] "\t" r > out
-          if (f[1] ~ / blob /) have[r] = 1
-        } }
-      { any = 1; if (!($0 in have)) { miss = 1; exit } }
-      END { exit (miss || !any) }'; then
-    J_SRC[$i]=git
-    case "$SS_NL${H_DIFF[$_ri]}$SS_NL" in *"$SS_NL${rel}agent.md$SS_NL"*) J_LDIFF[$i]=1 ;; esac
-    return 0
-  fi
-  rm -f "$H_TMP/$i"
   J_JH[$i]=$(ss_job_hash "$jd" disk)
 }
 
@@ -164,7 +176,7 @@ _ask_text() {
     return 0
   fi
   _say "cc-session-scribe: job $job is new or changed. Run $cd $apply $job to show the apply plan. Show the plan to the user and ask. On a yes, run $cd $apply $job --yes."
-  [ "$kind" != recovery ] || _say "The lock file of the project is missing. The plan shows which cloud pieces the recovery finds."
+  [ "$kind" != recovery ] || _say "The lock file of the project holds no cloud pieces of job $job. The plan shows which cloud pieces the recovery finds."
 }
 
 # _ask <pid> <job> <root> <kind> <job-hash> [<services>]: the ask path.
@@ -188,11 +200,15 @@ _removal() {
     case "$SS_NL$H_JSET" in *"$SS_NL$job$SS_TAB$pid$SS_TAB"*) continue ;; esac
     _root_idx "$2" names
     case "$SS_NL${H_NAMES[$_ri]}" in *"$SS_NL$job$SS_TAB"*) continue ;; esac
+    # The schedule entries go first. On a failure the row stays, so the next hook tries again.
+    if ! "$H_SCHED" remove "$pid" "$job" >/dev/null 2>&1; then
+      ss_log "$pid" "$job" ERROR "schedule remove failed"
+      continue
+    fi
     if ! ss_jobs_del --wait "$SS_HOOK_FILE_LOCK_WAIT" "$pid" "$job"; then
       ss_log "$pid" "$job" hook-write-skipped reason=file-lock
       continue
     fi
-    "$H_SCHED" remove "$pid" "$job" >/dev/null 2>&1 || ss_log "$pid" "$job" ERROR "schedule remove failed"
     ss_log "$pid" "$job" removed
   done <<< "$rows"
 }
@@ -304,10 +320,10 @@ hook_main() {
     sid=''  # no dispatch file and no send for this event
   fi
   # Step 2: the job set. J_* hold one entry for each job.
-  H_JSET=$(ss_job_set "$cwd")
   roots=$(ss_roots "$cwd")
+  H_JSET=$(ss_job_set "$cwd" "$roots")
   main=${roots%%"$SS_TAB"*} wt=${roots#*"$SS_TAB"} croot=$(ss_claude_root)
-  H_TMP=$(mktemp -d "${TMPDIR:-/tmp}/ss-hook.XXXXXX") || return 0
+  H_TMP=$(mktemp -d "${TMPDIR:-/tmp}/ss-hook.XXXXXX") || { ss_log - - hook-skip reason=mktemp; return 0; }
   J_JOB=() J_PID=() J_ROOT=() J_DIR=() J_FM=() J_SRC=() J_JH=() J_LDIFF=()
   while IFS= read -r line; do
     [ -n "$line" ] || continue
@@ -315,7 +331,9 @@ hook_main() {
     _field "$line" 2; J_PID[$i]=$_f
     _field "$line" 3; J_ROOT[$i]=$_f
     _field "$line" 4; J_DIR[$i]=$_f
-    if J_FM[$i]=$(ss_fm_json "${J_DIR[$i]}/agent.md" 2>/dev/null); then
+    _field "$line" 6; J_FM[$i]=$_f
+    # ss_job_set gives the frontmatter JSON of each lead: the hook parses no lead again.
+    if [ -n "${J_FM[$i]}" ]; then
       _source "$i"
     else
       J_FM[$i]=-
@@ -354,7 +372,7 @@ hook_main() {
         if [ "${J_FM[$i]}" = - ]; then echo '{}'; else printf '%s\n' "${J_FM[$i]}"; fi
         i=$((i + 1))
       done | jq -r '[(."scribe-cadence" // "" | tostring), ((.skills // []) | length),
-        ([(.services // [])[] | .name? // empty | tostring] | join(","))] | @tsv' 2>/dev/null)"
+        ([(.services // [])[] | select(type == "object" and .credential != null) | .name // empty | tostring] | join(","))] | @tsv' 2>/dev/null)"
   fi
   # Step 3: the removal step, for the project of the cwd and for ~/.claude. Before it, log each
   # lead that the job set left out for its frontmatter.

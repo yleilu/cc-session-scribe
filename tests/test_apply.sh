@@ -296,5 +296,5 @@ test_background_without_lock_file_does_nothing() {
   apply_cmd --background "$HOME/r" j
   assert_eq 0 "$(stub_ant_count apply)"
   assert_eq 0 "$(stub_ant_count beta:agents.list)"
-  assert_contains "$(cat "$SS_LOG")" 'apply-skip reason=no-lock-file'
+  assert_contains "$(cat "$SS_LOG")" 'apply-skip reason=no-lead'
 }

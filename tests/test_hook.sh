@@ -159,7 +159,7 @@ test_hook_lock_missing_asks_first() {
   rm -f "$(ss_lockfile "$PID")"
   recommit "$JD" 'scribe-cadence: 2h'
   ev | hook > "$HOME/out"
-  assert_contains "$(reason)" 'lock file of the project is missing'
+  assert_contains "$(reason)" 'lock file of the project holds no cloud pieces of job j'
   assert_contains "$(reason)" "scripts/apply' j"
   assert_no_file "$HOME/.stub/apply.log"
 }
@@ -179,17 +179,19 @@ test_hook_lock_without_job_lead_asks_recovery() {
   mk_applied_row "$PID" j "$JD"
   ev | hook > "$HOME/out"
   assert_contains "$(reason)" "job b is new or changed"
-  assert_contains "$(reason)" 'lock file of the project is missing'
+  assert_contains "$(reason)" 'lock file of the project holds no cloud pieces of job b'
   assert_not_contains "$(reason)" "job a "
   assert_not_contains "$(reason)" "job j "
 }
 
 test_hook_credential_reminder() {
   setup_hook
-  recommit "$JD" 'services:' '  - name: linear' '    credential: "env:LINEAR_API_KEY"' '    hosts: [api.linear.app]'
+  recommit "$JD" 'services:' '  - name: linear' '    credential: "env:LINEAR_API_KEY"' '    hosts: [api.linear.app]' \
+    '  - name: docs' '    hosts: [docs.example.invalid]'
   mk_applied_row "$PID" j "$JD" needs-credential
   ev | hook > "$HOME/out"
   assert_contains "$(reason)" "scripts/credential' set j linear"
+  assert_not_contains "$(reason)" "set j docs"
   assert_contains "$(reason)" "scripts/apply' j"
   assert_eq needs-credential "$(row_col "$PID" j 4)"
   ev true | hook > "$HOME/out"
@@ -376,8 +378,8 @@ test_hook_path_with_space() {
 }
 
 # Smoke test only: it catches a large slowdown. Task 24 measures the 100 ms rule on the VM.
-# The bound 0.5 s comes from a measurement on the VM (2026-11-29): this setup takes 0.28 to
-# 0.32 s under bash 5 and bash 3.2, of which ss_job_set alone takes 0.13 s.
+# The stubs add time, so the bound is 0.3 s. On the VM (2026-11-29), 3 project jobs and 1
+# global job take 0.20 s under bash 5 and bash 3.2.
 test_hook_fast_path_smoke() {
   setup_hook
   mk_job "$HOME/r" a
@@ -391,5 +393,93 @@ test_hook_fast_path_smoke() {
   secs=$( { time hook < "$HOME/event" > "$HOME/out"; } 2>&1 )
   assert_eq '' "$(cat "$HOME/out")"
   echo "hook fast path: ${secs} s" >&2
-  awk -v s="$secs" 'BEGIN { exit !(s + 0 < 0.5) }' || fail "the hook took ${secs} s"
+  awk -v s="$secs" 'BEGIN { exit !(s + 0 < 0.3) }' || fail "the hook took ${secs} s"
+}
+
+# mk_slow <name>: a recorder that ends 3 s after its start. It appends its argv to
+# $HOME/.stub/<name>.log at the end.
+mk_slow() {
+  mkdir -p "$HOME/.stub/bin"
+  printf '#!/usr/bin/env bash\nsleep 3\nprintf "%%s\\n" "$*" >> "$HOME/.stub/%s.log"\n' "$1" > "$HOME/.stub/bin/slow-$1"
+  chmod +x "$HOME/.stub/bin/slow-$1"
+}
+
+# A fork keeps no copy of the stdout of the hook, so a caller that reads it does not wait.
+test_hook_fork_closes_stdout() {
+  setup_hook
+  mk_applied_row "$PID" j "$JD"
+  mk_transcript "$T" 5
+  mk_slow send
+  local t0 out
+  t0=$SECONDS
+  out=$(ev | SS_SEND_CMD="$HOME/.stub/bin/slow-send" hook)
+  [ $((SECONDS - t0)) -lt 2 ] || fail "the hook output stayed open for the sender"
+  assert_eq '' "$out"
+  wait_for_path "$HOME/.stub/send.log" 100
+}
+
+test_hook_apply_fork_closes_stdout() {
+  setup_hook
+  mk_applied_row "$PID" j "$JD"
+  recommit "$JD" 'scribe-cadence: 2h'
+  mk_slow apply
+  local t0
+  t0=$SECONDS
+  : "$(ev | SS_APPLY_CMD="$HOME/.stub/bin/slow-apply" hook)"
+  [ $((SECONDS - t0)) -lt 2 ] || fail "the hook output stayed open for the apply"
+  wait_for_path "$HOME/.stub/apply.log" 100
+}
+
+# A job dir that is a symlink into another repository: the hook and apply use the same source
+# and hash (ss_job_source, ss_job_hash), so the applied row stays quiet.
+test_hook_symlinked_job_dir_agrees_with_apply() {
+  setup_hook
+  mk_job "$HOME/other" j
+  rm -rf "$JD"
+  ln -s "$HOME/other/.claude/agents/j" "$JD"
+  git -C "$HOME/r" add -A .claude
+  git -C "$HOME/r" commit -q -m "link job"
+  mk_applied_row "$PID" j "$JD"
+  ev | hook > "$HOME/out"
+  assert_eq '' "$(cat "$HOME/out")"
+  assert_no_file "$HOME/.stub/apply.log"
+  recommit "$HOME/other/.claude/agents/j" 'scribe-cadence: 2h'
+  ev | hook > "$HOME/out"
+  assert_eq '' "$(cat "$HOME/out")"
+  wait_for_path "$HOME/.stub/apply.log"
+}
+
+# The schedule entries go first. A failed removal keeps the row, and the next hook tries again.
+test_hook_removal_schedule_failure_keeps_row() {
+  setup_hook
+  recommit "$JD" 'dream-schedule: "08:00"'
+  mk_applied_row "$PID" j "$JD"
+  "$REPO/scripts/schedule" install "$PID" j dream 08:00 "$HOME/r" > /dev/null
+  git -C "$HOME/r" rm -rq .claude/agents/j
+  git -C "$HOME/r" commit -q -m "remove job"
+  ev | SS_SCHED_BACKEND=bogus hook > /dev/null
+  assert_eq applied "$(row_col "$PID" j 4)"
+  assert_contains "$(cat "$SS_LOG")" 'schedule remove failed'
+  ev | hook > /dev/null
+  assert_exit 1 ss_jobs_get "$PID" j
+  assert_eq 0 "$("$REPO/scripts/schedule" list "$PID" j | wc -l | tr -d ' ')"
+}
+
+# The lock check of the gate computes the key and creates no export dir.
+test_hook_lock_check_creates_no_export_dir() {
+  setup_hook
+  mk_applied_row "$PID" j "$JD"
+  rm -rf "$SS_EXPORT_ROOT"
+  ev | hook > "$HOME/out"
+  assert_eq '' "$(cat "$HOME/out")"
+  assert_no_file "$SS_EXPORT_ROOT"
+}
+
+test_hook_mktemp_failure_logged() {
+  setup_hook
+  mk_applied_row "$PID" j "$JD"
+  local rc=0
+  ev | TMPDIR="$HOME/no-such-dir" hook > "$HOME/out" || rc=$?
+  assert_eq 0 "$rc"
+  assert_contains "$(cat "$SS_LOG")" 'hook-skip reason=mktemp'
 }

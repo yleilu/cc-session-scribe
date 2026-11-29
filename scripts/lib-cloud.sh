@@ -44,14 +44,42 @@ ss_export_dir() {
 # ss_export_dir_rel <project-id> <job>: the export dir relative to $SS_STATE_DIR/<project-id>/.
 # This is the form of a key of the lock file.
 ss_export_dir_rel() {
-  local abs base i=0 n rel='' a b
+  local abs base
   abs=$(ss_export_dir "$1" "$2") || return 1
   base=$(_ss_canon_mk "$SS_STATE_DIR/$1") || return 1
+  ss_rel_path "$abs" "$base"
+}
+
+# ss_export_key <project-id> <job>: the same value as ss_export_dir_rel, but it creates no dir.
+# A missing dir counts with the canonical path of its nearest existing parent.
+ss_export_key() {
+  local abs base
+  abs=$(_ss_canon_any "$SS_EXPORT_ROOT") || return 1
+  base=$(_ss_canon_any "$SS_STATE_DIR/$1") || return 1
+  ss_rel_path "$abs/$1/$2" "$base"
+}
+
+# _ss_canon_any <path>: the canonical path. For a missing path: the canonical path of the
+# nearest existing parent, then the rest.
+_ss_canon_any() {
+  local p="$1" rest=''
+  while [ ! -d "$p" ]; do
+    [ "$p" != / ] && [ -n "$p" ] || return 1
+    rest="/${p##*/}$rest"
+    p=$(dirname "$p")
+  done
+  p=$(cd "$p" && pwd -P) || return 1
+  printf '%s\n' "${p%/}$rest"
+}
+
+# ss_rel_path <abs> <base>: the path of <abs> relative to the dir <base>. Both are canonical.
+ss_rel_path() {
+  local i=0 n rel='' a b
   # Split both paths at "/", drop the common leading parts, then climb and descend.
   local IFS=/
   set -f
-  a=($abs)
-  b=($base)
+  a=($1)
+  b=($2)
   set +f
   IFS=$' \t\n'
   n=${#a[@]}

@@ -183,13 +183,32 @@ _recover_into() {
   printf '%s\n' "$plan"
 }
 
+# _has_lead: exit 0 when the lock file of the project holds the lead agent of the job pair.
+# This is the recovery trigger, for each job: a missing lock file, or a lock file that only
+# other job pairs wrote, both take the recovery.
+_has_lead() {
+  [ -n "$(ss_lock_ids "$AP_PID" "$AP_JOB" | jq -r '.lead // empty')" ]
+}
+
+# _merge_lock <new-lock> <lock>: write <lock> with the entries of <new-lock> and the entries of
+# the other job pairs in <lock>. The old entries of this job pair go.
+_merge_lock() {
+  local p
+  [ -f "$2" ] || { mv "$1" "$2"; return; }
+  p="$(ss_export_dir_rel "$AP_PID" "$AP_JOB")/" || return 1
+  jq -s --arg p "$p" '.[0] as $old | .[1]
+    | .resources = (($old.resources // {} | with_entries(select(.key | startswith($p) | not))) + .resources)' \
+    "$2" "$1" | ss_atomic_write "$2" || return 1
+  rm -f "$1"
+}
+
 # --- The modes ---
 
 do_plan() {
   local lock plan
   _export || return 1
   lock=$(ss_lockfile "$AP_PID")
-  if [ -f "$lock" ]; then
+  if _has_lead; then
     _use_kept_store || return 1
     plan=$(_ant_apply "$lock" --dry-run -v) || { say "$plan"; err "ant apply --dry-run failed"; return 1; }
   else
@@ -239,16 +258,16 @@ do_yes() {
   local lock tmp out rc=0 before after sid jh sh state ds cad sched="$SS_PLUGIN_ROOT/scripts/schedule"
   _export || return 1
   lock=$(ss_lockfile "$AP_PID")
-  if [ -f "$lock" ]; then
+  if _has_lead; then
     _use_kept_store || return 1
   elif [ "$AP_BG" = 1 ]; then
-    ss_log "$AP_PID" "$AP_JOB" apply-skip reason=no-lock-file
+    ss_log "$AP_PID" "$AP_JOB" apply-skip reason=no-lead
     return 0
   else
     mkdir -p "$SS_STATE_DIR/$AP_PID" || return 1
     tmp=$(mktemp "$SS_STATE_DIR/$AP_PID/.claude-lock.XXXXXX") || return 1
     _recover_into "$tmp" 0 || { rm -f "$tmp"; return 1; }
-    mv "$tmp" "$lock" || { rm -f "$tmp"; return 1; }
+    _merge_lock "$tmp" "$lock" || { rm -f "$tmp"; return 1; }
   fi
   before=$(ss_lock_ids "$AP_PID" "$AP_JOB" | jq -c .versions) || return 1
   out=$(_ant_apply "$lock" --yes) || rc=$?
@@ -300,8 +319,8 @@ case "${1:-}" in
     AP_BG=1 AP_JOB=$3
     exec >/dev/null 2>&1
     _find_job "$2" "$3" || { err "no job $3 in $2"; exit 2; }
-    if [ ! -f "$(ss_lockfile "$AP_PID")" ]; then
-      ss_log "$AP_PID" "$AP_JOB" apply-skip reason=no-lock-file
+    if ! _has_lead; then
+      ss_log "$AP_PID" "$AP_JOB" apply-skip reason=no-lead
       exit 0
     fi
     ;;

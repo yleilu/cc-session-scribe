@@ -37,22 +37,34 @@ ss_claude_id() {
   ss_encode "$(ss_claude_root)"
 }
 
-# ss_job_leads <root>: "<job>\t<job-dir>" for each lead that has the key in its frontmatter.
-ss_job_leads() {
-  local hits f job
+# _ss_job_leads_fm <root>: "<job>\t<job-dir>\t<worktrees>\t<frontmatter-json>" for each lead
+# that has the key in its frontmatter. Each lead is parsed one time, and one jq call reads the
+# job name and the worktrees key of all leads.
+_ss_job_leads_fm() {
+  local hits f line i=0 dirs=() fms=()
   set -- "$1"/.claude/agents/*/agent.md
   [ -e "$1" ] || return 0
   # One grep over the glob finds the candidates. The frontmatter reader confirms each.
   hits=$(grep -l 'cc-session-scribe:' "$@" 2>/dev/null) || true
   [ -n "$hits" ] || return 0
   while IFS= read -r f; do
-    job=$(ss_fm_value "$f" cc-session-scribe 2>/dev/null) || {
+    if _ss_fm_parse "$f" 2>/dev/null; then
+      dirs[${#dirs[@]}]=${f%/agent.md}
+      fms[${#fms[@]}]=$SS_FM_JSON
+    else
       ss_log - - job-lead-unreadable "file=$f"
-      continue
-    }
-    [ -n "$job" ] || continue
-    printf '%s\t%s\n' "$job" "$(dirname "$f")"
+    fi
   done <<< "$hits"
+  [ "${#dirs[@]}" -gt 0 ] || return 0
+  while IFS= read -r line; do
+    case $line in "$SS_TAB"*) ;; *) printf '%s\t%s\t%s\n' "${line%%"$SS_TAB"*}" "${dirs[$i]}" "${line#*"$SS_TAB"}$SS_TAB${fms[$i]}" ;; esac
+    i=$((i + 1))
+  done <<< "$(printf '%s\n' "${fms[@]}" | jq -r '[(."cc-session-scribe" // "" | tostring), (.worktrees // "" | tostring)] | @tsv')"
+}
+
+# ss_job_leads <root>: "<job>\t<job-dir>" for each lead that has the key in its frontmatter.
+ss_job_leads() {
+  _ss_job_leads_fm "$1" | cut -f1,2
 }
 
 # ss_disabled_jobs <root>: the job names of <root>/.claude/agents/disabled-jobs.
@@ -62,61 +74,69 @@ ss_disabled_jobs() {
   awk '{ sub(/^[ \t]+/, ""); sub(/[ \t\r]+$/, ""); if ($0 != "" && $0 !~ /^#/) print }' "$f"
 }
 
-# _ss_in_list <list> <name>: exit 0 when the name is a line of the list.
-_ss_in_list() {
-  printf '%s\n' "$1" | grep -Fxq -- "$2"
-}
-
-# ss_job_set <cwd>: "<job>\t<project-id>\t<project-root>\t<job-dir>\t<project|global>".
+# ss_job_set <cwd> [<roots>]: "<job>\t<project-id>\t<project-root>\t<job-dir>\t<project|global>\t<fm-json>".
+# The last column is the frontmatter JSON of the lead in <job-dir> (ss_fm_json), so that a
+# caller never parses the lead again. A caller that has the ss_roots line of <cwd> can give it
+# as <roots>, so that the git calls of ss_roots run only one time.
 ss_job_set() {
-  local roots main wt croot job dir wdir wkey names="" disabled leads line
-  roots=$(ss_roots "${1:-$PWD}")
+  local roots="${2:-}" main wt croot job dir wkey fm wdir names="" disabled leads line mid wid
+  [ -n "$roots" ] || roots=$(ss_roots "${1:-$PWD}")
   main=${roots%%"$SS_TAB"*}
   wt=${roots#*"$SS_TAB"}
   croot=$(ss_claude_root)
+  mid=$(ss_encode "$main")
+  wid=$mid
+  [ "$wt" = "$main" ] || wid=$(ss_encode "$wt")
 
   # Project jobs. The main-root copy decides worktrees.
-  leads=$(ss_job_leads "$main")
+  leads=$(_ss_job_leads_fm "$main")
   while IFS= read -r line; do
     [ -n "$line" ] || continue
-    job=$(printf '%s\n' "$line" | cut -f1)
-    dir=$(printf '%s\n' "$line" | cut -f2-)
+    job=${line%%"$SS_TAB"*} line=${line#*"$SS_TAB"}
+    dir=${line%%"$SS_TAB"*} line=${line#*"$SS_TAB"}
+    wkey=${line%%"$SS_TAB"*} fm=${line#*"$SS_TAB"}
     names="$names$job$SS_NL"
-    wkey=$(ss_fm_value "$dir/agent.md" worktrees 2>/dev/null) || wkey=""
     if [ "$wt" != "$main" ] && [ "$wkey" = separate ]; then
       wdir="$wt/.claude/agents/$(basename "$dir")"
       [ -f "$wdir/agent.md" ] || continue
-      printf '%s\t%s\t%s\t%s\tproject\n' "$job" "$(ss_encode "$wt")" "$wt" "$wdir"
+      if ! _ss_fm_parse "$wdir/agent.md" 2>/dev/null; then
+        ss_log - - job-lead-unreadable "file=$wdir/agent.md"
+        continue
+      fi
+      printf '%s\t%s\t%s\t%s\tproject\t%s\n' "$job" "$wid" "$wt" "$wdir" "$SS_FM_JSON"
     else
-      printf '%s\t%s\t%s\t%s\tproject\n' "$job" "$(ss_encode "$main")" "$main" "$dir"
+      printf '%s\t%s\t%s\t%s\tproject\t%s\n' "$job" "$mid" "$main" "$dir" "$fm"
     fi
   done <<< "$leads"
 
   # A job that only the worktree holds counts when its own copy says separate.
   if [ "$wt" != "$main" ]; then
-    leads=$(ss_job_leads "$wt")
+    leads=$(_ss_job_leads_fm "$wt")
     while IFS= read -r line; do
       [ -n "$line" ] || continue
-      job=$(printf '%s\n' "$line" | cut -f1)
-      dir=$(printf '%s\n' "$line" | cut -f2-)
-      _ss_in_list "$names" "$job" && continue
-      wkey=$(ss_fm_value "$dir/agent.md" worktrees 2>/dev/null) || wkey=""
+      job=${line%%"$SS_TAB"*} line=${line#*"$SS_TAB"}
+      dir=${line%%"$SS_TAB"*} line=${line#*"$SS_TAB"}
+      wkey=${line%%"$SS_TAB"*} fm=${line#*"$SS_TAB"}
+      case "$SS_NL$names" in *"$SS_NL$job$SS_NL"*) continue ;; esac
       [ "$wkey" = separate ] || continue
       names="$names$job$SS_NL"
-      printf '%s\t%s\t%s\t%s\tproject\n' "$job" "$(ss_encode "$wt")" "$wt" "$dir"
+      printf '%s\t%s\t%s\t%s\tproject\t%s\n' "$job" "$wid" "$wt" "$dir" "$fm"
     done <<< "$leads"
   fi
 
   # The global jobs. The ~/.claude project has no second copy.
   [ "$main" != "$croot" ] || return 0
+  leads=$(_ss_job_leads_fm "$croot")
+  [ -n "$leads" ] || return 0
   disabled=$(ss_disabled_jobs "$main")
-  leads=$(ss_job_leads "$croot")
+  mid=$(ss_encode "$croot")
   while IFS= read -r line; do
     [ -n "$line" ] || continue
-    job=$(printf '%s\n' "$line" | cut -f1)
-    dir=$(printf '%s\n' "$line" | cut -f2-)
-    _ss_in_list "$names" "$job" && continue
-    _ss_in_list "$disabled" "$job" && continue
-    printf '%s\t%s\t%s\t%s\tglobal\n' "$job" "$(ss_encode "$croot")" "$croot" "$dir"
+    job=${line%%"$SS_TAB"*} line=${line#*"$SS_TAB"}
+    dir=${line%%"$SS_TAB"*} line=${line#*"$SS_TAB"}
+    fm=${line#*"$SS_TAB"}
+    case "$SS_NL$names" in *"$SS_NL$job$SS_NL"*) continue ;; esac
+    case "$SS_NL$disabled$SS_NL" in *"$SS_NL$job$SS_NL"*) continue ;; esac
+    printf '%s\t%s\t%s\t%s\tglobal\t%s\n' "$job" "$mid" "$croot" "$dir" "$fm"
   done <<< "$leads"
 }

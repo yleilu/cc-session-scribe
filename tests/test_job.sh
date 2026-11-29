@@ -101,7 +101,7 @@ test_job_set_project_and_global() {
   rows=$(ss_job_set "$HOME/r")
   p=$(row_of "$rows" daily-journal)
   g=$(row_of "$rows" insight-observer)
-  assert_eq "daily-journal${SS_TAB}$(ss_encode "$(canon "$HOME/r")")${SS_TAB}$(canon "$HOME/r")${SS_TAB}$(canon "$HOME/r")/.claude/agents/daily-journal${SS_TAB}project" "$p"
+  assert_eq "daily-journal${SS_TAB}$(ss_encode "$(canon "$HOME/r")")${SS_TAB}$(canon "$HOME/r")${SS_TAB}$(canon "$HOME/r")/.claude/agents/daily-journal${SS_TAB}project" "$(printf '%s\n' "$p" | cut -f1-5)"
   assert_eq "$(ss_claude_id)" "$(field "$g" 2)"
   assert_eq "$(ss_claude_root)" "$(field "$g" 3)"
   assert_eq global "$(field "$g" 5)"
@@ -232,4 +232,37 @@ test_worktree_separate_without_worktree_copy_has_no_row() {
   assert_eq "" "$(row_of "$rows" j)"
   # positive: a merge job of the same worktree still resolves to the main copy
   assert_eq "$(canon "$HOME/r")" "$(field "$(row_of "$rows" k)" 3)"
+}
+
+# Column 6 of the job set is the frontmatter JSON of the lead that the row uses.
+test_job_set_emits_frontmatter_json() {
+  load_lib
+  mk_job "$HOME/r" daily-journal 'scribe-cadence: 2h'
+  mk_job "$HOME/.claude" insight-observer
+  local rows
+  rows=$(ss_job_set "$HOME/r")
+  assert_eq "$(ss_fm_json "$HOME/r/.claude/agents/daily-journal/agent.md")" "$(row_of "$rows" daily-journal | cut -f6)"
+  assert_eq 2h "$(row_of "$rows" daily-journal | cut -f6 | jq -r '."scribe-cadence"')"
+  assert_eq "$(ss_fm_json "$HOME/.claude/.claude/agents/insight-observer/agent.md")" "$(row_of "$rows" insight-observer | cut -f6)"
+}
+
+# The worktree copy of a separate job gives its own frontmatter.
+test_job_set_frontmatter_of_separate_copy() {
+  load_lib
+  mk_job "$HOME/r" j 'worktrees: separate'
+  mk_worktree "$HOME/r" "$HOME/w"
+  mk_job_files "$HOME/w/.claude/agents/j" 'worktrees: separate' 'scribe-cadence: 9msg'
+  assert_eq 9msg "$(row_of "$(ss_job_set "$HOME/w")" j | cut -f6 | jq -r '."scribe-cadence"')"
+}
+
+# Each lead is parsed one time.
+test_job_set_parses_each_lead_once() {
+  load_lib
+  mk_job "$HOME/r" a
+  mk_job "$HOME/r" b
+  mk_job "$HOME/.claude" g
+  eval "$(declare -f _ss_fm_parse | sed '1s/_ss_fm_parse/_ss_fm_parse_orig/')"
+  _ss_fm_parse() { echo x >> "$HOME/parses"; _ss_fm_parse_orig "$@"; }
+  assert_eq 3 "$(ss_job_set "$HOME/r" | wc -l | tr -d ' ')"
+  assert_lines 3 "$HOME/parses"
 }
