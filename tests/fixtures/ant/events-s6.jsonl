@@ -1,0 +1,2 @@
+{"content":[{"text":"phase: dream\ndate: 2026-11-29\ntime: 05:04\n\nRun the dream of this job.\n","type":"text"}],"id":"sevt_01TEST1","processed_at":"2026-11-28T21:04:30.257384Z","type":"user.message"}
+{"id":"sevt_01TEST2","processed_at":"2026-11-28T21:04:33.902853Z","stop_details":null,"stop_reason":{"type":"budget_reached"},"type":"session.status_idle"}

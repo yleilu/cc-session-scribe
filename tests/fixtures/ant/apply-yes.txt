@@ -1,0 +1,5 @@
++ ../job/environment.yaml   created    env_01TEST1
++ ../job/memory_store.yaml  created    memstore_01TEST1
++ ../job/dream/agent.md     created    agent_01TEST3
++ ../job/scribe/agent.md    created    agent_01TEST2
++ ../job/agent.md           created    agent_01TEST1

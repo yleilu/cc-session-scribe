@@ -1,0 +1,217 @@
+{
+  "agent": {
+    "description": null,
+    "execution_identity": {
+      "type": "service_account"
+    },
+    "id": "agent_01TEST2",
+    "mcp_servers": [],
+    "model": {
+      "effort": {
+        "type": "low"
+      },
+      "id": "claude-haiku-5-5",
+      "speed": "standard"
+    },
+    "multiagent": {
+      "advisor": {
+        "type": "disabled"
+      },
+      "subagents": {
+        "inline_agents": {
+          "type": "disabled"
+        },
+        "predefined_agents": [
+          {
+            "description": null,
+            "execution_identity": {
+              "type": "service_account"
+            },
+            "id": "agent_01TEST3",
+            "mcp_servers": [],
+            "model": {
+              "effort": {
+                "type": "low"
+              },
+              "id": "claude-sonnet-5-5",
+              "speed": "standard"
+            },
+            "name": "cc-session-scribe/-test-project/testjob/scribe",
+            "skills": [],
+            "system": "Test system prompt.",
+            "tools": [
+              {
+                "configs": [
+                  {
+                    "enabled": false,
+                    "name": "web_fetch",
+                    "permission_policy": {
+                      "type": "always_allow"
+                    },
+                    "type": "web_fetch",
+                    "url_sources": null
+                  },
+                  {
+                    "enabled": false,
+                    "name": "web_search",
+                    "permission_policy": {
+                      "type": "always_allow"
+                    },
+                    "type": "web_search"
+                  }
+                ],
+                "default_config": {
+                  "enabled": true,
+                  "permission_policy": {
+                    "type": "always_allow"
+                  }
+                },
+                "type": "agent_toolset_20260401"
+              }
+            ],
+            "type": "agent",
+            "version": 1
+          },
+          {
+            "description": null,
+            "execution_identity": {
+              "type": "service_account"
+            },
+            "id": "agent_01TEST4",
+            "mcp_servers": [],
+            "model": {
+              "effort": {
+                "type": "low"
+              },
+              "id": "claude-opus-5-5",
+              "speed": "standard"
+            },
+            "name": "cc-session-scribe/-test-project/testjob/dream",
+            "skills": [],
+            "system": "Test system prompt.",
+            "tools": [
+              {
+                "configs": [
+                  {
+                    "enabled": false,
+                    "name": "web_fetch",
+                    "permission_policy": {
+                      "type": "always_allow"
+                    },
+                    "type": "web_fetch",
+                    "url_sources": null
+                  },
+                  {
+                    "enabled": false,
+                    "name": "web_search",
+                    "permission_policy": {
+                      "type": "always_allow"
+                    },
+                    "type": "web_search"
+                  }
+                ],
+                "default_config": {
+                  "enabled": true,
+                  "permission_policy": {
+                    "type": "always_allow"
+                  }
+                },
+                "type": "agent_toolset_20260401"
+              }
+            ],
+            "type": "agent",
+            "version": 1
+          }
+        ],
+        "type": "enabled"
+      },
+      "type": "multiagent_20261001",
+      "workflows": {
+        "type": "disabled"
+      }
+    },
+    "name": "cc-session-scribe/-test-project/testjob",
+    "skills": [],
+    "system": "Test system prompt.",
+    "tools": [
+      {
+        "configs": [
+          {
+            "enabled": true,
+            "name": "read",
+            "permission_policy": {
+              "type": "always_allow"
+            },
+            "type": "read"
+          },
+          {
+            "enabled": true,
+            "name": "glob",
+            "permission_policy": {
+              "type": "always_allow"
+            },
+            "type": "glob"
+          },
+          {
+            "enabled": true,
+            "name": "bash",
+            "permission_policy": {
+              "type": "always_allow"
+            },
+            "type": "bash"
+          }
+        ],
+        "default_config": {
+          "enabled": false,
+          "permission_policy": {
+            "type": "always_allow"
+          }
+        },
+        "type": "agent_toolset_20260401"
+      }
+    ],
+    "type": "agent",
+    "version": 1
+  },
+  "budget": {
+    "max_list_cost": {
+      "amount": "2000",
+      "currency": "USD"
+    },
+    "type": "limit"
+  },
+  "created_at": "2026-11-29T01:00:00.000000Z",
+  "environment_id": "env_01TEST1",
+  "id": "sesn_01TEST1",
+  "metadata": {},
+  "outcome_evaluations": [],
+  "resources": [],
+  "stats": {
+    "active_seconds": 0,
+    "duration_seconds": 0
+  },
+  "status": "idle",
+  "title": "cc-session-scribe/-test-project/testjob",
+  "type": "session",
+  "updated_at": "2026-11-29T01:00:00.000000Z",
+  "usage": {
+    "active_seconds": 0,
+    "cache_creation": {
+      "ephemeral_1h_input_tokens": 0,
+      "ephemeral_5m_input_tokens": 0
+    },
+    "cache_read_input_tokens": 0,
+    "input_tokens": 0,
+    "list_cost": {
+      "amount": "0",
+      "currency": "USD"
+    },
+    "output_tokens": 0,
+    "server_tool_use": {
+      "web_fetch_requests": 0,
+      "web_search_requests": 0
+    }
+  },
+  "vault_ids": [],
+  "archived_at": null
+}
