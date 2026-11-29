@@ -16,6 +16,12 @@ if [ -z "$SS_SCHED_BACKEND" ]; then
   if [ "$(uname)" = Darwin ]; then SS_SCHED_BACKEND=launchd; else SS_SCHED_BACKEND=cron; fi
 fi
 
+case $SS_SCHED_BACKEND in
+  launchd|cron) ;;
+  *) echo "schedule: unknown SS_SCHED_BACKEND '$SS_SCHED_BACKEND' (use launchd or cron)" >&2; exit 2 ;;
+esac
+SS_SCHED_RETRY_SLEEP="${SS_SCHED_RETRY_SLEEP:-1}"   # launchd bootout race. Provisional, not measured.
+
 die() { echo "schedule: $*" >&2; exit "${2:-1}"; }
 
 # The one quote rule: single quotes, and each single quote inside becomes '\''.
@@ -24,11 +30,14 @@ _q() {
   printf "'%s'" "${1//$sq/$sq$bs$sq$sq}"
 }
 
-# _command <project-root> <job> <kind>
+# _inner <project-root> <job> <kind>: the shell text that runs send. Both backends use it.
+_inner() {
+  printf 'exec %s %s %s %s' "$(_q "$SS_PLUGIN_ROOT/scripts/send")" "$(_q "$1")" "$(_q "$2")" "$3"
+}
+
+# _command <project-root> <job> <kind>: the cron command.
 _command() {
-  local sh="${SHELL:-/bin/sh}" inner
-  inner="exec $(_q "$SS_PLUGIN_ROOT/scripts/send") $(_q "$1") $(_q "$2") $3"
-  printf '%s -lc %s' "$(_q "$sh")" "$(_q "$inner")"
+  printf '%s -lc %s' "$(_q "${SHELL:-/bin/sh}")" "$(_q "$(_inner "$1" "$2" "$3")")"
 }
 
 # _spec <kind> <value>: "none", "interval <secs>" or "times <HH:MM>...". Exit 2 when malformed.
@@ -127,7 +136,13 @@ _cron_edit() {
 }
 
 cron_install() { # pid job kind spec root
-  local f cmd line
+  local f cmd
+  if [ "$4" != none ]; then
+    case $4 in
+      interval*) [ "${4#* }" -le 86400 ] || [ $((${4#* } % 86400)) -eq 0 ] \
+        || die "an interval above 24h must be a whole number of days: $(_text "$4")" 2 ;;
+    esac
+  fi
   _SCH_PID=$1 _SCH_JOB=$2 _SCH_KIND=$3 _SCH_NEW=''
   if [ "$4" != none ]; then
     cmd=$(_command "$5" "$2" "$3")
@@ -192,12 +207,12 @@ launchd_remove() { # pid job kind|
 }
 
 launchd_install() { # pid job kind spec root
-  local p label sh="${SHELL:-/bin/sh}" inner t s=${4#* }
-  launchd_remove "$1" "$2" "$3"
-  [ "$4" != none ] || return 0
+  local p label sh="${SHELL:-/bin/sh}" inner t s=${4#* } tries=0
+  if [ "$4" = none ]; then launchd_remove "$1" "$2" "$3"; return 0; fi
   p=$(_ld_plist "$1" "$2" "$3")
   label=$(_ld_label "$1" "$2" "$3")
-  inner="exec $(_q "$SS_PLUGIN_ROOT/scripts/send") $(_q "$5") $(_q "$2") $3"
+  launchctl bootout "gui/$(id -u)/$label" >/dev/null 2>&1 || true
+  inner=$(_inner "$5" "$2" "$3")
   {
     printf '<?xml version="1.0" encoding="UTF-8"?>\n'
     printf '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">\n'
@@ -217,7 +232,15 @@ launchd_install() { # pid job kind spec root
     esac
     printf '</dict>\n</plist>\n'
   } | ss_atomic_write "$p" || die "cannot write $p"
-  launchctl bootstrap "gui/$(id -u)" "$p" || die "launchctl bootstrap failed for $label"
+  # The bootout can lag behind: retry the bootstrap a few times.
+  until launchctl bootstrap "gui/$(id -u)" "$p"; do
+    tries=$((tries + 1))
+    if [ "$tries" -ge 3 ]; then
+      rm -f "$p"
+      die "launchctl bootstrap failed for $label"
+    fi
+    sleep "$SS_SCHED_RETRY_SLEEP"
+  done
 }
 
 launchd_list() { # pid job
@@ -241,6 +264,8 @@ case $cmd in
     [ $# -eq 5 ] || die 'usage: schedule install <project-id> <job> <scribe|dream> <value> <project-root>' 2
     _kind_ok "$3" || die "bad kind: $3" 2
     _arg_ok "$1"; _arg_ok "$2"; _arg_ok "$5"
+    [ -z "${SHELL:-}" ] || _ss_plain "$SHELL" || die 'SHELL holds a tab or a newline' 2
+    _ss_plain "$SS_PLUGIN_ROOT" || die 'the plugin root holds a tab or a newline' 2
     spec=$(_spec "$3" "$4") || die "malformed value: $4" 2
     "${SS_SCHED_BACKEND}_install" "$1" "$2" "$3" "$spec" "$5"
     ss_log "$1" "$2" schedule-install "kind=$3" "backend=$SS_SCHED_BACKEND"

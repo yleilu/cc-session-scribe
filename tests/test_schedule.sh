@@ -171,3 +171,93 @@ test_cron_lock_held_fails() {
   assert_exit 1 env SS_LOCK_WAIT=0.2 SS_SCHED_BACKEND=cron "$REPO/scripts/schedule" install P j scribe 2h /r
   assert_no_file "$(CT)"
 }
+
+# mk_send_stub <root>: a scripts/send that prints each argument on its own line.
+mk_send_stub() {
+  mkdir -p "$1/scripts"
+  printf '#!/bin/sh\nfor a in "$@"; do printf "%%s\\n" "$a"; done\n' > "$1/scripts/send"
+  chmod +x "$1/scripts/send"
+}
+
+test_cron_entry_escapes_percent() {
+  local pr="$HOME/100%/a b" root="$HOME/plug" line cmd
+  mk_send_stub "$root"
+  SHELL=/bin/sh SS_PLUGIN_ROOT="$root" cron_sched install P j scribe 2h "$pr"
+  line=$(cat "$(CT)")
+  assert_contains "$line" '100\%'
+  cmd=$(printf '%s\n' "$line" | sed -E 's/^([^ ]+ ){5}//')
+  cmd=${cmd%% # cc-session-scribe*}
+  cmd=$(printf '%s' "$cmd" | sed 's/\\%/%/g')
+  assert_eq "$pr${NLN}j${NLN}scribe" "$(sh -c "$cmd")"
+}
+
+test_launchd_plist_escapes_xml_and_quotes() {
+  local pr="$HOME/a&b <c> it's" root="$HOME/plug" p inner
+  mk_send_stub "$root"
+  SHELL=/bin/sh SS_PLUGIN_ROOT="$root" SS_SCHED_BACKEND=launchd sched install P j dream 6h "$pr"
+  p="$HOME/Library/LaunchAgents/cc-session-scribe.P.j.dream.plist"
+  assert_contains "$(cat "$p")" '&amp;b &lt;c&gt;'
+  assert_not_contains "$(cat "$p")" 'a&b'
+  inner=$(sed -n '/<string>-lc<\/string>/{n;s/^ *<string>\(.*\)<\/string>$/\1/p;}' "$p" \
+    | sed -e 's/&lt;/</g' -e 's/&gt;/>/g' -e 's/&amp;/\&/g')
+  assert_eq "$pr${NLN}j${NLN}dream" "$(sh -c "$inner")"
+}
+
+test_install_refuses_unplain_shell_or_root() {
+  assert_exit 2 env "SHELL=/bin/a${NLN}b" SS_SCHED_BACKEND=cron "$REPO/scripts/schedule" install P j scribe 2h /r
+  assert_exit 2 env "SS_PLUGIN_ROOT=/x${NLN}y" SS_SCHED_BACKEND=cron "$REPO/scripts/schedule" install P j scribe 2h /r
+  assert_no_file "$(CT)"
+  SHELL=/bin/sh cron_sched install P j scribe 2h /r
+  assert_lines 1 "$(CT)"
+}
+
+test_launchd_bootout_always_then_bootstrap() {
+  SS_SCHED_BACKEND=launchd sched install P j dream 6h /r
+  local log
+  log=$(cat "$HOME/.stub/launchctl.log")
+  assert_contains "$log" "bootout gui/$(id -u)/cc-session-scribe.P.j.dream"
+  assert_contains "$log" "bootstrap gui/$(id -u) "
+}
+
+# fail_launchctl <n>: a launchctl first on PATH whose bootstrap fails <n> times, then succeeds.
+fail_launchctl() {
+  mkdir -p "$HOME/fakebin"
+  printf '%s\n' "$1" > "$HOME/fails"
+  cat > "$HOME/fakebin/launchctl" <<'FAKE'
+#!/bin/sh
+echo "$*" >> "$HOME/launchctl.calls"
+if [ "$1" = bootstrap ]; then
+  n=$(cat "$HOME/fails")
+  if [ "$n" -gt 0 ]; then echo $((n - 1)) > "$HOME/fails"; exit 5; fi
+fi
+exit 0
+FAKE
+  chmod +x "$HOME/fakebin/launchctl"
+}
+
+test_launchd_bootstrap_retries() {
+  fail_launchctl 2
+  PATH="$HOME/fakebin:$PATH" SS_SCHED_RETRY_SLEEP=0 SS_SCHED_BACKEND=launchd sched install P j dream 6h /r
+  assert_eq 3 "$(grep -c '^bootstrap' "$HOME/launchctl.calls")"
+  assert_file "$HOME/Library/LaunchAgents/cc-session-scribe.P.j.dream.plist"
+}
+
+test_launchd_bootstrap_gives_up_and_removes_plist() {
+  fail_launchctl 9
+  assert_exit 1 env PATH="$HOME/fakebin:$PATH" SS_SCHED_RETRY_SLEEP=0 SS_SCHED_BACKEND=launchd "$REPO/scripts/schedule" install P j dream 6h /r
+  assert_eq 3 "$(grep -c '^bootstrap' "$HOME/launchctl.calls")"
+  assert_no_file "$HOME/Library/LaunchAgents/cc-session-scribe.P.j.dream.plist"
+}
+
+test_cron_refuses_interval_above_day_not_whole_days() {
+  assert_exit 2 cron_sched install P j dream 25h /r
+  assert_exit 2 cron_sched install P j scribe 2000m /r
+  assert_no_file "$(CT)"
+  cron_sched install P j dream 48h /r
+  grep -q '^0 0 \*/2 \* \* ' "$(CT)" || fail "48h: $(cat "$(CT)")"
+}
+
+test_unknown_backend_is_usage_error() {
+  assert_exit 2 env SS_SCHED_BACKEND=systemd "$REPO/scripts/schedule" list P j
+  assert_exit 2 env SS_SCHED_BACKEND=systemd "$REPO/scripts/schedule" install P j scribe 2h /r
+}
