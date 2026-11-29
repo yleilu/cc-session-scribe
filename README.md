@@ -12,10 +12,6 @@ to look for in a transcript, where to keep the notes, how to act on them and, wh
 it, how to review the result. The framework supplies only the glue that triggers, gates, dispatches
 and persists. You define the jobs.
 
-> **Status: design ahead of the code.** The specs in [`docs/specs/`](docs/specs/) state the
-> Managed Agents design below. The code in this repository still implements the earlier local
-> design (local `claude` workers) until the rebuild lands.
-
 ## How it works
 
 Each job runs in the cloud as one always-on Managed Agents session for each pair of project and
@@ -45,9 +41,10 @@ See [`docs/core.md`](docs/core.md) for the flow and [`docs/specs/`](docs/specs/)
 ## Requirements
 
 - macOS or Linux, with bash 3.2 or later.
-- git.
+- git and jq.
 - Claude Code.
-- The `ant` CLI, with an Anthropic API key. The job sessions run on the API and cost money.
+- The `ant` CLI, version 2.14.0 or later, with an Anthropic API key. The job sessions run on the
+  API and cost money.
 
 ## Install at project scope
 
@@ -58,9 +55,12 @@ claude plugin marketplace add <path-or-git-url>
 claude plugin install cc-session-scribe@<marketplace>
 ```
 
-Then enable the plugin at project scope, in `<repo>/.claude/settings.json`. The `Stop` hook then
-runs only in the sessions of that project. You can also enable the plugin at user scope, but the
-project scope is the recommended path.
+Then enable the plugin at project scope. The result is an entry in `<repo>/.claude/settings.json`.
+The `Stop` hook then runs only in the sessions of that project.
+
+We recommend the project scope. The user scope is allowed: you can enable the plugin in
+`~/.claude/settings.json`. Then the `Stop` hook runs in each session of each project, also in a
+project with no job. We do not recommend this path.
 
 ## Copy a job from a template
 
@@ -68,21 +68,40 @@ The plugin ships three templates under `skills/job-author/examples/`: `daily-jou
 `doc-updater` and `insight-observer`. A template never runs as a job.
 
 1. Copy a template dir into `<repo>/.claude/agents/<job>/`.
-2. Edit the copy for your project. The `job-author` skill helps, and it runs `job-verify` on the
-   job dir.
-3. Commit the copy.
+2. Write `template: <name>@v<n>` into the lead frontmatter of the copy. The key records the source
+   template and its version.
+3. Edit the copy for your project. The `job-author` skill helps, and it runs `job-verify` on the
+   job dir. When the shipped template is newer than your copy, `job-verify` reports the changes.
+   It never edits your copy.
+4. Commit the copy.
 
 A job in `~/.claude/agents/<job>/` is a global job. It observes the sessions of all projects that
-enable the plugin.
+enable the plugin. Global jobs are allowed. We do not recommend them for work of one project.
+Keep such a job in that project.
+
+The template `insight-observer` is for a global job. Copy it into `~/.claude/agents/`. It needs `~/.claude` to be a git repository,
+because its bundle input and its git write-back both use that repository.
 
 ## First apply
 
-1. Stop one turn of a Claude Code session in the project.
-2. The apply gate finds the new job and asks. Claude shows the apply plan.
-3. Answer yes. The apply creates the cloud pieces of the job and installs its schedule entries.
+1. Set the API key (see *The API credential*).
+2. Stop one turn of a Claude Code session in the project.
+3. The apply gate finds the new job and asks. Claude shows the apply plan.
+4. Answer yes. Claude runs the apply from the project root:
 
-Later, a committed change of an applied job applies with no question. An uncommitted edit of a job that git tracks
-never applies.
+   ```
+   cd '<project-root>' && '<plugin-root>/scripts/apply' <job>
+   ```
+
+   The apply creates the cloud pieces of the job and installs its schedule entries. The hook
+   message names the full command.
+5. When the job declares a service, set each credential (see *Service credentials*).
+
+A job in a git repository applies a later committed change with no question. An uncommitted edit
+of a job that git tracks never applies. A job that no git repository holds asks again after each change of a job file.
+
+A write-back error of a job goes to the log. The next Claude Code turn of the project also shows
+it, one time, as a notice.
 
 ## The API credential
 
@@ -99,23 +118,32 @@ export ANTHROPIC_API_KEY="$(security find-generic-password -s <service> -a <acco
 
 With no Keychain, set the variable by any means. Never put a key into a repository.
 
+Schedule entries run your login shell. So the export in your login profile reaches each entry. A
+key that only a running terminal holds does not reach a schedule entry.
+
 ## Service credentials
 
-When a job declares a service, set each credential with:
+When a job declares a service, set each credential from the project root:
 
 ```
-cc-session-scribe credential set <job> <service>
+cd '<project-root>' && '<plugin-root>/scripts/credential' set <job> <service>
 ```
 
-The command reads the secret from stdin, or from an environment variable that you name. It puts
-the secret into the vault of the job. It never reads the Keychain. When you keep the secret in the
-Keychain, pipe it into the command:
+The specs name this command `cc-session-scribe credential set <job> <service>`. The plugin puts no
+program on your `PATH`, so you run it by its path.
+
+The command reads the secret from stdin, or from an environment variable that you name with
+`--from-env <VAR>`. It puts the secret into the vault of the job. It never reads the Keychain.
+When you keep the secret in the Keychain, pipe it into the command:
 
 ```
-security find-generic-password -s <service> -a <account> -w | cc-session-scribe credential set <job> <service>
+security find-generic-password -s <service> -a <account> -w | '<plugin-root>/scripts/credential' set <job> <service>
 ```
 
 A credential never goes into a file. Until each credential is set, the job does not run.
+
+A job that installs packages in the cloud needs `allow_package_managers: true` in its
+`environment.yaml`. `job-verify` flags this opt-in.
 
 ## Budgets
 
