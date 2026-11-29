@@ -1,0 +1,41 @@
+# Tests of skills/job-author/SKILL.md.
+# Serves docs/specs/distribution.md -> job-author skill (intents 1 and 2) and the overview criterion C17.
+
+SK="$REPO/skills/job-author/SKILL.md"
+
+# sk_fm: the frontmatter of SKILL.md (the lines between the first two "---" lines).
+sk_fm() { awk 'NR == 1 && $0 == "---" { f = 1; next } f && $0 == "---" { exit } f' "$SK"; }
+
+test_skill_covers_contract() {
+  assert_file "$SK"
+  local fm; fm=$(sk_fm)
+  assert_contains "$fm" 'name: job-author'
+  assert_contains "$fm" 'description:'
+  local body t k
+  body=$(cat "$SK")
+  for t in 'job dir' 'multiagent' 'phase: scribe' 'phase: dream' 'job-verify' \
+           '/mnt/session/outputs/' '<from>--<name>' 'allowed_hosts' 'web_search' 'workflows' \
+           'inline_agents' 'sync' 'write-back' 'allow: [merge]' 'services'; do
+    assert_contains "$body" "$t"
+  done
+  . "$REPO/scripts/lib-fm.sh"
+  for k in $SS_FW_KEYS; do assert_contains "$body" "\`$k\`"; done
+}
+
+test_skill_has_no_agent_or_command() {
+  assert_no_file "$REPO/agents/job-author.md"
+  assert_no_file "$REPO/commands/verify-job.md"
+  assert_not_contains "$(cat "$REPO/.claude-plugin/plugin.json")" 'job-author'
+}
+
+test_skill_puts_no_secret_in_a_file() {
+  local body; body=$(cat "$SK")
+  assert_contains "$body" 'credential set'
+  assert_contains "$body" '--from-env'
+  assert_contains "$body" 'stdin'
+}
+
+test_skill_runs_apply_by_path_from_root() {
+  local body; body=$(cat "$SK")
+  assert_contains "$body" "cd '<project-root>' && '<plugin-root>/scripts/apply' <job>"
+}

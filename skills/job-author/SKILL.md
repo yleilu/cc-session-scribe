@@ -1,0 +1,158 @@
+---
+name: job-author
+description: Use when the user wants to create, copy from a template, edit, check or apply a cc-session-scribe job, which is a job dir under .claude/agents/. It guides the framework keys, the cloud fields, the roster, the scribe and dream messages, the safety opt-ins, job-verify, apply and the service credentials.
+---
+
+# job-author
+
+This skill helps the user write a cc-session-scribe job. A job is a program that the user owns. The framework only runs it. This skill copies no spec text. Read the specs for the exact rules and the grammars:
+
+- `docs/specs/job-agent.md`: the contract (job dir, framework keys, cloud fields, `job-verify`).
+- `docs/specs/distribution.md`: templates, the first run and the credential steps.
+- `docs/specs/fixtures.md`: the three reference jobs and their traces.
+
+Write no secret into a file, a prompt, a message or a command argument. Never. See *Credentials*.
+
+## The steps
+
+1. Pick a template under `<plugin-root>/skills/job-author/examples/`. The templates are `daily-journal`, `doc-updater` and `insight-observer`. Read `<plugin-root>/skills/job-author/changes.md` for the version of the template.
+2. Copy the template dir to `<repo>/.claude/agents/<job>/`. A global job goes to `~/.claude/agents/<job>/`. Do not recommend a global job. Keep the `template: <name>@v<n>` key and the literal `<project-id>` placeholder. The export fills the placeholder.
+3. Edit the copy for the needs of the project. Change `cc-session-scribe: <job>` and each `name` and `metadata` field to the new job name.
+4. From the project root, run `"<skill dir>/job-verify" <job-dir>`. `<skill dir>` is `<plugin-root>/skills/job-author`.
+5. Show each finding to the user, one by one. Fix each `ERROR`. Ask the user to confirm each `FLAG`. Explain each `WARN`.
+6. Ask the user to commit the job dir. Do not commit for the user.
+7. Run the apply by path, from the project root: `cd '<project-root>' && '<plugin-root>/scripts/apply' <job>`. This prints the plan and changes nothing. Show the plan. After a yes from the user, run the same command with `--yes`.
+8. For each service of the job, set the credential (see *Credentials*).
+
+There is no `/verify-job` command and no `job-author` agent. This skill is the only guide.
+
+## The job dir
+
+A job dir is `.claude/agents/<job>/`. It holds these files:
+
+- `agent.md`: the lead. It holds the framework keys, the cloud fields of the lead, the roster and the routing prompt.
+- `environment.yaml`: the cloud container and its networking.
+- `memory_store.yaml`: the memory store that keeps the agent state across sessions.
+- `<helper>/agent.md`: one dir for each helper, for example `scribe/`, `dream/` and `reviewer/`.
+
+Rules for the job dir:
+
+- Only the lead holds the `cc-session-scribe` key. A helper never holds it.
+- No cloud `agent.md` holds a `description` field. Claude Code would register the file as a local agent.
+- The job dir holds no skill, no `vault.yaml` and no credential.
+- A directory with cloud files and no lead with the key is not a job.
+
+## The framework keys of the lead
+
+Bash reads only the framework keys of the lead frontmatter. It ignores each other key. The export removes each framework key before `ant apply`. The key table and the grammars are in the job-agent spec, section *Framework keys*.
+
+- `cc-session-scribe`: required. The value is the job name.
+- `scribe-cadence`: the scribe trigger. The default is `5msg`. The value `off` removes the job from the scribe pipeline.
+- `dream-schedule`: the dream schedule. A job takes part in the dream pipeline only with this key. A lead with `scribe-cadence: off` and no `dream-schedule` fails `job-verify`.
+- `worktrees`: `merge` (default) or `separate`. It sets the project root.
+- `sync`: extra local paths to upload. Each path is an opt-in.
+- `write-back`: a list of `{from, to, method}` entries. Each entry is an opt-in.
+- `skills`: the declared skills, by name.
+- `services`: the third-party services. Each entry is an opt-in.
+- `compact-after-dream`: `true` compacts the dream helper thread after each dream.
+- `compact-at`: the context fill that starts a compaction, for example `50%`.
+- `session-budget-usd`: the budget of each job session. The default is 20.
+- `monthly-budget-usd`: the monthly budget of the job pair. No default.
+- `template`: the source template and its version.
+- `deny`: extra deny-list patterns. A job can add a pattern. It can never remove one.
+
+The total monthly cap is not a job key. It is `monthly-cap-usd` in `~/.cc-session-scribe/config`. No key turns the redaction off.
+
+## The cloud fields
+
+The frontmatter of each `agent.md` holds the agent config. The body is the system prompt.
+
+- `name`, `model`, `tools` and `metadata` are in each agent. The lead also holds `multiagent`.
+- A helper holds no `multiagent`, no `skills` and no framework key.
+- The `tools` field uses the toolset `agent_toolset_20260401`. The templates use `always_allow` and turn `web_search` and `web_fetch` off.
+- `environment.yaml` uses `networking: {type: limited}` and no `allowed_hosts` in the templates.
+- `model` is a cloud field. Each role uses the model that the job sets for it.
+
+## The roster and the routing prompt
+
+The roster is the `multiagent` block of the lead. It lists the helpers in `predefined_agents` as relative paths. A roster holds at most 20 helpers. The templates set `inline_agents: {type: disabled}` and `workflows: {type: disabled}`.
+
+The framework prescribes no helper, no helper name, no model and no call order. The routing prompt of the lead decides each of them. Write these items in the routing prompt:
+
+- The helpers that each phase calls, and the order of the calls.
+- What passes from one helper to the next.
+- The task, the mount paths and the output paths of each task. A helper sees nothing of the lead conversation.
+- The copy of each new upload into `/workspace`, in the turn of its message.
+- Any check before a helper call. For example, end the turn when no pending note exists. This is prompt text. It is not a framework mechanism.
+
+Only one level of delegation exists. Each chain goes through the lead.
+
+## The scribe message and the dream message
+
+The framework sends only two message kinds to the lead. Each message starts with a header. The header lines are:
+
+- `phase: scribe` or `phase: dream`.
+- `trigger: on-demand`, on a dream that the user started early.
+- `note: <text>`, when the user gave a note.
+- `date:` and `time:`.
+- `branch:`, the checked-out branch of the project root. It is empty when HEAD is detached.
+- `uploads:`, the list of new mount paths under `/mnt/session/uploads/`.
+
+A scribe message ends with the text that new files are synced, or that no new file is synced. A dream message ends with the text to run the dream of the job. The lead routes by `phase`. The framework never names a cursor. Keep each cursor in the memory store, and give the instruction in the prompt.
+
+## The copy of the uploads into /workspace
+
+Each upload mounts read-only. The framework releases each upload after the collect of its turn. An upload that no prompt copies is gone from the next turn. So the lead prompt must copy each new upload of the header into `/workspace` first, in each turn. Tell the user this rule when they write a lead prompt.
+
+## The outputs
+
+A helper writes each output file directly into `/mnt/session/outputs/`. The file name is `<from>--<name>`. `<from>` is the `from` prefix of a `write-back` entry. The output list shows no sub-directory, so a path with a slash does not work.
+
+- `method: copy` writes the file to the `to` path on the local host.
+- `method: git` carries a bundle. It needs a `ref`. Without `allow`, the framework only creates or fast-forwards the ref. It never forces a ref.
+- A git entry can hold `allow: [merge]`. This lets the framework merge in the local repository. It is an opt-in.
+
+## The safety envelope and the opt-ins
+
+A job runs in a private sandbox, with limited networking and no web tools. Each change that widens this is an opt-in. `job-verify` prints a `FLAG` line for each one. Show each flag to the user and ask for a yes. The opt-ins are:
+
+- An `allowed_hosts` entry in `environment.yaml`. The host is open to the sandbox and to the web tools.
+- A networking mode other than `limited`.
+- `web_search` or `web_fetch` on in the `tools` field.
+- `allow_package_managers: true` or `allow_mcp_servers: true` in `environment.yaml`.
+- `workflows` or `inline_agents` on in the roster. A workflow run starts many agents and costs more.
+- A `sync` path. Warn about `~/.claude` and other broad or sensitive paths.
+- A `write-back` entry.
+- A git write-back entry with `allow: [merge]`.
+- A `services` entry. The host of the service opens in `allowed_hosts`. Each MCP toolset uses `always_allow`, so a wrong decision of the agent acts on the external service.
+
+The `ERROR` checks of `job-verify` are the pipelines, the grammars, the identification, the registration, the roster, the skills, the deny list, the redaction, the services and the write-back. Read the job-agent spec, section *job-verify*, for each rule. `job-verify` gives no finding about the text that the user writes in a job file.
+
+## Declared skills
+
+A job declares each skill by name in `skills`. The lookup order is `<project-root>/.claude/skills/`, then `~/.claude/skills/`. A name that resolves nowhere stops the apply of the job. Use `helpers: [..]` to give a skill to some helpers. The lead gets no declared skill.
+
+## Idempotent dreams
+
+A failed dream leaves the notes in the store, so the next dream processes them again. Each dream must reach the same result when it runs twice. Tell the user this rule for each job.
+
+- A keyed output is the simple case. A file named by the date replaces the earlier file, so the files do not grow. Merge a bullet list by a stable key, and add no line that exists.
+- A convergent job, for example a patch or a staged proposal, needs more. The new draft must also converge against the current committed tree. The prompt must tell the dream helper to read the current tree first, and to drop a hunk that is already applied.
+- A global job, for example insight-observer, processes the pending notes of all projects. A failed dream drafts each proposal again. Keep the act of a global job idempotent. Write each proposal under a stable name.
+- insight-observer needs `~/.claude` to be a git repository. Its bundle input and its git write-back both need a repository. A user who does not version `~/.claude` needs a different act.
+
+## Credentials
+
+A credential never goes into a file. This holds for the job dir, the exported files, a prompt and a message. The command `credential set <job> <service>` sets it in the vault of the job pair. Run it from the project root, once for each service, by path:
+
+`cd '<project-root>' && '<plugin-root>/scripts/credential' set <job> <service>`
+
+The command reads the secret from stdin. To read it from a local environment variable instead, add `--from-env <VAR>`. `<VAR>` is a local name. The secret never goes into an argument.
+
+A user with a Keychain pipes the secret in:
+
+`security find-generic-password -s <service> -a <account> -w | '<plugin-root>/scripts/credential' set <job> <service>`
+
+Until each declared credential is set, the job state is `needs-credential`, and the sender skips the job. The user sets the same key one time for each job that uses it, because each job pair has its own vault.
+
+The API key is in `ANTHROPIC_API_KEY`. When the key has no workspace scope, the user also sets `ANTHROPIC_WORKSPACE_ID`. Write neither into a file.
