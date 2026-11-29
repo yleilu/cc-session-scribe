@@ -334,3 +334,26 @@ setup_send() {
   stub_ant_default beta:sessions:events.list "$(fixture events-s2.jsonl)"
   stub_create_resources
 }
+
+# setup_wait: setup_send, the jobs row session-id=sesn_01TEST2, the stream reply events-s2.jsonl
+# and the files list files-scope-journal.jsonl (one downloadable output, so a collect makes one
+# list call and no retry). The bound is 30 s, so that a wrong wait fails and does not hang.
+setup_wait() {
+  setup_send
+  ss_jobs_set "$PID" j session-id=sesn_01TEST2
+  stub_ant_default beta:sessions:events.stream "$(fixture events-s2.jsonl)"
+  stub_ant_default beta:files.list "$(fixture files-scope-journal.jsonl)"
+  SS_WAIT_BOUND_SECS=30
+  export SS_WAIT_BOUND_SECS
+}
+
+# date_epoch_next_month: the epoch of 00:00:10 local time on the first day of the next month.
+date_epoch_next_month() {
+  local e m0 hms h m s
+  e=$(ss_now)
+  m0=$(ss_epoch_fmt "$e" %Y-%m)
+  while [ "$(ss_epoch_fmt "$e" %Y-%m)" = "$m0" ]; do e=$((e + 86400)); done
+  hms=$(ss_epoch_fmt "$e" %H:%M:%S)
+  h=${hms%%:*} m=${hms#*:} m=${m%%:*} s=${hms##*:}
+  printf '%s\n' $((e - 10#$h * 3600 - 10#$m * 60 - 10#$s + 10))
+}

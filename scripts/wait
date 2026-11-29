@@ -1,0 +1,159 @@
+#!/usr/bin/env bash
+# wait: the waiter. Serves docs/specs/dream.md -> Collect, Compaction, and
+# docs/specs/scribe.md -> The advance check, Resource lifecycle.
+#   wait <project-id> <project-root> <job> <sid> <scribe|dream> <fingerprint|-> <more 0|1>
+# The sender forks it with stdin from /dev/null. It is bash plus ant, never a claude process.
+# Exit: 0 after the collect, at the bound or on a skip. 2 a usage error.
+set -uo pipefail
+SS_SELF_DIR="$(cd "$(dirname "$0")" && pwd)"
+. "$SS_SELF_DIR/lib.sh"
+
+usage() {
+  echo 'usage: wait <project-id> <project-root> <job> <sid> <scribe|dream> <fingerprint|-> <more 0|1>' >&2
+  exit 2
+}
+
+[ "$#" = 7 ] || usage
+W_PID=$1 W_ROOT=$2 W_JOB=$3 W_SID=$4 W_PHASE=$5 W_FP=$6 W_MORE=$7
+_ss_name_ok "$W_PID" && _ss_name_ok "$W_JOB" && _ss_name_ok "$W_SID" && _ss_plain "$W_ROOT" \
+  && _ss_name_ok "$W_FP" || usage
+case "$W_PHASE" in scribe | dream) ;; *) usage ;; esac
+case "$W_MORE" in 0 | 1) ;; *) usage ;; esac
+
+W_TMP='' W_LOCK='' W_STREAM=''
+
+# _kill_tree <pid>: the process and each of its descendants. The stream runs as a child of a
+# subshell, and a kill of the subshell alone leaves the ant process open.
+_kill_tree() {
+  local c
+  for c in $(ps -A -o pid= -o ppid= 2>/dev/null | awk -v p="$1" '$2 == p { print $1 }'); do
+    _kill_tree "$c"
+  done
+  kill "$1" 2>/dev/null || true
+}
+
+_stop_stream() {
+  [ -z "$W_STREAM" ] || _kill_tree "$W_STREAM"
+  W_STREAM=''
+}
+
+cleanup() {
+  _stop_stream
+  [ -z "$W_LOCK" ] || ss_lock_drop "$W_LOCK"
+  [ -z "$W_TMP" ] || rm -rf "$W_TMP"
+}
+trap cleanup EXIT
+
+W_TMP=$(mktemp -d "${TMPDIR:-/tmp}/ss-wait.XXXXXX") || { ss_log "$W_PID" "$W_JOB" wait-skip reason=tmp-failed; exit 0; }
+: > "$W_TMP/list"
+: > "$W_TMP/denied"
+
+# --- Step 1: the stream, then the list, merged by event ID ---
+ss_ant beta:sessions:events stream --session-id "$W_SID" --format jsonl > "$W_TMP/stream" 2>/dev/null &
+W_STREAM=$!
+
+# _merge: the events of the list, then each stream event that the list does not hold yet. The
+# list is newer for an event that both hold. The order of the events stays, because the turn
+# checks read the last events. A partial last line of the stream is skipped.
+_merge() {
+  { cat "$W_TMP/list"; echo; cat "$W_TMP/stream" 2>/dev/null; echo; } |
+    jq -cR 'fromjson? | select(type == "object" and (.id | type) == "string")' |
+    jq -sc 'reduce .[] as $e ({s: {}, o: []}; if .s[$e.id] then . else .s[$e.id] = true | .o += [$e] end) | .o[]' \
+      > "$W_TMP/events.new" && mv "$W_TMP/events.new" "$W_TMP/events"
+}
+
+# _ev <jq-filter>: the filter over the merged events, as one array.
+_ev() { jq -sr "$1" "$W_TMP/events"; }
+
+# The stop reason type of the last session.status_idle, or "-".
+_last_stop() { _ev '[.[] | select(.type == "session.status_idle")] | last | .stop_reason.type // "-"'; }
+
+# --- Step 2: one deny for each tool call that waits for confirmation ---
+_deny() {
+  local id
+  [ "$(_last_stop)" = requires_action ] || return 0
+  for id in $(_ev '[.[] | select(.type == "session.status_idle")] | last | (.stop_reason.event_ids // [])[]'); do
+    [[ "$id" =~ ^[A-Za-z0-9_-]+$ ]] || continue
+    ! grep -Fxq -- "$id" "$W_TMP/denied" || continue
+    if ss_ant beta:sessions:events send --session-id "$W_SID" --format json \
+      --event "{type: user.tool_confirmation, tool_use_id: $id, result: deny}" >/dev/null; then
+      printf '%s\n' "$id" >> "$W_TMP/denied"
+      ss_log "$W_PID" "$W_JOB" deny "session=$W_SID" "tool_use=$id"
+    fi
+  done
+}
+
+# _done <status>: exit 0 when the turn is done (dream -> Collect step 3).
+_done() {
+  [ "$1" = terminated ] && return 0
+  [ "$1" = idle ] || return 1
+  ss_all_processed "$W_TMP/events" || return 1
+  [ "$(_last_stop)" != requires_action ] || return 1
+  [ "$(_ev '[.[] | select(.type | startswith("session.status_"))] | last | .type // ""')" != session.status_rescheduled ]
+}
+
+# --- Step 3: the wait. The bound is wall-clock time, so it reads date, not ss_now. ---
+start=$(date +%s)
+: > "$W_TMP/events"
+while :; do
+  if json=$(ss_session_json "$W_SID" 2>"$W_TMP/err"); then
+    status=$(ss_session_status "$json")
+  elif grep -q not_found "$W_TMP/err"; then
+    ss_log "$W_PID" "$W_JOB" wait-skip reason=session-gone "session=$W_SID"
+    exit 0
+  else
+    status=retrieve-failed
+  fi
+  ss_events "$W_SID" > "$W_TMP/list.new" 2>/dev/null && mv "$W_TMP/list.new" "$W_TMP/list"
+  _merge
+  _deny
+  _done "$status" && break
+  if [ $(($(date +%s) - start)) -ge "$SS_WAIT_BOUND_SECS" ]; then
+    ss_log "$W_PID" "$W_JOB" wait-bound "status=$status" "session=$W_SID"
+    exit 0
+  fi
+  sleep "$SS_POLL_SECS"
+done
+_stop_stream
+
+# --- Step 4: the log lines of the turn. The turn is each event after the last user.message. ---
+stop=$(_last_stop)
+ss_log "$W_PID" "$W_JOB" turn "status=$status" "stop_reason=$stop" "session=$W_SID"
+_ev '(map(.type) | rindex("user.message") // 0) as $u | .[$u:][] | select(.type == "session.error")
+  | (.error.message // .message // (.error | tostring))' |
+  while IFS= read -r msg; do ss_log "$W_PID" "$W_JOB" session-error "message=$msg"; done
+[ "$stop" != budget_reached ] || ss_log "$W_PID" "$W_JOB" budget-reached "session=$W_SID"
+
+# Compaction (dream -> Compaction, D18): ant 2.14.0 has no call that compacts a thread, so the
+# waiter does nothing for compact-after-dream and compact-at.
+
+# --- Step 5: the collect, under the sender lock. A write-back error goes to the notice file. ---
+if ! ss_lock_take "send.$W_PID.$W_JOB" "$SS_WAIT_BOUND_SECS"; then
+  ss_log "$W_PID" "$W_JOB" wait-skip reason=sender-lock "session=$W_SID"
+  exit 0
+fi
+W_LOCK="send.$W_PID.$W_JOB"
+out=$(ss_collect "$W_PID" "$W_JOB" "$W_ROOT" "$W_SID") || ss_log "$W_PID" "$W_JOB" collect-error "session=$W_SID"
+ss_lock_drop "$W_LOCK"
+W_LOCK=''
+freed=$(printf '%s\n' "$out" | sed -n 's/^freed=//p' | tail -n 1)
+[[ "$freed" =~ ^[0-9]+$ ]] || freed=0
+
+# --- Step 6: the advance check of a scribe send with new uploads ---
+if [ "$W_PHASE" = scribe ] && [ "$W_FP" != - ]; then
+  store=$(ss_lock_ids "$W_PID" "$W_JOB" 2>/dev/null | jq -r '.memory_store // empty')
+  [ -n "$store" ] || store=$(ss_store_by_name "$W_PID" "$W_JOB") || store=''
+  if [ -n "$store" ] && fp=$(ss_store_fingerprint "$store"); then
+    [ "$fp" != "$W_FP" ] || ss_log "$W_PID" "$W_JOB" WARN advance "session=$W_SID" 'the store did not change'
+  else
+    ss_log "$W_PID" "$W_JOB" fingerprint-failed "session=$W_SID"
+  fi
+fi
+
+# --- Step 7: the next batch. It is always a scribe batch. ---
+if [ "$W_MORE" = 1 ] && [ "$freed" -gt 0 ]; then
+  ss_log "$W_PID" "$W_JOB" next-batch "freed=$freed"
+  "${SS_SEND_CMD:-$SS_PLUGIN_ROOT/scripts/send}" "$W_ROOT" "$W_JOB" scribe --continue \
+    </dev/null >/dev/null 2>&1 &
+fi
+exit 0

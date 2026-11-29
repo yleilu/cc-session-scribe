@@ -47,5 +47,7 @@ The four list outputs keep only the objects whose name starts with `cc-session-s
 | `apply-dry-run-new.txt` | synthetic. A real `ant apply --dry-run -v` against a lock file that does not exist, with the organization, the workspace and the paths replaced |
 | `apply-yes.txt` | synthetic. The rows of `ant apply --yes` of the spike note, with fixture IDs |
 | `files-scope-journal.jsonl` | synthetic. The shape of `files-scope-s2.jsonl`: one `downloadable: false` input copy and one `downloadable: true` output `journal--2026-11-29.md` of 6 bytes |
+| `events-unprocessed.jsonl` | synthetic. The shape of `events-s2.jsonl`: one `session.status_running`, then one `user.message` with `processed_at: null` (a queued message) |
+| `events-requires-action.jsonl` | synthetic. The shape of `events-s2.jsonl`: one `user.message`, one `agent.tool_use` that waits for confirmation, then `session.status_idle` with `stop_reason.type: requires_action` and `event_ids` that name the tool use. The `stop_reason` shape comes from the API docs |
 
 `tests/test_repo.sh` checks that no real cloud ID is in the tree, that each fixture exists and that this file marks each synthetic fixture.

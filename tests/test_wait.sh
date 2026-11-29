@@ -1,0 +1,278 @@
+# Tests of scripts/wait: the wait for the idle turn, the deny, the log lines, the bound, the
+# collect under the sender lock, the advance warning, the next batch and the compaction rule.
+
+wait_r() { "$REPO/scripts/wait" "$PID" "$HOME/r" j sesn_01TEST2 "$@"; }
+log_text() { cat "$SS_LOG" 2>/dev/null || true; }
+list_calls() { stub_ant_count beta:files.list; }
+event_lists() { stub_ant_count beta:sessions:events.list; }
+# events_plus <fixture> <json>...: the fixture with each JSON event added at the end.
+events_plus() {
+  local f
+  f=$(fixture "$1")
+  shift
+  cat "$f"
+  printf '%s\n' "$@"
+}
+# no_stream: the stream sees no event, so the merged events are the list.
+no_stream() { stub_ant_default beta:sessions:events.stream - < /dev/null; }
+ERROR_EVENT='{"error":{"message":"vault credential invalid","type":"unknown_error"},"id":"sevt_01TEST901","processed_at":"2026-11-28T17:00:00.000000Z","type":"session.error"}'
+
+test_wait_collects_at_idle() {
+  setup_wait
+  wait_r dream - 0
+  assert_eq 1 "$(list_calls)"
+  assert_contains "$(log_text)" 'turn status=idle stop_reason=end_turn'
+  assert_not_contains "$(log_text)" session-error
+  assert_not_contains "$(log_text)" budget-reached
+  assert_eq 0 "$(stub_ant_count beta:sessions:events.send)"
+  assert_eq 1 "$(stub_ant_count beta:sessions:events.stream)"
+}
+
+test_wait_waits_for_unprocessed() {
+  setup_wait
+  no_stream
+  stub_ant_reply beta:sessions:events.list "$(fixture events-unprocessed.jsonl)"
+  wait_r dream - 0
+  assert_eq 2 "$(event_lists)"
+  assert_eq 1 "$(list_calls)"
+}
+
+test_wait_denies_requires_action() {
+  local ev
+  setup_wait
+  no_stream
+  stub_ant_reply beta:sessions:events.list "$(fixture events-requires-action.jsonl)"
+  wait_r dream - 0
+  assert_eq 1 "$(stub_ant_count beta:sessions:events.send)"
+  ev=$(stub_ant_argv beta:sessions:events.send 1 | jq -r 'index("--event") as $i | .[$i + 1]')
+  assert_contains "$ev" 'type: user.tool_confirmation'
+  assert_contains "$ev" 'tool_use_id: sevt_01TEST213'
+  assert_contains "$ev" 'result: deny'
+  assert_eq '"sesn_01TEST2"' "$(stub_ant_argv beta:sessions:events.send 1 | jq -c 'index("--session-id") as $i | .[$i + 1]')"
+  # The wait went on after the deny, and the next idle turn was collected.
+  assert_eq 2 "$(event_lists)"
+  assert_eq 1 "$(list_calls)"
+}
+
+test_wait_logs_errors() {
+  setup_wait
+  no_stream
+  events_plus events-s2.jsonl "$ERROR_EVENT" | stub_ant_default beta:sessions:events.list -
+  wait_r dream - 0
+  assert_contains "$(log_text)" 'session-error message=vault credential invalid'
+  assert_eq 1 "$(list_calls)"
+}
+
+test_wait_merges_stream_events() {
+  setup_wait
+  events_plus events-s2.jsonl "$ERROR_EVENT" | stub_ant_default beta:sessions:events.stream -
+  wait_r dream - 0
+  assert_contains "$(log_text)" 'session-error message=vault credential invalid'
+  assert_eq 1 "$(grep -c session-error "$SS_LOG")"
+}
+
+test_wait_logs_budget_reached() {
+  setup_wait
+  no_stream
+  stub_ant_default beta:sessions:events.list "$(fixture events-s6.jsonl)"
+  wait_r dream - 0
+  assert_contains "$(log_text)" 'turn status=idle stop_reason=budget_reached'
+  assert_contains "$(log_text)" budget-reached
+}
+
+test_wait_bound() {
+  setup_wait
+  no_stream
+  SS_WAIT_BOUND_SECS=1
+  stub_ant_default beta:sessions.retrieve "$(fixture session-running.json)"
+  stub_ant_default beta:sessions:events.list "$(fixture events-unprocessed.jsonl)"
+  wait_r dream - 0
+  assert_contains "$(log_text)" 'wait-bound status=running'
+  assert_not_contains "$(log_text)" 'turn status='
+  assert_eq 0 "$(list_calls)"
+}
+
+test_wait_rescheduled_keeps_waiting() {
+  setup_wait
+  no_stream
+  events_plus events-s2.jsonl '{"id":"sevt_01TEST902","processed_at":"2026-11-28T17:00:01.000000Z","type":"session.status_rescheduled"}' |
+    stub_ant_reply beta:sessions:events.list -
+  wait_r dream - 0
+  assert_eq 2 "$(event_lists)"
+  assert_eq 1 "$(list_calls)"
+}
+
+test_wait_terminated_ends_wait() {
+  setup_wait
+  no_stream
+  jq -c '.status = "terminated"' "$(fixture session-idle.json)" | stub_ant_default beta:sessions.retrieve -
+  stub_ant_default beta:sessions:events.list "$(fixture events-unprocessed.jsonl)"
+  wait_r dream - 0
+  assert_contains "$(log_text)" 'turn status=terminated'
+  assert_eq 1 "$(event_lists)"
+  assert_eq 1 "$(list_calls)"
+}
+
+test_wait_waits_for_sender_lock() {
+  setup_wait
+  hold_lock "send.$PID.j" 2
+  wait_r dream - 0
+  assert_eq 1 "$(list_calls)"
+  assert_no_file "$SS_LOCKS_DIR/send.$PID.j"
+}
+
+test_wait_skips_collect_without_sender_lock() {
+  setup_wait
+  SS_WAIT_BOUND_SECS=1
+  hold_lock "send.$PID.j" 4
+  wait_r dream - 0
+  assert_eq 0 "$(list_calls)"
+  assert_contains "$(log_text)" 'wait-skip reason=sender-lock'
+}
+
+test_wait_advance_warning() {
+  local fp
+  setup_wait
+  stub_ant_default beta:memory-stores:memories.list "$(fixture memories.jsonl)"
+  fp=$(ss_store_fingerprint memstore_01TEST1)
+  wait_r scribe "$fp" 0
+  assert_contains "$(log_text)" 'WARN advance'
+  assert_eq 0 "$(stub_ant_count beta:memory-stores:memories.retrieve)"
+  assert_eq 2 "$(stub_ant_count beta:memory-stores:memories.list)"
+}
+
+test_wait_no_warning_when_store_changed() {
+  setup_wait
+  stub_ant_default beta:memory-stores:memories.list "$(fixture memories.jsonl)"
+  wait_r scribe 0000000000000000000000000000000000000000000000000000000000000000 0
+  assert_not_contains "$(log_text)" 'WARN advance'
+  assert_eq 1 "$(stub_ant_count beta:memory-stores:memories.list)"
+  # A send with no fingerprint (no upload, or a dream) makes no store list call.
+  wait_r scribe - 0
+  assert_eq 1 "$(stub_ant_count beta:memory-stores:memories.list)"
+}
+
+# attach_one: one attached upload of sesn_01TEST2 in the manifest.
+attach_one() {
+  ss_manifest_add "$PID" j up s1/s1.jsonl.part-0 10 h1 file_01TEST7 file_01TESTc1 sesrsc_01TEST1 sesn_01TEST2 attached
+}
+
+test_wait_forks_next_batch() {
+  setup_wait
+  attach_one
+  SS_SEND_CMD="$REPO/tests/stub/record-send"
+  export SS_SEND_CMD
+  wait_r dream - 1
+  wait_for_path "$HOME/.stub/send.log"
+  assert_eq "$HOME/r j scribe --continue" "$(cat "$HOME/.stub/send.log")"
+  assert_eq empty "$(cat "$HOME/.stub/send.stdin")"
+  assert_eq 1 "$(stub_ant_count beta:sessions:resources.delete)"
+}
+
+test_wait_no_fork_without_more_or_freed_slots() {
+  setup_wait
+  attach_one
+  SS_SEND_CMD="$REPO/tests/stub/record-send"
+  export SS_SEND_CMD
+  # more=0: the release frees a slot, but the sync list has nothing left.
+  wait_r dream - 0
+  assert_eq 1 "$(stub_ant_count beta:sessions:resources.delete)"
+  # more=1: no attached upload is left, so no slot is freed.
+  wait_r dream - 1
+  assert_no_file "$HOME/.stub/send.log"
+}
+
+test_wait_month_boundary() {
+  local next
+  setup_wait
+  ss_jobs_set "$PID" j last-cost=0
+  next=$(date_epoch_next_month)
+  SS_FAKE_NOW=$next
+  export SS_FAKE_NOW
+  wait_r dream - 0
+  assert_eq 3 "$(ss_ledger_sum "$(ss_epoch_fmt "$next" %Y-%m)" "$PID" j)"
+  assert_eq 0 "$(ss_ledger_sum "$(ss_epoch_fmt $((next - 86400)) %Y-%m)" "$PID" j)"
+  assert_eq 00:00:10 "$(ss_epoch_fmt "$next" %H:%M:%S)"
+  assert_eq 01 "$(ss_epoch_fmt "$next" %d)"
+}
+
+test_wait_rotated_session_writes_no_cost() {
+  setup_wait
+  ss_jobs_set "$PID" j session-id=sesn_01TEST9 last-cost=0
+  wait_r dream - 0
+  assert_eq 0 "$(ss_ledger_sum "$(ss_month)" "$PID" j)"
+  assert_eq 1 "$(list_calls)"
+}
+
+test_wait_writeback_error_to_notice() {
+  local n
+  setup_wait
+  n="$SS_STATE_DIR/$PID/j/notice"
+  jq -c 'if .downloadable then .filename = "other--x.md" else . end' "$(fixture files-scope-journal.jsonl)" |
+    stub_ant_default beta:files.list -
+  wait_r dream - 0
+  assert_file "$n"
+  assert_lines 1 "$n"
+  assert_contains "$(cat "$n")" 'other--x.md'
+}
+
+test_no_compaction_field() {
+  local args before
+  setup_wait
+  mk_job_files "$JD" 'compact-after-dream: true' 'compact-at: 50%'
+  git -C "$HOME/r" add .claude
+  git -C "$HOME/r" commit -q -m "compaction keys"
+  "$REPO/scripts/send" "$HOME/r" j dream
+  wait_for_path "$HOME/.stub/wait.log"
+  args=$(cat "$HOME/.stub/wait.log")
+  before=$(list_calls)
+  # shellcheck disable=SC2086
+  "$REPO/scripts/wait" $args
+  # Positive control: the dream turn went out and was collected.
+  assert_eq 1 "$(stub_ant_count beta:sessions:events.send)"
+  assert_eq $((before + 1)) "$(list_calls)"
+  assert_eq 0 "$(stub_ant_count beta:sessions:threads.archive)"
+  assert_eq 0 "$(jq -r '.key, .argv[]' "$STUB_ANT_LOG" | grep -ci compact)"
+  assert_not_contains "$(stub_ant_argv beta:sessions:events.send 1)" compact
+}
+
+# stub_open_stream: a wrapper first on PATH keeps the event stream open, the same as the real
+# ant. It writes its PID to $HOME/.stub/stream.pid.
+stub_open_stream() {
+  mkdir -p "$HOME/.stub/bin"
+  cat > "$HOME/.stub/bin/ant" <<'EOS'
+#!/usr/bin/env bash
+case " $* " in *" beta:sessions:events stream "*)
+  echo $$ > "$HOME/.stub/stream.pid"
+  exec sleep 60 ;;
+esac
+exec "$REPO/tests/stub/ant" "$@"
+EOS
+  chmod +x "$HOME/.stub/bin/ant"
+  PATH="$HOME/.stub/bin:$PATH"
+  export PATH
+}
+
+test_wait_kills_stream() {
+  local p
+  setup_wait
+  stub_open_stream
+  wait_r dream - 0
+  wait_for_path "$HOME/.stub/stream.pid"
+  p=$(cat "$HOME/.stub/stream.pid")
+  if kill -0 "$p" 2>/dev/null; then kill "$p"; fail "the stream process $p is still open"; fi
+  assert_eq 1 "$(list_calls)"
+}
+
+test_wait_bound_kills_stream() {
+  local p
+  setup_wait
+  stub_open_stream
+  SS_WAIT_BOUND_SECS=1
+  stub_ant_default beta:sessions.retrieve "$(fixture session-running.json)"
+  wait_r dream - 0
+  wait_for_path "$HOME/.stub/stream.pid"
+  p=$(cat "$HOME/.stub/stream.pid")
+  if kill -0 "$p" 2>/dev/null; then kill "$p"; fail "the stream process $p is still open"; fi
+  assert_contains "$(log_text)" 'wait-bound status=running'
+}
