@@ -88,6 +88,39 @@ test_run_suite_needs_ss_vm() {
   SS_VM=vmhost PATH="$HOME/bin:$PATH" bash "$HOME/wt/tests/vm/run-suite.sh" a 'b c' >/dev/null 2>&1 || rc=$?
   assert_eq 7 "$rc"
   assert_contains "$(cat "$HOME/rsync.log")" '-az --delete --exclude=.git'
+  assert_contains "$(cat "$HOME/rsync.log")" "--filter=:- .gitignore"
   assert_contains "$(cat "$HOME/rsync.log")" 'vmhost:~/cc-session-scribe-dev/'
   assert_contains "$(cat "$HOME/ssh.log")" 'bash tests/run.sh a b\ c'
+}
+
+test_stub_key_skips_global_flags() {
+  ant --format json --beta managed-agents-2026-04-01 beta:sessions create >/dev/null
+  assert_eq 1 "$(stub_ant_count beta:sessions.create)"
+  ant files upload --format json >/dev/null
+  assert_eq 1 "$(stub_ant_count files.upload)"
+}
+
+test_stub_beta_files_download_writes_output() {
+  printf 'payload' > "$HOME/src"
+  stub_ant_reply beta:files.download "$HOME/src"
+  ant beta:files download file_01TEST1 --output "$HOME/out" >/dev/null
+  assert_eq payload "$(cat "$HOME/out")"
+}
+
+test_runner_fails_on_zero_selected() {
+  assert_exit 1 bash "$REPO/tests/run.sh" '^harness$' 'no_such_test_name'
+  # positive: a selecting regex exits 0
+  assert_exit 0 bash "$REPO/tests/run.sh" '^harness$' 'isolates'
+}
+
+test_runner_fails_on_unsourceable_file() {
+  mkdir "$HOME/td"
+  printf 'test_x() { :; }\nthis is not valid bash (\n' > "$HOME/td/test_broken.sh"
+  local out rc=0
+  out=$(SS_TESTS_DIR="$HOME/td" bash "$REPO/tests/run.sh" broken 2>/dev/null) || rc=$?
+  assert_eq 1 "$rc"
+  assert_contains "$out" 'not ok broken:source'
+  # positive: a valid file in the same dir passes
+  printf 'test_y() { :; }\n' > "$HOME/td/test_fine.sh"
+  assert_eq 'ok fine:test_y' "$(SS_TESTS_DIR="$HOME/td" bash "$REPO/tests/run.sh" fine 2>/dev/null)"
 }

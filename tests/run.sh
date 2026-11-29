@@ -30,7 +30,8 @@ sandbox_enter() {
     HOME="$SS_RUNNER_SELFTEST_HOME"
   else
     HOME=$(mktemp -d "${TMPDIR:-/tmp}/ss-test.XXXXXX") || exit $GUARD_RC
-    trap 'rm -rf "$HOME"' EXIT
+    SS_SANDBOX=$HOME
+    trap 'rm -rf "$SS_SANDBOX"' EXIT
   fi
   if [ "$HOME" = "$SS_REAL_HOME" ]; then
     echo "run.sh: sandbox HOME equals the real HOME" >&2
@@ -75,12 +76,20 @@ load_libs() {
 
 failed=0
 total=0
-for f in "$REPO"/tests/test_*.sh; do
+TESTS_DIR="${SS_TESTS_DIR:-$REPO/tests}"
+for f in "$TESTS_DIR"/test_*.sh; do
   [ -e "$f" ] || continue
   base=$(basename "$f" .sh)
   x=${base#test_}
   printf '%s\n' "$x" | grep -Eq -- "$file_re" || continue
-  fns=$( ( load_libs; . "$f"; declare -F ) | awk '{print $3}' | grep '^test_' | grep -E -- "$name_re" )
+  decl=$( ( load_libs && . "$f" >/dev/null && declare -F ) 2>&1 ) || {
+    echo "not ok $x:source"
+    printf '%s\n' "$decl" | sed 's/^/# /'
+    failed=$((failed + 1))
+    total=$((total + 1))
+    continue
+  }
+  fns=$(printf '%s\n' "$decl" | awk '{print $3}' | grep '^test_' | grep -E -- "$name_re")
   for fn in $fns; do
     total=$((total + 1))
     rc=0
@@ -99,4 +108,5 @@ for f in "$REPO"/tests/test_*.sh; do
   done
 done
 echo "run.sh: $total run, $failed failed" >&2
+[ "$total" -gt 0 ] || { echo "run.sh: the regexes select no test" >&2; exit 1; }
 [ "$failed" = 0 ] || exit 1
