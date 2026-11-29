@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# lib-export.sh: the source and the hash of the job files, and their export for ant apply.
+# lib-export.sh: the source and the hash of the job files, and their export for the apply program.
 # Sourced by lib.sh. Serves docs/specs/overview.md -> Apply gate and The background apply.
-# bash 3.2: no associative arrays, no mapfile.
+# bash 3.2: no associative arrays and no bash 4 array builtins.
 
 # _ss_job_files <job-dir>: each file under the dir, relative, sorted. A .git file or dir at any
 # depth is no job file: a job dir that is its own repository (or a submodule) holds one, and its
@@ -40,7 +40,7 @@ ss_job_hash() {
 
 # ss_export <project-id> <job> <job-dir> <git|disk>: copy the job files to
 # <export-dir>/src/, write the project ID, strip the framework keys of the lead and
-# write them to <export-dir>/keys.json. Prints the files that ant apply names.
+# write them to <export-dir>/keys.json. Prints the files that the apply program names.
 ss_export() {
   local pid="$1" job="$2" jd="$3" source="$4" dir src rel f tmp rc=0
   dir=$(ss_export_dir "$pid" "$job") || return 1

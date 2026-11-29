@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # lib-job.sh: project identity (project ID, worktree merge and separate) and the job set.
 # Sourced by lib.sh. Serves docs/specs/overview.md -> Project identity and job set.
-# bash 3.2: no associative arrays, no mapfile.
+# bash 3.2: no associative arrays and no bash 4 array builtins.
 
 # _ss_canon <dir>: the canonical path of a dir. The input when the dir is missing.
 _ss_canon() {

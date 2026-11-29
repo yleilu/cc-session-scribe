@@ -2,7 +2,7 @@
 # wait: the waiter. Serves docs/specs/dream.md -> Collect, Compaction, and
 # docs/specs/scribe.md -> The advance check, Resource lifecycle.
 #   wait <project-id> <project-root> <job> <sid> <scribe|dream> <fingerprint|-> <more 0|1>
-# The sender forks it with stdin from /dev/null. It is bash plus ant, never a claude process.
+# The sender forks it with stdin from /dev/null. It is bash plus ant, never a Claude process.
 # Exit: 0 after the collect, at the bound or on a skip. 2 a usage error.
 # The stream is the one ant call outside ss_ant: ss_ant would log the kill as an ant error.
 set -uo pipefail

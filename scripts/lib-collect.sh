@@ -3,7 +3,7 @@
 # release of uploads. Sourced by lib.sh. Serves docs/specs/dream.md -> Collect, Write-back,
 # Write-back errors, and docs/specs/scribe.md -> Resource lifecycle.
 # The caller of each manifest write and of ss_collect holds the sender lock of the job pair.
-# bash 3.2: no associative arrays, no mapfile.
+# bash 3.2: no associative arrays and no bash 4 array builtins.
 
 SS_FILES_BETA=managed-agents-2026-04-01
 

@@ -2,7 +2,7 @@
 # lib-cloud.sh: the ant wrapper, export dir, lock-file reads, session facts and credential state.
 # Sourced by lib.sh. Serves docs/specs/overview.md -> Cloud pieces, Budgets and the ledger,
 # docs/specs/scribe.md -> A failed turn, The advance check, docs/specs/job-agent.md -> Credentials.
-# bash 3.2: no associative arrays, no mapfile.
+# bash 3.2: no associative arrays and no bash 4 array builtins.
 
 # --- The ant wrapper ---
 # _ss_ant_run <args...>: run ant, keep the stdin of the caller. Log a nonzero exit.

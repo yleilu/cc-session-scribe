@@ -3,7 +3,7 @@
 # upload plan and the batches. Sourced by lib.sh. Serves docs/specs/scribe.md -> Sync in,
 # Resource lifecycle, Upload safety: the deny list and the redaction.
 # The caller of ss_plan_uploads holds the sender lock of the job pair.
-# bash 3.2: no associative arrays, no mapfile. Each TSV loop reads whole lines and uses cut.
+# bash 3.2: no associative arrays and no bash 4 array builtins. Each TSV loop reads whole lines and uses cut.
 
 # --- The sync list ---
 
