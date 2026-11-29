@@ -57,8 +57,62 @@ test_bundle_hash_form() {
   git -C "$HOME/r" tag v1
   out=$(ss_bundle_tips "$HOME/r")
   case "$out" in tips:*) ;; *) fail "no tips: prefix in [$out]" ;; esac
-  # main, side and v1 point at one commit
-  assert_eq "tips:$(git -C "$HOME/r" rev-parse HEAD)" "$out"
+  # main, side and v1 point at one commit. The last item is the branch of HEAD.
+  assert_eq "tips:$(git -C "$HOME/r" rev-parse HEAD),head:refs/heads/main" "$out"
+}
+
+# heads_of <bundle>: the list-heads output of the bundle.
+heads_of() { git -C "$HOME/r" bundle list-heads "$1"; }
+
+test_bundle_full_has_head() {
+  setup_bundle
+  ss_bundle_make "$HOME/r" - "$HOME/b5"
+  assert_contains "$(heads_of "$HOME/b5")" "$(git -C "$HOME/r" rev-parse HEAD) HEAD"
+  assert_contains "$(heads_of "$HOME/b5")" refs/heads/main
+}
+
+# A stash and a remote ref stay out. Positive twin: the branch of the same repo goes in.
+test_bundle_no_stash_no_remote_ref() {
+  setup_bundle
+  git -C "$HOME/r" update-ref refs/remotes/origin/x HEAD
+  echo s >> "$HOME/r/README.md"
+  git -C "$HOME/r" stash -q
+  ss_bundle_make "$HOME/r" - "$HOME/b6"
+  assert_not_contains "$(heads_of "$HOME/b6")" refs/stash
+  assert_not_contains "$(heads_of "$HOME/b6")" refs/remotes
+  assert_contains "$(heads_of "$HOME/b6")" refs/heads/main
+}
+
+test_bundle_incremental_has_head() {
+  setup_bundle
+  t1=$(ss_bundle_tips "$HOME/r")
+  commit_one c2
+  ss_bundle_make "$HOME/r" "$t1" "$HOME/b7"
+  assert_contains "$(heads_of "$HOME/b7")" "$(git -C "$HOME/r" rev-parse HEAD) HEAD"
+}
+
+# A branch switch with no new commit still gives a bundle, and its HEAD is the new branch.
+test_bundle_head_moved_no_commit() {
+  setup_bundle
+  git -C "$HOME/r" checkout -q -b side
+  commit_one c2
+  git -C "$HOME/r" checkout -q main
+  t1=$(ss_bundle_tips "$HOME/r")
+  git -C "$HOME/r" checkout -q side
+  assert_ne "$t1" "$(ss_bundle_tips "$HOME/r")"
+  ss_bundle_make "$HOME/r" "$t1" "$HOME/b8"
+  assert_contains "$(heads_of "$HOME/b8")" "$(git -C "$HOME/r" rev-parse side) HEAD"
+}
+
+# A switch to a branch whose commit an old tip already holds: the bundle still holds HEAD.
+test_bundle_head_moved_to_ancestor() {
+  setup_bundle
+  git -C "$HOME/r" branch old
+  commit_one c2
+  t1=$(ss_bundle_tips "$HOME/r")
+  git -C "$HOME/r" checkout -q old
+  ss_bundle_make "$HOME/r" "$t1" "$HOME/b9"
+  assert_contains "$(heads_of "$HOME/b9")" "$(git -C "$HOME/r" rev-parse old) HEAD"
 }
 
 test_no_bundle_outside_git() {

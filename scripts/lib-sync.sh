@@ -185,27 +185,38 @@ ss_part_end() {
 
 # --- Repository bundles ---
 
-# ss_bundle_tips <repo>: "tips:<sha>,<sha>,...", the sorted unique tips of the branches and tags.
+# ss_bundle_tips <repo>: "tips:<sha>,<sha>,...[,head:<ref>]", the sorted unique tips of the
+# branches and tags, then the branch of HEAD when HEAD is on a branch. So a branch switch with no
+# new commit changes the tips too.
 ss_bundle_tips() {
-  local t
+  local t h
   t=$(git -C "$1" for-each-ref --format='%(objectname)' refs/heads refs/tags </dev/null) || return 1
-  printf 'tips:%s\n' "$(printf '%s\n' "$t" | LC_ALL=C sort -u | paste -s -d, -)"
+  h=$(git -C "$1" symbolic-ref -q HEAD 2>/dev/null </dev/null) || h=''
+  printf 'tips:%s%s\n' "$(printf '%s\n' "$t" | LC_ALL=C sort -u | paste -s -d, -)" "${h:+,head:$h}"
 }
 
-# ss_bundle_make <repo> <last-tips|-> <out>: exit 0 with a bundle, 1 when no commit is new,
-# 2 when git fails. An old tip that the repo no longer holds is left out of --not. Only the
-# branches and the tags go in: no stash (it can hold uncommitted files) and no remote ref.
+# ss_bundle_make <repo> <last-tips|-> <out>: exit 0 with a bundle, 1 when no commit is new and
+# HEAD did not move, 2 when git fails. An old tip that the repo no longer holds is left out of
+# --not. Only the branches, the tags and HEAD go in: no stash (it can hold uncommitted files) and
+# no remote ref. When the branch of HEAD changed, each old tip that holds the HEAD commit is left
+# out of --not, so that the bundle holds HEAD.
 ss_bundle_make() {
-  local repo="$1" last="$2" out="$3" t
+  local repo="$1" last="$2" out="$3" t lh ch hc='' head=''
+  git -C "$repo" rev-parse -q --verify HEAD >/dev/null 2>&1 </dev/null && head=HEAD
   set --
   if [ "$last" != - ]; then
+    lh=$(printf '%s\n' "${last#tips:}" | tr ',' '\n' | sed -n 's/^head://p')
+    ch=$(git -C "$repo" symbolic-ref -q HEAD 2>/dev/null </dev/null) || ch=''
+    [ "$lh" = "$ch" ] || [ -z "$head" ] || hc=$(git -C "$repo" rev-parse -q --verify 'HEAD^{commit}' 2>/dev/null </dev/null)
     for t in $(printf '%s\n' "${last#tips:}" | tr ',' ' '); do
       case "$t" in *[!0-9a-f]*) continue ;; esac
-      git -C "$repo" cat-file -e "$t" 2>/dev/null </dev/null && set -- "$@" "$t"
+      git -C "$repo" cat-file -e "$t" 2>/dev/null </dev/null || continue
+      [ -n "$hc" ] && git -C "$repo" merge-base --is-ancestor "$hc" "$t" 2>/dev/null </dev/null && continue
+      set -- "$@" "$t"
     done
   fi
-  [ -n "$(git -C "$repo" rev-list -n 1 --branches --tags ${1+--not "$@"} 2>/dev/null </dev/null)" ] || return 1
-  git -C "$repo" bundle create -q "$out" --branches --tags ${1+--not "$@"} >/dev/null 2>&1 </dev/null && return 0
+  [ -n "$(git -C "$repo" rev-list -n 1 --branches --tags $head ${1+--not "$@"} 2>/dev/null </dev/null)" ] || return 1
+  git -C "$repo" bundle create -q "$out" --branches --tags $head ${1+--not "$@"} >/dev/null 2>&1 </dev/null && return 0
   rm -f "$out"
   return 2
 }
