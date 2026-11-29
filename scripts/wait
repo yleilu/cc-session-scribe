@@ -138,8 +138,9 @@ _ev '(map(.type) | rindex("user.message") // 0) as $u | .[$u:][] | select(.type 
 
 # --- Step 5: the collect, under the sender lock. A write-back error goes to the notice file. ---
 # The wait for the lock has no bound: no other process collects this turn (overview -> Locks).
-# A dead holder frees the lock through the stale-lock rule of ss_lock_take.
-until ss_lock_take "send.$W_PID.$W_JOB" "$SS_LOCK_WAIT"; do :; done
+# A dead holder frees the lock through the stale-lock rule of ss_lock_take. A take that fails at
+# once (the locks dir cannot be made) waits one poll step, so the loop never spins.
+until ss_lock_take "send.$W_PID.$W_JOB" "$SS_LOCK_WAIT"; do sleep "$SS_POLL_SECS"; done
 W_LOCK="send.$W_PID.$W_JOB"
 out=$(ss_collect "$W_PID" "$W_JOB" "$W_ROOT" "$W_SID") || ss_log "$W_PID" "$W_JOB" collect-error "session=$W_SID"
 ss_lock_drop "$W_LOCK"

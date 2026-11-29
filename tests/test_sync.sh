@@ -422,24 +422,14 @@ test_redact_multiline_pem_jsonl() {
   assert_not_contains "$out" MIIE
 }
 
-test_part_end_holds_open_block() {
-  load_lib
-  f="$HOME/t.jsonl"
-  printf '%s\n' l1 '-----BEGIN PRIVATE KEY-----' MIIE > "$f"
-  assert_eq 3 "$(ss_part_end "$f" 0)"
-  printf '%s\n' '-----END PRIVATE KEY-----' l5 >> "$f"
-  assert_eq "$(size_of "$f")" "$(ss_part_end "$f" 0)"
-  assert_eq "$(size_of "$f")" "$(ss_part_end "$f" 3)"
-}
-
-test_plan_part_stops_before_open_block() {
+test_plan_part_holds_lone_begin_line() {
   load_lib
   t="$HOME/t.jsonl"
   printf '%s\n' '{"a":1}' '{"k":"-----BEGIN PRIVATE KEY-----' MIIE > "$t"
   list_of transcript "$t"
   plan_of sid "$HOME/list"
-  assert_eq 8 "$(col 5)"
-  assert_eq "$(head -c 8 "$t" | ss_hash)" "$(col 6)"
+  assert_eq "$(size_of "$t")" "$(col 5)"
+  assert_eq "$(hash_of "$t")" "$(col 6)"
 }
 
 # lines_file <file> <n>: append n JSONL lines.
@@ -456,22 +446,10 @@ test_mention_begin_then_250_lines_uploads() {
   list_of transcript "$t"
   plan_of sid "$HOME/list"
   assert_eq "$(size_of "$t")" "$(col 5)"
-  assert_contains "$(log_text)" "$P $J redact-open-block path=$t"
   out=$(ss_redact < "$t")
   assert_eq 251 "$(printf '%s\n' "$out" | wc -l | tr -d ' ')"
   assert_eq '{"cmd":"grep -- [REDACTED]' "$(printf '%s\n' "$out" | sed -n 1p)"
   assert_eq '{"n":250}' "$(printf '%s\n' "$out" | tail -n 1)"
-}
-
-test_real_key_waits_inside_window() {
-  load_lib
-  t="$HOME/t.jsonl"
-  printf '%s\n' '{"a":1}' '-----BEGIN PRIVATE KEY-----' > "$t"
-  lines_file "$t" 199
-  assert_eq 8 "$(ss_part_end "$t" 0)"
-  # the 200th line after BEGIN ends the window: BEGIN is a mention
-  lines_file "$t" 1
-  assert_eq "$(size_of "$t")" "$(ss_part_end "$t" 0)"
 }
 
 test_real_key_end_at_window_edge_closes() {
@@ -513,4 +491,32 @@ test_text_with_open_block_still_uploads() {
   plan_of sid "$HOME/list"
   assert_eq "text	$f	$f	0	$(size_of "$f")" "$(cut -f1-5 "$HOME/plan")"
   assert_eq "a${SS_NL}[REDACTED]" "$(ss_redact < "$f")"
+}
+
+# --- Line-local redaction of JSONL (final fix wave item 2) ---
+
+test_redact_lines_lone_begin_to_line_end() {
+  load_lib
+  out=$(printf '%s\n' '{"a":"x -----BEGIN PRIVATE KEY-----MIIE"}' '{"b":"MIIF"}' '{"c":"-----END PRIVATE KEY----- y"}' | ss_redact lines)
+  assert_eq "{\"a\":\"x [REDACTED]${SS_NL}{\"b\":\"MIIF\"}${SS_NL}{\"c\":\"-----END PRIVATE KEY----- y\"}" "$out"
+  assert_not_contains "$out" MIIE
+}
+
+test_redact_lines_block_on_one_line() {
+  load_lib
+  out=$(printf '%s\n' '{"k":"a -----BEGIN RSA PRIVATE KEY-----\\nMIIE\\n-----END RSA PRIVATE KEY----- b"}' '{"n":1}' | ss_redact lines)
+  assert_eq "{\"k\":\"a [REDACTED] b\"}${SS_NL}{\"n\":1}" "$out"
+  # positive: the block mode of the text kind still joins the lines of an open block
+  out=$(printf '%s\n' 'x -----BEGIN PRIVATE KEY-----' MIIE '-----END PRIVATE KEY----- y' | ss_redact)
+  assert_eq "x [REDACTED]${SS_NL} y" "$out"
+}
+
+test_part_end_ignores_lone_begin() {
+  load_lib
+  f="$HOME/t.jsonl"
+  printf '%s\n' '{"a":1}' '{"k":"-----BEGIN PRIVATE KEY-----' '{"n":1}' '{"n":2}' > "$f"
+  assert_eq "$(size_of "$f")" "$(ss_part_end "$f" 0)"
+  # positive: a partial last line still holds the end
+  printf '{"n":' >> "$f"
+  assert_eq $(( $(size_of "$f") - 5 )) "$(ss_part_end "$f" 0)"
 }

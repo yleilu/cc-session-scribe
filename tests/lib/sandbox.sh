@@ -326,13 +326,15 @@ EOS
   export PATH
 }
 
-# setup_send: setup_apply, "apply j --yes", the stub waiter, a 10-line transcript s1.jsonl in
+# setup_send: setup_apply, "apply j --yes", the stub waiter, a placeholder ANTHROPIC_API_KEY, a 10-line transcript s1.jsonl in
 # the Claude Code dir of $PID (CCD), and the default replies of a send. The cwd is $HOME/r.
 setup_send() {
   setup_apply
   "$REPO/scripts/apply" j --yes >/dev/null
   SS_WAIT_CMD="$REPO/tests/stub/record-wait"
-  export SS_WAIT_CMD
+  # A placeholder key: the sender skips with no key. The stub ant never reads it.
+  ANTHROPIC_API_KEY=test-placeholder
+  export SS_WAIT_CMD ANTHROPIC_API_KEY
   CCD="$HOME/.claude/projects/$PID"
   mk_transcript "$CCD/s1.jsonl" 10
   stub_ant_default beta:sessions.create "$(fixture session-create.json)"

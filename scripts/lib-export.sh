@@ -139,9 +139,10 @@ ss_skill_resolve() {
   esac
 }
 
-# _ss_skill_files <dir>: each file of a skill dir (symlinks followed), "./"-relative, NUL-separated, sorted.
+# _ss_skill_files <dir>: each file of a skill dir, "./"-relative, NUL-separated, sorted. The skill
+# top dir can be a symlink. No symlink below it is followed, so a link never exports its target.
 _ss_skill_files() {
-  (cd "$1" && find -L . -type f -print0 | LC_ALL=C sort -z)
+  (cd "$1" && find . -type f -print0 | LC_ALL=C sort -z)
 }
 
 # ss_skill_hash <project-root> <keys-json>: one hash of each declared skill dir, minus the

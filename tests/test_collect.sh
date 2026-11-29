@@ -116,7 +116,7 @@ test_collect_failed_download_no_partial() {
   assert_eq 1 "$rc"
   assert_no_file "$CR/daily-journal/2026-11-29.md"
   assert_lines 1 "$(notice_file)"
-  assert_eq '' "$(down_lines)"
+  assert_eq '' "$(down_lines | awk -F'\t' '$9 != "failed"')"
   # positive: the next collect downloads the file again and writes it
   ss_collect "$CP" "$J" "$CR" sesn_01TEST2 >/dev/null
   assert_eq entry "$(cat "$CR/daily-journal/2026-11-29.md")"
@@ -180,7 +180,7 @@ test_collect_zero_growth_no_ledger_row() {
 test_manifest_add_empty_fields_dash() {
   load_lib
   ss_manifest_add P j down out.md 3 h file_01TEST1 '' '' sesn_01TEST1 ''
-  assert_eq "down${SS_TAB}out.md${SS_TAB}3${SS_TAB}h${SS_TAB}file_01TEST1${SS_TAB}-${SS_TAB}-${SS_TAB}sesn_01TEST1${SS_TAB}-" \
+  assert_eq "down${SS_TAB}out.md${SS_TAB}3${SS_TAB}h${SS_TAB}file_01TEST1${SS_TAB}-${SS_TAB}-${SS_TAB}sesn_01TEST1${SS_TAB}-${SS_TAB}-" \
     "$(cat "$(ss_manifest P j)")"
 }
 
@@ -347,4 +347,87 @@ test_collect_git_entry_uses_wb_git() {
   ss_collect "$CP" "$J" "$CR" sesn_01TEST2 >/dev/null
   assert_eq "$(git -C "$HOME/src" rev-parse HEAD)" "$(git -C "$HOME/t" rev-parse refs/heads/scribe/insight-observer)"
   assert_eq insight--branch.bundle "$(down_lines | cut -f2)"
+}
+
+# --- No write-back into the framework state (final fix wave item 1) ---
+
+# collect_to <to>: the job daily-journal with the one copy entry from journal to <to>, committed.
+collect_to() {
+  mk_job_files "$CR/.claude/agents/$J" 'write-back:' "  - {from: journal, to: \"$1\", method: copy}"
+  git -C "$CR" add .claude
+  git -C "$CR" commit -q -m "to $1"
+}
+
+test_collect_refuses_job_state_dir() {
+  local rc=0
+  setup_collect
+  collect_to "~/.cc-session-scribe/<project-id>/$J"
+  list_with 'if .downloadable then .filename = "journal--manifest" else . end' | stub_ant_default beta:files.list -
+  ss_collect "$CP" "$J" "$CR" sesn_01TEST2 >/dev/null || rc=$?
+  assert_eq 1 "$rc"
+  assert_no_file "$SS_STATE_DIR/$CP/$J/manifest"
+  assert_contains "$(cat "$(notice_file)")" 'framework state'
+  # the project dir and the state dir itself are refused too
+  for to in "~/.cc-session-scribe/<project-id>" "~/.cc-session-scribe" "~/.cc-session-scribe/locks/x/y"; do
+    assert_exit 0 ss_wb_state_target "$(ss_wb_expand "$to" "$CR" "$CP")" a.md
+  done
+}
+
+test_collect_refuses_reserved_name_in_state_sub_dir() {
+  local rc=0
+  setup_collect
+  collect_to "~/.cc-session-scribe/<project-id>/$J/patches"
+  list_with 'if .downloadable then .filename = "journal--notice" else . end' | stub_ant_default beta:files.list -
+  ss_collect "$CP" "$J" "$CR" sesn_01TEST2 >/dev/null || rc=$?
+  assert_eq 1 "$rc"
+  assert_no_file "$SS_STATE_DIR/$CP/$J/patches/notice"
+  # positive: a plain name in a declared sub dir is written
+  rm -f "$(notice_file)"
+  list_with 'if .downloadable then .filename = "journal--2026-11-29.patch" else . end' | stub_ant_default beta:files.list -
+  ss_collect "$CP" "$J" "$CR" sesn_01TEST2 >/dev/null
+  assert_eq entry "$(cat "$SS_STATE_DIR/$CP/$J/patches/2026-11-29.patch")"
+  assert_no_file "$(notice_file)"
+}
+
+# --- A gone resource counts as released, a download that keeps failing is skipped (item 7) ---
+
+test_release_not_found_counts_as_released() {
+  setup_collect
+  add_attached
+  stub_ant_reply beta:sessions:resources.delete - 1 <<< 'Error: 404 {"type":"not_found_error","message":"resource not_found"}'
+  ss_release_all "$CP" "$J" sesn_01TEST2 > /dev/null
+  assert_eq released "$(upload_state)"
+}
+
+test_release_copy_not_found_counts_as_released() {
+  setup_collect
+  add_attached
+  stub_ant_reply beta:sessions:resources.delete - 1 <<< 'Error: the session is archived'
+  stub_ant_reply files.delete - 1 <<< 'Error: 404 not_found_error'
+  ss_release_all "$CP" "$J" sesn_01TEST2 > /dev/null
+  assert_eq released "$(upload_state)"
+  # positive: another error keeps the row attached
+  ss_manifest_set_state "$CP" "$J" sesrsc_01TEST9 attached
+  stub_ant_reply beta:sessions:resources.delete - 1 <<< 'Error: 500 api_error'
+  assert_exit 1 ss_release_all "$CP" "$J" sesn_01TEST2
+  assert_eq attached "$(upload_state)"
+}
+
+test_collect_download_skipped_after_three_failures() {
+  local i
+  setup_collect
+  echo partial | stub_ant_default files.download -
+  echo 1 > "$STUB_ANT_DIR/files.download.default.exit"
+  for i in 1 2; do
+    ss_collect "$CP" "$J" "$CR" sesn_01TEST2 > /dev/null || true
+    assert_eq 1 "$SS_COLLECT_ANT_ERR" "try $i"
+  done
+  ss_collect "$CP" "$J" "$CR" sesn_01TEST2 > /dev/null || true
+  assert_eq 0 "$SS_COLLECT_ANT_ERR" 'try 3'
+  assert_eq skipped "$(down_lines | awk -F'\t' '$9 == "skipped" { print $9 }')"
+  assert_contains "$(cat "$(notice_file)")" 'skipped'
+  assert_contains "$(cat "$SS_LOG")" ' WARN '
+  # the skipped file is not downloaded again
+  ss_collect "$CP" "$J" "$CR" sesn_01TEST2 > /dev/null || true
+  assert_eq 3 "$(stub_ant_count files.download)"
 }

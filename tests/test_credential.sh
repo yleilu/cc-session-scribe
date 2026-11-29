@@ -255,3 +255,14 @@ test_update_failure_keeps_state() {
   assert_eq 1 "$rc"
   assert_eq needs-credential "$(row_col 4)"
 }
+
+# --- A failed rotation sets the rotate-pending marker (final fix wave item 8) ---
+
+test_failed_rotation_sets_rotate_pending() {
+  setup_cred
+  ss_jobs_set "$PID" j state=needs-credential session-id=sesn_01TEST2 last-cost=1
+  hold_lock "send.$PID.j" 3
+  printf '%s' "$SECRET" | SS_WAIT_BOUND_SECS=0.3 cred_cmd set j linear > /dev/null 2>&1
+  assert_eq sesn_01TEST2 "$(row_col 5)"
+  assert_eq 1 "$(row_col 7)"
+}

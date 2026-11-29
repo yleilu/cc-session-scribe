@@ -439,3 +439,47 @@ test_git_ref_must_be_text() {
   jv "$(jv_job 'write-back:' '  - {from: b, to: "~/y", method: git, ref: r/b}')"
   assert_eq 0 "$(jv_n 'ERROR write-back')" "$JV_OUT"
 }
+
+# --- A write-back into the framework state (final fix wave item 1) ---
+
+test_writeback_into_state_dir_is_error() {
+  jv_repo
+  jv "$(jv_job 'write-back:' '  - {from: d, to: "~/.cc-session-scribe/<project-id>/j", method: copy}')"
+  assert_eq 1 "$JV_RC"
+  assert_eq 1 "$(jv_n 'ERROR write-back: entry 1 writes into the framework state')"
+  # positive: a declared sub dir is no error
+  jv "$(jv_job 'write-back:' '  - {from: d, to: "~/.cc-session-scribe/<project-id>/j/patches", method: copy}')"
+  assert_eq 0 "$(jv_n 'ERROR')"
+}
+
+# --- Job names and roster paths (final fix wave items 17, 18) ---
+
+test_job_name_with_bad_characters_is_error() {
+  jv_repo
+  d=$(jv_job)
+  _jo_sub "$d/agent.md" 'cc-session-scribe: j' 'cc-session-scribe: "j k"'
+  jv "$d"
+  assert_eq 1 "$(jv_n 'ERROR identification: the job name')"
+  # positive: a plain name is no error
+  jv "$(jv_job)"
+  assert_eq 0 "$(jv_n 'ERROR identification')"
+}
+
+test_roster_path_outside_helper_form_is_error() {
+  jv_repo
+  d=$(jv_job)
+  _jo_sub "$d/agent.md" '      - ./scribe/agent.md' '      - ./a/b/agent.md'
+  jv "$d"
+  assert_eq 1 "$(jv_n 'ERROR roster: the roster path ./a/b/agent.md')"
+  _jo_sub "$d/agent.md" '      - ./a/b/agent.md' '      - ../x.md'
+  jv "$d"
+  assert_eq 1 "$(jv_n 'ERROR roster: the roster path ../x.md')"
+  # positive: the helper form is no error, in the block list and in a flow list
+  jv "$(jv_job)"
+  assert_eq 0 "$(jv_n 'ERROR roster')"
+  d=$(jv_job)
+  _jo_sub "$d/agent.md" '    predefined_agents:' '    predefined_agents: ["./scribe/agent.md"]'
+  _jo_sub "$d/agent.md" '      - ./scribe/agent.md' ''
+  jv "$d"
+  assert_eq 0 "$(jv_n 'ERROR roster')"
+}

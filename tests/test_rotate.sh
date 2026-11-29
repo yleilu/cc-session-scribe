@@ -1,4 +1,4 @@
-# Tests of ss_rotate and ss_rotate_locked in scripts/lib-collect.sh.
+# Tests of ss_rotate and ss_rotate_locked in scripts/lib-rotate.sh.
 
 J=daily-journal
 
@@ -188,4 +188,27 @@ test_rotate_locked_returns_the_rotate_exit() {
   ss_rotate_locked "$CP" "$J" "$CR" sesn_01TEST2 || rc=$?
   assert_eq 2 "$rc"
   assert_eq no "$(ss_lock_held "send.$CP.$J" && echo yes || echo no)"
+}
+
+# --- The deferral cap (final fix wave item 7) ---
+
+test_rotate_clears_after_three_deferrals() {
+  local rc i
+  setup_collect
+  stub_ant_default beta:sessions.retrieve "$(fixture session-s2.json)"
+  add_up sesrsc_01A
+  echo boom | stub_ant_default beta:sessions:resources.delete -
+  echo 1 > "$STUB_ANT_DIR/beta:sessions:resources.delete.default.exit"
+  for i in 1 2; do
+    rc=0
+    ss_rotate "$CP" "$J" "$CR" sesn_01TEST2 || rc=$?
+    assert_eq 2 "$rc" "try $i"
+    assert_eq sesn_01TEST2 "$(sid_now)"
+  done
+  rc=0
+  ss_rotate "$CP" "$J" "$CR" sesn_01TEST2 || rc=$?
+  assert_eq 0 "$rc"
+  assert_eq '' "$(sid_now)"
+  assert_contains "$(log_text)" 'WARN rotation cleared after 3 failed tries'
+  assert_eq '' "$(ss_jobs_get "$CP" "$J" | cut -f8)"
 }

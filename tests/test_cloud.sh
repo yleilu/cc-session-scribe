@@ -56,20 +56,6 @@ test_export_dir_stable_and_rel() {
   assert_eq "$a" "$(cd "$SS_STATE_DIR/P" && cd "$rel" && pwd -P)"
 }
 
-test_export_dir_default_tmp() {
-  unset SS_EXPORT_ROOT
-  mkdir -p "$HOME/t"
-  TMPDIR="$HOME/t"
-  export TMPDIR
-  load_lib
-  local want
-  want="$(canon "$HOME/t")/cc-session-scribe-$(id -u)/export/"
-  case "$(ss_export_dir P j)" in
-    "$want"*) ;;
-    *) fail "export dir [$(ss_export_dir P j)] does not start with [$want]" ;;
-  esac
-}
-
 test_export_dir_path_with_space() {
   SS_EXPORT_ROOT="$HOME/my exports"
   load_lib
@@ -409,4 +395,23 @@ test_last_turn_ok_without_interrupt() {
   local f="$HOME/ev.jsonl"
   ev "$f" user.message agent.thread_message_sent idle:end_turn
   assert_exit 1 ss_last_turn_failed "$f" idle
+}
+
+# --- An archived credential does not count (final fix wave item 20) ---
+
+test_cred_state_ignores_archived_credential() {
+  local root dir pid
+  load_lib
+  root="$HOME/r"
+  mk_job "$root" jobB 'services:' '  - name: linear' '    credential: "env:LINEAR_API_KEY"' '    hosts: [api.linear.app]'
+  dir="$root/.claude/agents/jobB"
+  pid=$(ss_encode "$(_ss_canon "$root")")
+  mk_lockfile_for "$pid" jobB 1 vlt_01TEST1
+  printf '{"id":"vcrd_01TEST1","display_name":"linear","archived_at":"2026-11-29T00:00:00Z"}\n' |
+    stub_ant_default beta:vaults:credentials.list -
+  assert_eq needs-credential "$(ss_cred_state "$pid" jobB "$dir")"
+  # positive: a live credential counts
+  printf '{"id":"vcrd_01TEST2","display_name":"linear","archived_at":null}\n' |
+    stub_ant_default beta:vaults:credentials.list -
+  assert_eq applied "$(ss_cred_state "$pid" jobB "$dir")"
 }

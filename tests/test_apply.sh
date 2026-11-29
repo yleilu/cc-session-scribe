@@ -50,7 +50,7 @@ test_plan_prints_yes_line() {
   local out
   out=$(apply_cmd j)
   assert_contains "$out" "After the yes of the user, run: cd '$(_ss_canon "$HOME/r")' && '"
-  assert_contains "$out" "scripts/apply' j --yes"
+  assert_contains "$out" "scripts/apply' 'j' --yes"
 }
 
 test_plan_from_worktree_uses_main_project() {
@@ -297,4 +297,89 @@ test_background_without_lock_file_does_nothing() {
   assert_eq 0 "$(stub_ant_count apply)"
   assert_eq 0 "$(stub_ant_count beta:agents.list)"
   assert_contains "$(cat "$SS_LOG")" 'apply-skip reason=no-lead'
+}
+
+# --- A failed rotation sets the rotate-pending marker (final fix wave item 8) ---
+
+test_failed_rotation_sets_rotate_pending() {
+  setup_apply
+  stub_rotation
+  stub_lock_bump "$PID" j 2
+  hold_lock "send.$PID.j" 3
+  SS_WAIT_BOUND_SECS=0.3 apply_cmd j --yes > /dev/null 2>&1
+  assert_eq sesn_01TEST2 "$(row_col 5)"
+  assert_eq 1 "$(row_col 7)"
+}
+
+# --- One project file lock around ant apply (final fix wave item 9) ---
+
+# stub_slow_apply: each "ant apply --yes" reads the lock file, waits 1 s, then writes it with
+# the key ./marker-<job> added. Two applies with no lock between them lose one key.
+stub_slow_apply() {
+  local w="$HOME/.stub/bin/ant"
+  mkdir -p "$HOME/.stub/bin"
+  cat > "$w" <<EOS
+#!/usr/bin/env bash
+rc=0; "$REPO/tests/stub/ant" "\$@" || rc=\$?
+case " \$* " in *" --yes "*) ;; *) exit "\$rc" ;; esac
+prev='' lock=''
+for a in "\$@"; do [ "\$prev" = --lock-file ] && lock=\$a; prev=\$a; done
+old=\$(cat "\$lock")
+sleep 1
+printf '%s\n' "\$old" | jq --arg k "./marker-\${PWD##*/}" '.resources[\$k] = {kind: "x", id: "x"}' > "\$lock.new" && mv "\$lock.new" "\$lock"
+exit "\$rc"
+EOS
+  chmod +x "$w"
+  PATH="$HOME/.stub/bin:$PATH"
+  export PATH
+}
+
+test_parallel_applies_keep_both_jobs() {
+  setup_apply
+  mk_job "$HOME/r" k
+  mk_applied_row "$PID" k "$HOME/r/.claude/agents/k"
+  stub_slow_apply
+  apply_cmd j --yes > /dev/null 2>&1 &
+  apply_cmd k --yes > /dev/null 2>&1 &
+  wait
+  assert_eq x "$(jq -r '.resources["./marker-j"].id' "$(ss_lockfile "$PID")")"
+  assert_eq x "$(jq -r '.resources["./marker-k"].id' "$(ss_lockfile "$PID")")"
+}
+
+# --- The hashes come from export time (final fix wave item 19) ---
+
+# stub_commit_during_apply: each "ant apply --yes" commits a change of the lead of j.
+stub_commit_during_apply() {
+  local w="$HOME/.stub/bin/ant"
+  mkdir -p "$HOME/.stub/bin"
+  cat > "$w" <<EOS
+#!/usr/bin/env bash
+rc=0; "$REPO/tests/stub/ant" "\$@" || rc=\$?
+case " \$* " in *" --yes "*)
+  printf 'late change\n' >> "$HOME/r/.claude/agents/j/agent.md"
+  git -C "$HOME/r" commit -q -am late ;;
+esac
+exit "\$rc"
+EOS
+  chmod +x "$w"
+  PATH="$HOME/.stub/bin:$PATH"
+  export PATH
+}
+
+test_yes_records_hash_of_export_time() {
+  local before
+  setup_apply
+  before=$(ss_job_hash "$JD" git)
+  stub_commit_during_apply
+  apply_cmd j --yes > /dev/null
+  assert_eq "$before" "$(row_col 2)"
+  # positive: the commit changed the hash, so the hook sees a change
+  assert_ne "$before" "$(ss_job_hash "$JD" git)"
+}
+
+# --- Printed commands quote the job name (final fix wave item 18) ---
+
+test_plan_yes_line_quotes_job() {
+  setup_apply
+  assert_contains "$(apply_cmd j)" "apply' 'j' --yes"
 }

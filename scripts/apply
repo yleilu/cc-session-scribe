@@ -23,11 +23,6 @@ err() {
   ss_log "$AP_PID" "$AP_JOB" ERROR "$*"
 }
 
-# _q <text>: the text in single quotes, each single quote inside as '\''.
-_q() {
-  local sq="'" bs='\'
-  printf "'%s'" "${1//$sq/$sq$bs$sq$sq}"
-}
 
 # _find_job <cwd> <job>: set AP_PID, AP_ROOT and AP_JD from the job set. Exit 1 when no such job.
 _find_job() {
@@ -39,10 +34,12 @@ _find_job() {
   AP_JD=$(printf '%s\n' "$line" | cut -f4)
 }
 
-# _export: steps 1 to 5. Sets AP_ED, AP_SOURCE, AP_KEYS and AP_FILES.
+# _export: steps 1 to 5. Sets AP_ED, AP_SOURCE, AP_KEYS, AP_FILES, AP_JH and AP_SH. The hashes
+# come before the copy: a commit during the apply then shows as a change at the next Stop.
 _export() {
   local rc=0 vault
   AP_SOURCE=$(ss_job_source "$AP_JD")
+  AP_JH=$(ss_job_hash "$AP_JD" "$AP_SOURCE") || { err "hash of the job files failed"; return 1; }
   AP_FILES=$(ss_export "$AP_PID" "$AP_JOB" "$AP_JD" "$AP_SOURCE") || { err "export of the job files failed"; return 1; }
   ss_export_skills "$AP_PID" "$AP_JOB" "$AP_ROOT" || rc=$?
   case $rc in
@@ -54,6 +51,7 @@ _export() {
   [ -z "$vault" ] || AP_FILES="$AP_FILES$SS_NL$vault"
   AP_ED=$(ss_export_dir "$AP_PID" "$AP_JOB") || return 1
   AP_KEYS=$(cat "$AP_ED/keys.json") || return 1
+  AP_SH=$(ss_skill_hash "$AP_ROOT" "$AP_KEYS") || { err "hash of the declared skills failed"; return 1; }
 }
 
 # _kept_store: when the lock file holds no memory store of the job pair, print the ID of a
@@ -71,7 +69,20 @@ _use_kept_store() {
 }
 
 # _ant_apply <lock> <flag>...: ant apply from the export dir, on each named file. Output on stdout.
+# Each call that names the lock file of the project holds the project file lock (the last lock
+# of the lock order), so two applies of two jobs never write that file at the same time.
 _ant_apply() {
+  local rc=0 pl=''
+  if [ "$1" = "$(ss_lockfile "$AP_PID")" ]; then
+    pl="file.claude-lock.$AP_PID"
+    ss_lock_take "$pl" "$SS_PROJECT_LOCK_WAIT" || { echo "the project lock file is busy"; return 1; }
+  fi
+  _ant_apply_run "$@" || rc=$?
+  [ -z "$pl" ] || ss_lock_drop "$pl"
+  return "$rc"
+}
+
+_ant_apply_run() {
   local lock="$1" f files=()
   shift
   while IFS= read -r f; do
@@ -194,6 +205,14 @@ _has_lead() {
 # _merge_lock <new-lock> <lock>: write <lock> with the entries of <new-lock> and the entries of
 # the other job pairs in <lock>. The old entries of this job pair go.
 _merge_lock() {
+  local rc=0
+  ss_lock_take "file.claude-lock.$AP_PID" "$SS_PROJECT_LOCK_WAIT" || return 1
+  _merge_lock_run "$@" || rc=$?
+  ss_lock_drop "file.claude-lock.$AP_PID"
+  return "$rc"
+}
+
+_merge_lock_run() {
   local p out
   [ -f "$2" ] || { mv "$1" "$2"; return; }
   p="$(ss_export_dir_rel "$AP_PID" "$AP_JOB")/" || return 1
@@ -256,6 +275,16 @@ skill beta:skills --source custom
 EOF
 }
 
+# _rotate_pending <rc> <sid>: after a rotation that did not end (exit 1 or 2), set the marker that
+# makes the next send rotate.
+_rotate_pending() {
+  case $1 in
+    0 | 3) ;;
+    *) ss_jobs_set "$AP_PID" "$AP_JOB" rotate-pending=1 || err "write of rotate-pending failed"
+       err "rotation of $2 ended with exit $1 (the next send rotates)" ;;
+  esac
+}
+
 # do_yes: steps 1 to 10. The caller holds the apply lock.
 do_yes() {
   local lock tmp out rc=0 before after sid jh sh state ds cad sched="$SS_PLUGIN_ROOT/scripts/schedule"
@@ -287,8 +316,7 @@ do_yes() {
   say "$out"
   ss_log "$AP_PID" "$AP_JOB" apply-done
   # Step 7.
-  jh=$(ss_job_hash "$AP_JD" "$AP_SOURCE") || return 1
-  sh=$(ss_skill_hash "$AP_ROOT" "$AP_KEYS") || return 1
+  jh=$AP_JH sh=$AP_SH
   # A failed list keeps an applied state. Only a first apply writes needs-credential then.
   state=$(ss_cred_state "$AP_PID" "$AP_JOB" "$AP_JD") || {
     state=$(ss_jobs_get "$AP_PID" "$AP_JOB" | cut -f4) || state=''
@@ -296,14 +324,14 @@ do_yes() {
     err "the credential list failed, the state is $state"
   }
   ss_jobs_set "$AP_PID" "$AP_JOB" "job-hash=$jh" "skill-hash=$sh" "state=$state" || { err "write of the jobs row failed"; return 1; }
-  [ "$state" = applied ] || say "needs-credential: run 'credential set $AP_JOB <service>' for each service that has no credential"
+  [ "$state" = applied ] || say "needs-credential: run $(_q "$SS_PLUGIN_ROOT/scripts/credential") set $(_q "$AP_JOB") <service> for each service that has no credential"
   # Step 8.
   after=$(ss_lock_ids "$AP_PID" "$AP_JOB" | jq -c .versions) || return 1
   sid=$(ss_jobs_get "$AP_PID" "$AP_JOB" | cut -f5)
   if [ "$before" != "$after" ] && [ -n "$sid" ]; then
     rc=0
     ss_rotate_locked "$AP_PID" "$AP_JOB" "$AP_ROOT" "$sid" || rc=$?
-    [ "$rc" = 0 ] || err "rotation of $sid ended with exit $rc (the next send tries again)"
+    _rotate_pending "$rc" "$sid"
   fi
   # Step 9.
   rc=0
@@ -350,7 +378,7 @@ if [ "$AP_BG" = 0 ] && [ "${2:-}" != --yes ]; then
   ss_lock_drop "$AP_LOCK"
   trap - EXIT
   [ "$rc" = 0 ] || exit "$rc"
-  say "After the yes of the user, run: cd $(_q "$AP_ROOT") && $(_q "$SS_PLUGIN_ROOT/scripts/apply") $AP_JOB --yes"
+  say "After the yes of the user, run: cd $(_q "$AP_ROOT") && $(_q "$SS_PLUGIN_ROOT/scripts/apply") $(_q "$AP_JOB") --yes"
   exit 0
 fi
 do_yes || rc=$?

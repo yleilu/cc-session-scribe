@@ -51,6 +51,12 @@ ss_claude_id() {
   ss_encode "$(ss_claude_root)"
 }
 
+# ss_job_name_ok <name>: exit 0 for a job name of the letters, the digits, ".", "_" and "-",
+# other than "." and "..". A lead with another name is no job.
+ss_job_name_ok() {
+  [[ "$1" =~ ^[A-Za-z0-9._-]+$ ]] && [ "$1" != . ] && [ "$1" != .. ]
+}
+
 # _ss_job_leads_fm <root>: "<job>\t<job-dir>\t<worktrees>\t<frontmatter-json>" for each lead
 # that has the key in its frontmatter. Each lead is parsed one time, and one jq call reads the
 # job name and the worktrees key of all leads.
@@ -72,7 +78,15 @@ _ss_job_leads_fm() {
   done <<< "$hits"
   [ "${#dirs[@]}" -gt 0 ] || return 0
   while IFS= read -r line; do
-    case $line in "$SS_TAB"*) ;; *) printf '%s\t%s\t%s\n' "${line%%"$SS_TAB"*}" "${dirs[$i]}" "${line#*"$SS_TAB"}$SS_TAB${fms[$i]}" ;; esac
+    case $line in
+      "$SS_TAB"*) ;;
+      *)
+        if ss_job_name_ok "${line%%"$SS_TAB"*}"; then
+          printf '%s\t%s\t%s\n' "${line%%"$SS_TAB"*}" "${dirs[$i]}" "${line#*"$SS_TAB"}$SS_TAB${fms[$i]}"
+        else
+          ss_log - - job-name-invalid "file=${dirs[$i]}/agent.md"
+        fi ;;
+    esac
     i=$((i + 1))
   done <<< "$(printf '%s\n' "${fms[@]}" | jq -r '[(."cc-session-scribe" // "" | tostring), (.worktrees // "" | tostring)] | @tsv')"
 }

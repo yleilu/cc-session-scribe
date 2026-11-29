@@ -24,11 +24,7 @@ SS_SCHED_RETRY_SLEEP="${SS_SCHED_RETRY_SLEEP:-1}"   # launchd bootout race. Prov
 
 die() { echo "schedule: $*" >&2; exit "${2:-1}"; }
 
-# The one quote rule: single quotes, and each single quote inside becomes '\''.
-_q() {
-  local sq="'" bs='\'
-  printf "'%s'" "${1//$sq/$sq$bs$sq$sq}"
-}
+# The one quote rule is _q of lib.sh: single quotes, and each single quote inside becomes '\''.
 
 # _inner <project-root> <job> <kind>: the shell text that runs send. Both backends use it.
 _inner() {

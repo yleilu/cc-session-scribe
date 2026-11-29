@@ -68,6 +68,28 @@ _jv_roster() {
     END { if (!done && found) print c }'
 }
 
+# _jv_roster_paths: each entry of the predefined_agents list on stdin (flow or block list), with
+# no quotes, one for each line.
+_jv_roster_paths() {
+  awk -v q="'" '
+    function clean(t) { gsub("^[ \t\"" q "]+|[ \t\"" q "]+$", "", t); return t }
+    /^[ \t]*predefined_agents:/ {
+      s = $0; sub(/^[ \t]*predefined_agents:[ \t]*/, "", s)
+      if (s ~ /^\[/) {
+        sub(/^\[/, "", s); sub(/\].*/, "", s)
+        n = split(s, a, ",")
+        for (i = 1; i <= n; i++) if (clean(a[i]) != "") print clean(a[i])
+        exit
+      }
+      inb = 1; next
+    }
+    inb {
+      if ($0 ~ /^[ \t]*(#.*)?$/) next
+      if ($0 ~ /^[ \t]*-/) { t = $0; sub(/^[ \t]*-[ \t]*/, "", t); sub(/[ \t]+#.*$/, "", t); print clean(t); next }
+      exit
+    }'
+}
+
 # _jv_enabled <key>: "yes", "no" or "ERR" for the value {type: enabled} of a key on stdin
 # (flow or block form). Nothing when the key is absent.
 _jv_enabled() {
@@ -177,7 +199,11 @@ fi
 jname=''
 if [ "$lead_ok" = 1 ]; then
   jname=$(printf '%s' "$fm" | jq -r '."cc-session-scribe" // "" | tostring')
-  [ -n "$jname" ] || _jv_say ERROR identification "agent.md: the lead has no cc-session-scribe key"
+  if [ -z "$jname" ]; then
+    _jv_say ERROR identification "agent.md: the lead has no cc-session-scribe key"
+  elif ! ss_job_name_ok "$jname"; then
+    _jv_say ERROR identification "the job name $jname is not valid: use only letters, digits, \".\", \"_\" and \"-\""
+  fi
 
   # Pipelines and grammar.
   cad='' has_cad=$(printf '%s' "$fm" | jq -r 'has("scribe-cadence")')
@@ -270,6 +296,17 @@ if [ "$lead_ok" = 1 ]; then
           end
       end')
   _jv_lines ERROR write-back E "$out"
+  # A target in the framework state: the framework refuses each write there.
+  wpid=$(ss_roots "$root")
+  wpid=$(ss_encode "${wpid%%"$SS_TAB"*}")
+  out2=$(printf '%s' "$fm" | jq -r '(."write-back" // []) | if type == "array" then to_entries[]
+    | select((.value | type) == "object" and (.value.to | type) == "string") | "\(.key + 1)\t\(.value.to)" else empty end' 2> /dev/null) || out2=''
+  while IFS= read -r line; do
+    [ -n "$line" ] || continue
+    if ss_wb_state_target "$(ss_wb_expand "${line#*"$SS_TAB"}" "$root" "$wpid")"; then
+      _jv_say ERROR write-back "entry ${line%%"$SS_TAB"*} writes into the framework state dir. Use a sub dir that the framework does not use, for example <project-id>/<job>/patches"
+    fi
+  done <<< "$out2"
   _jv_lines FLAG write-back F "$out"
   _jv_lines FLAG merge M "$out"
 
@@ -290,6 +327,15 @@ if [ "$lead_ok" = 1 ]; then
     '') ;;
     *) [ "$n" -le "$SS_ROSTER_MAX" ] || _jv_say ERROR roster "the roster holds $n helpers, and the most is $SS_ROSTER_MAX" ;;
   esac
+  # Each roster entry is ./<helper>/agent.md, so that each helper check below covers it.
+  while IFS= read -r line; do
+    [ -n "$line" ] || continue
+    case $line in
+      ./*/agent.md) h=${line#./}; h=${h%/agent.md}
+        ss_job_name_ok "$h" && continue ;;
+    esac
+    _jv_say ERROR roster "the roster path $line is not ./<helper>/agent.md"
+  done <<< "$(printf '%s\n' "$blk" | _jv_roster_paths)"
   for k in workflows inline_agents; do
     case $(printf '%s\n' "$blk" | _jv_enabled "$k") in
       yes) _jv_say FLAG "$k" "the lead turns $k on" ;;

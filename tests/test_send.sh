@@ -130,6 +130,8 @@ test_send_resend_after_failed_turn() {
   local t
   setup_send
   send_r scribe
+  # no upload of the session is still attached
+  awk -F'\t' -v OFS='\t' '$1 == "up" { $9 = "released" } { print }' "$(man)" > "$(man).new" && mv "$(man).new" "$(man)"
   stub_ant_default beta:sessions:events.list "$(fixture events-s6.jsonl)"
   send_r scribe
   assert_eq 2 "$(msg_count)"
@@ -149,9 +151,8 @@ test_send_skips_not_applied() {
 
 test_send_session_at_budget_skips() {
   setup_send
-  ss_jobs_set "$PID" j session-id=sesn_01TEST1
+  ss_jobs_set "$PID" j session-id=sesn_01TEST1 "reset-month=$(ss_month)"
   stub_ant_default beta:sessions.retrieve "$(fixture session-budget-reached.json)"
-  ss_ledger_add "$(ss_month)" "$PID" j 1
   send_r scribe
   assert_eq 0 "$(stub_ant_count files.upload)"
   assert_eq 0 "$(msg_count)"
@@ -545,4 +546,155 @@ test_send_dispatch_without_transcript_removed() {
   assert_contains "$(log_text)" 'reason=no-transcript'
   # positive: a session with a live transcript keeps its file
   assert_file "$(dispatch_file "$PID" j s1)"
+}
+
+# --- Line-local redaction of a transcript (final fix wave item 2) ---
+
+test_send_transcript_lone_begin_uploads_all_lines() {
+  local f n
+  setup_send
+  printf '%s\n' '{"type":"user","message":{"content":"-----BEGIN PRIVATE KEY-----MIIE"}}' >> "$CCD/s1.jsonl"
+  printf '%s\n' '{"n":1}' '{"n":2}' '{"n":3}' >> "$CCD/s1.jsonl"
+  send_r scribe
+  f=$(ls "$HOME/.stub/uploads/"*-s1.jsonl.part-0)
+  assert_eq 14 "$(wc -l < "$f" | tr -d ' ')"
+  assert_eq '{"type":"user","message":{"content":"[REDACTED]' "$(sed -n 11p "$f")"
+  assert_not_contains "$(cat "$f")" MIIE
+  for n in 1 2 3 4 5 6 7 8 9 10 12 13 14; do
+    sed -n "${n}p" "$f" | jq -e . >/dev/null || fail "line $n is not valid JSON"
+  done
+}
+
+test_send_dispatch_kept_until_tail_after_lone_begin_uploads() {
+  local s5
+  setup_send
+  mk_transcript "$CCD/s5.jsonl" 3
+  s5=$(wc -c < "$CCD/s5.jsonl" | tr -d ' ')
+  printf '%s\n' '{"k":"-----BEGIN PRIVATE KEY-----' '{"n":1}' >> "$CCD/s5.jsonl"
+  ss_manifest_add "$PID" j up "$CCD/s5.jsonl.part-0" "$s5" h file_01TESTx - sesrsc_01TESTx sesn_01TESTold released
+  old_mtime "$CCD/s5.jsonl"
+  printf '0\n' | ss_atomic_write "$(dispatch_file "$PID" j s5)"
+  send_r scribe
+  assert_file "$(dispatch_file "$PID" j s5)"
+  # positive: a manifest that covers the whole transcript removes the file
+  ss_manifest_add "$PID" j up "$CCD/s5.jsonl.part-$s5" $(( $(wc -c < "$CCD/s5.jsonl" | tr -d ' ') - s5 )) h file_01TESTy - sesrsc_01TESTy sesn_01TESTold released
+  send_r scribe
+  assert_no_file "$(dispatch_file "$PID" j s5)"
+}
+
+# --- The resend lists the attached uploads of a failed turn (final fix wave item 6) ---
+
+test_send_resend_lists_attached_uploads_of_failed_turn() {
+  local t m
+  setup_send
+  send_r scribe
+  m=$(awk -F'\t' '$1 == "up" && $2 ~ /s1\.jsonl\.part-0$/ { print $10 }' "$(man)")
+  case "$m" in /s[0-9]*/transcript/*) ;; *) fail "the manifest holds no mount path: [$m]" ;; esac
+  # the turn failed (an interrupt before the lead copied the uploads)
+  stub_ant_default beta:sessions:events.list "$(fixture events-s6.jsonl)"
+  send_r scribe
+  assert_eq 2 "$(msg_count)"
+  t=$(msg_text 2)
+  assert_contains "$t" "  - /mnt/session/uploads$m"
+  assert_not_contains "$t" 'uploads: []'
+  # the uploads stay attached until a good turn, and that turn releases them
+  assert_eq "$(up_count)" "$(up_count attached)"
+  stub_ant_default beta:sessions:events.list "$(fixture events-s2.jsonl)"
+  ss_release_turn "$PID" j "$(sid_now)" > /dev/null
+  assert_eq 0 "$(up_count attached)"
+}
+
+test_send_after_good_turn_lists_only_new_uploads() {
+  local t m
+  setup_send
+  send_r scribe
+  m=$(awk -F'\t' '$1 == "up" && $2 ~ /s1\.jsonl\.part-0$/ { print $10 }' "$(man)")
+  [ -n "$m" ] || fail "the manifest holds no mount path"
+  printf '%s\n' '{"n":1}' >> "$CCD/s1.jsonl"
+  stub_ant_default beta:sessions:events.list "$(fixture events-s2.jsonl)"
+  send_r scribe
+  t=$(msg_text 2)
+  assert_not_contains "$t" "/mnt/session/uploads$m"
+  assert_contains "$t" '/mnt/session/uploads/s3/transcript/'
+}
+
+# --- Rotation marker of a failed apply or credential rotation (final fix wave item 8) ---
+
+test_send_rotates_when_rotate_pending() {
+  setup_send
+  ss_jobs_set "$PID" j session-id=sesn_01TESTold rotate-pending=1
+  send_r scribe
+  assert_contains "$(log_text)" ' rotate '
+  assert_eq sesn_01TEST1 "$(sid_now)"
+  assert_eq '' "$(ss_jobs_get "$PID" j | cut -f7)"
+  # positive: no marker, no rotation
+  printf '%s\n' '{"n":1}' >> "$CCD/s1.jsonl"
+  stub_ant_default beta:sessions:events.list "$(fixture events-s2.jsonl)"
+  send_r scribe
+  assert_eq 1 "$(grep -c ' rotate ' "$SS_LOG")"
+}
+
+# --- The monthly reset keys on a reset record (final fix wave item 10) ---
+
+test_send_reset_after_turn_crosses_month() {
+  setup_send
+  ss_jobs_set "$PID" j session-id=sesn_01TEST1
+  # the waiter of a turn that crossed midnight wrote the first ledger row of the new month
+  ss_ledger_add "$(ss_month)" "$PID" j 5
+  stub_ant_default beta:sessions.retrieve "$(fixture session-budget-reached.json)"
+  send_r scribe
+  assert_eq 1 "$(stub_ant_count beta:sessions.update)"
+  assert_eq "$(ss_month)" "$(ss_jobs_get "$PID" j | cut -f9)"
+  # positive: the second send of the month makes no second reset
+  send_r scribe
+  assert_eq 1 "$(stub_ant_count beta:sessions.update)"
+}
+
+# --- A failed write of session-id fails the send (final fix wave item 11) ---
+
+test_send_session_id_write_failure_fails_send() {
+  setup_send
+  hold_lock "file.jobs.$PID" 3
+  SS_LOCK_WAIT=0.3 send_r scribe
+  assert_eq 1 "$(stub_ant_count beta:sessions.create)"
+  assert_eq 0 "$(msg_count)"
+  assert_contains "$(log_text)" 'step=session-id'
+  assert_eq 0 "$(stub_ant_count beta:sessions.archive)"
+  assert_eq 0 "$(up_count attached)"
+  # positive: with the lock free, the next send writes session-id and sends
+  while ss_lock_held "file.jobs.$PID"; do sleep 0.05; done
+  send_r scribe
+  assert_eq 1 "$(msg_count)"
+  assert_ne '' "$(sid_now)"
+}
+
+# --- An orphan row for a resource that the send could not delete (final fix wave item 13) ---
+
+test_send_fail_records_orphan_resource() {
+  setup_send
+  ss_jobs_set "$PID" j session-id=sesn_01TEST1
+  stub_ant_reply beta:sessions:resources.add "$(fixture resource-add.json)"
+  stub_ant_reply beta:sessions:resources.add "$(fixture resource-add.json)" 1
+  stub_ant_reply beta:sessions:resources.delete - 1 <<< 'boom'
+  send_r scribe
+  assert_eq 0 "$(msg_count)"
+  assert_eq 1 "$(up_count orphan)"
+  # the rotation releases the orphan
+  ss_release_all "$PID" j sesn_01TEST1 > /dev/null
+  assert_eq 0 "$(up_count orphan)"
+  assert_eq 1 "$(up_count released)"
+}
+
+# --- No API key: a notice line, no send (final fix wave item 21) ---
+
+test_send_no_api_key_writes_notice() {
+  setup_send
+  ANTHROPIC_API_KEY='' send_r scribe
+  assert_eq 0 "$(msg_count)"
+  assert_eq 0 "$(stub_ant_count files.upload)"
+  assert_contains "$(cat "$SS_STATE_DIR/$PID/j/notice")" 'ANTHROPIC_API_KEY is empty'
+  assert_contains "$(log_text)" 'reason=no-api-key'
+  # positive: with the key, the send goes out
+  send_r scribe
+  assert_eq 1 "$(msg_count)"
 }

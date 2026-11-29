@@ -99,19 +99,32 @@ ss_sync_list() {
 }
 
 # --- The redaction (a fixed list that the framework keeps) ---
-# A private key block (PEM, or PGP "... PRIVATE KEY BLOCK") runs from its BEGIN marker to its END
-# marker, on one line or across lines, and becomes one [REDACTED]. A line that lies whole in a
-# block goes. When the next m lines after an open BEGIN hold no END, the BEGIN is a mention: only
-# its line is redacted from the marker on, and the lines after it stay. An open block at the end
-# of the input runs to the end. One state machine serves two modes:
-#   redact: print the redacted text.
-#   cut:    print "<bytes> <mentions>": the bytes up to the start of the BEGIN line of an open
-#           block at the end (the whole byte count when none is open), and the mention count.
-# A line waits in the queue q only while a block is open, so at most m + 1 lines wait.
+# Two modes for a private key block (PEM, or PGP "... PRIVATE KEY BLOCK"):
+#   lines:  the JSONL mode (a transcript and each *.jsonl). A JSONL line holds no raw newline, so
+#           a block matches only inside one line. A BEGIN with no END on its line is redacted to
+#           the end of that line. The other lines stay unchanged.
+#   blocks: the text mode. A block runs from its BEGIN marker to its END marker, on one line or
+#           across lines, and becomes one [REDACTED]. A line that lies whole in a block goes.
+#           When the next m lines after an open BEGIN hold no END, the BEGIN is a mention: only
+#           its line is redacted from the marker on, and the lines after it stay. An open block
+#           at the end of the input runs to the end.
+# A line of the blocks mode waits in the queue q only while a block is open, so at most m + 1
+# lines wait.
+_SS_AWK_KEY_LINES='
+  BEGIN { BEG = "-----BEGIN [A-Z ]*PRIVATE KEY( BLOCK)?-----"; EN = "-----END [A-Z ]*PRIVATE KEY( BLOCK)?-----" }
+  {
+    s = $0; out = ""
+    while (match(s, BEG)) {
+      out = out substr(s, 1, RSTART - 1) "[REDACTED]"; s = substr(s, RSTART + RLENGTH)
+      if (match(s, EN)) { s = substr(s, RSTART + RLENGTH); continue }
+      s = ""
+    }
+    print out s
+  }'
 _SS_AWK_KEY_BLOCKS='
-  BEGIN { qh = 0; qt = 0; total = 0; BEG = "-----BEGIN [A-Z ]*PRIVATE KEY( BLOCK)?-----"; EN = "-----END [A-Z ]*PRIVATE KEY( BLOCK)?-----" }
-  function emit(t) { if (mode == "redact") print t }
-  function free(i) { delete q[i]; delete pos[i]; delete skip[i] }
+  BEGIN { qh = 0; qt = 0; BEG = "-----BEGIN [A-Z ]*PRIVATE KEY( BLOCK)?-----"; EN = "-----END [A-Z ]*PRIVATE KEY( BLOCK)?-----" }
+  function emit(t) { print t }
+  function free(i) { delete q[i]; delete skip[i] }
   function scan(k,   s, out) {
     s = q[k]; out = ""
     while (match(s, BEG)) {
@@ -141,16 +154,18 @@ _SS_AWK_KEY_BLOCKS='
         inb = 0; qh = found
         continue
       }
-      if (qt - bs - 1 >= m) { emit(pend); mentions++; free(bs); inb = 0; qh = bs + 1; continue }
-      if (eof) { emit(pend); cut = pos[bs]; open = 1; qh = qt }
+      if (qt - bs - 1 >= m) { emit(pend); free(bs); inb = 0; qh = bs + 1; continue }
+      if (eof) { emit(pend); qh = qt }
       return
     }
   }
-  { pos[qt] = total; total += length($0) + 1; q[qt++] = $0; drain(0) }
-  END { drain(1); if (mode == "cut") print (open ? cut : total) + 0, mentions + 0 }'
+  { q[qt++] = $0; drain(0) }
+  END { drain(1) }'
 
+# ss_redact [lines|blocks]: stdin to stdout. The default mode is blocks.
 ss_redact() {
-  LC_ALL=C awk -v mode=redact -v m="$SS_KEY_BLOCK_MAX_LINES" "$_SS_AWK_KEY_BLOCKS" | LC_ALL=C sed -E \
+  if [ "${1:-blocks}" = lines ]; then LC_ALL=C awk "$_SS_AWK_KEY_LINES"
+  else LC_ALL=C awk -v m="$SS_KEY_BLOCK_MAX_LINES" "$_SS_AWK_KEY_BLOCKS"; fi | LC_ALL=C sed -E \
     -e 's/sk-ant-[A-Za-z0-9_-]{8,}/[REDACTED]/g' \
     -e 's/github_pat_[A-Za-z0-9_]{20,}/[REDACTED]/g' \
     -e 's/gh[pousr]_[A-Za-z0-9]{20,}/[REDACTED]/g' \
@@ -161,11 +176,10 @@ ss_redact() {
 # --- Transcript parts ---
 
 # ss_part_end <file> <offset> [<project-id> <job>]: the end offset of the last complete line
-# after the offset. A part never ends inside an open key block: the end moves back to the start
-# of its BEGIN line. A BEGIN that is a mention (see the redaction) does not hold the end, and
-# the log gets redact-open-block.
+# after the offset. A transcript is JSONL, and its redaction is line-local (lines mode), so no
+# key block holds the end. The project ID and the job are not used. Callers keep them.
 ss_part_end() {
-  local f="$1" off="$2" tmp size end cut
+  local f="$1" off="$2" tmp size end
   tmp=$(mktemp "${TMPDIR:-/tmp}/ss-part.XXXXXX") || return 1
   tail -c +$((off + 1)) "$f" > "$tmp" 2>/dev/null || { rm -f "$tmp"; return 1; }
   size=$(wc -c < "$tmp" | tr -d ' ')
@@ -173,11 +187,6 @@ ss_part_end() {
     end=$((off + size))
   else
     end=$((off + size - $(tail -n 1 "$tmp" | wc -c)))
-  fi
-  if [ "$end" -gt "$off" ]; then
-    cut=$(head -c $((end - off)) "$tmp" | LC_ALL=C awk -v mode=cut -v m="$SS_KEY_BLOCK_MAX_LINES" "$_SS_AWK_KEY_BLOCKS")
-    end=$((off + ${cut% *}))
-    [ "${cut#* }" = 0 ] || ss_log "${3:--}" "${4:--}" redact-open-block "path=$f" "count=${cut#* }"
   fi
   rm -f "$tmp"
   printf '%s\n' "$end"

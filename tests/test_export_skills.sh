@@ -433,3 +433,37 @@ test_services_helper_with_mcp_servers_key_exit5() {
   printf '%s\n' '---' 'name: x' 'tools:' '  - type: a' 'mcp_servers: []' '---' 'body' > "$ED/src/scribe/agent.md"
   assert_exit 5 ss_export_services "$PID" j
 }
+
+# --- Wider base deny list and no symlink below a skill top dir (final fix wave items 4, 5) ---
+
+test_deny_match_wider_base() {
+  load_lib
+  local f
+  for f in .credentials.json id_ed25519 id_ed25519.pub id_ecdsa id_dsa .netrc .pgpass a/c.p12 b.pfx; do
+    assert_exit 0 ss_deny_match "$f"
+  done
+  # positive: near names stay allowed
+  for f in netrc.md pgpass.txt id.md pfx.md; do
+    assert_exit 1 ss_deny_match "$f"
+  done
+}
+
+test_skill_export_does_not_follow_symlink_below_top() {
+  setup_skills 'skills: [s]'
+  mk_skill "$HOME/.claude/skills/s" G
+  echo secret > "$HOME/key.txt"
+  ln -s "$HOME/key.txt" "$HOME/.claude/skills/s/ref.md"
+  mkdir -p "$HOME/other"
+  echo inner > "$HOME/other/x.md"
+  ln -s "$HOME/other" "$HOME/.claude/skills/s/linked"
+  echo ok > "$HOME/.claude/skills/s/keep.md"
+  ss_export_skills "$PID" j "$HOME/r"
+  assert_no_file "$ED/src/skills/s/ref.md"
+  assert_no_file "$ED/src/skills/s/linked"
+  assert_file "$ED/src/skills/s/keep.md"
+  # the hash ignores the links too
+  rm "$HOME/.claude/skills/s/ref.md" "$HOME/.claude/skills/s/linked"
+  h1=$(ss_skill_hash "$HOME/r" '{"skills":["s"]}')
+  ln -s "$HOME/key.txt" "$HOME/.claude/skills/s/ref.md"
+  assert_eq "$h1" "$(ss_skill_hash "$HOME/r" '{"skills":["s"]}')"
+}

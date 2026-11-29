@@ -325,3 +325,27 @@ test_wait_bound_kills_stream() {
   assert_dead "$p"
   assert_contains "$(log_text)" 'wait-bound status=running'
 }
+
+# --- The lock loop sleeps between failed takes (final fix wave item 12) ---
+
+test_wait_lock_loop_sleeps() {
+  local w="$HOME/.stub/bin/sleep" p
+  setup_wait
+  mkdir -p "$HOME/.stub/bin"
+  printf '#!/bin/sh\necho "$1" >> "$HOME/.stub/sleep.log"\nexec /bin/sleep "$@"\n' > "$w"
+  chmod +x "$w"
+  # a file at the locks dir makes each lock take fail at once
+  rm -rf "$SS_LOCKS_DIR"
+  : > "$SS_LOCKS_DIR"
+  PATH="$HOME/.stub/bin:$PATH" SS_POLL_SECS=0.2 "$REPO/scripts/wait" "$PID" "$HOME/r" j sesn_01TEST2 dream - 0 &
+  p=$!
+  wait_for_path "$HOME/.stub/sleep.log"
+  n=0
+  while [ "$(grep -c '^0.2$' "$HOME/.stub/sleep.log")" -lt 2 ]; do
+    n=$((n + 1)); [ "$n" -le 100 ] || break; /bin/sleep 0.05
+  done
+  kill "$p" 2>/dev/null || true
+  wait "$p" 2>/dev/null || true
+  [ "$(grep -c '^0.2$' "$HOME/.stub/sleep.log")" -ge 2 ] || fail "the lock loop did not sleep"
+  assert_eq 1 "$(stub_ant_count beta:sessions.retrieve)"
+}

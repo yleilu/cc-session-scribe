@@ -4,7 +4,7 @@ template: doc-updater@v1
 scribe-cadence: 5msg
 dream-schedule: "6h"
 write-back:
-  - {from: docs, to: "~/.cc-session-scribe/<project-id>/doc-updater", method: copy}
+  - {from: docs, to: "~/.cc-session-scribe/<project-id>/doc-updater/patches", method: copy}
 name: cc-session-scribe/<project-id>/doc-updater
 model: claude-haiku-5-5
 tools:

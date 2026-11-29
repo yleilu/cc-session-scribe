@@ -15,6 +15,9 @@ SS_LOCKS_DIR="$SS_STATE_DIR/locks"
 SS_CONFIG="$SS_STATE_DIR/config"
 SS_LEDGER="$SS_STATE_DIR/ledger"
 
+# The state dir holds the manifest, the bundles and the log: only the user can read it.
+[ -d "$SS_STATE_DIR" ] || (umask 077 && mkdir -p "$SS_STATE_DIR") 2>/dev/null
+
 # --- Values that the specs fix ---
 SS_SESSION_BUDGET_USD=20           # overview -> Budgets and the ledger
 SS_MONTHLY_CAP_USD=150             # default of monthly-cap-usd in config
@@ -25,7 +28,9 @@ SS_THREAD_LIMIT=25                 # child threads of a session
 SS_UPLOAD_MAX="${SS_UPLOAD_MAX:-523239424}"        # 499 MiB, the largest upload
 SS_UPLOAD_EXPIRY_MIN=3600
 SS_UPLOAD_EXPIRY_MAX=7776000
-SS_DENY_BASE='.env* *.pem *.key credentials* id_rsa* *.p12'   # base deny list (globs)
+# WIP not final: docs/specs/scribe.md "Upload safety" base deny list, tracked in M3 — the spec lists only the first six patterns; the spec batch adds the rest
+SS_DENY_BASE='.env* *.pem *.key credentials* id_rsa* *.p12 .credentials* id_ed25519* id_ecdsa* id_dsa* .netrc .pgpass *.pfx'   # base deny list (globs)
+# WIP end: docs/specs/scribe.md "Upload safety" base deny list
 SS_ROSTER_MAX=20                   # helpers in a roster
 SS_HOOK_MAX_MS=100                 # the hook exits in less time
 
@@ -40,9 +45,17 @@ SS_HOOK_FILE_LOCK_WAIT="${SS_HOOK_FILE_LOCK_WAIT:-0.05}"
 SS_LIST_RETRIES="${SS_LIST_RETRIES:-2}"
 SS_LIST_RETRY_SLEEP="${SS_LIST_RETRY_SLEEP:-2}"
 SS_POLL_SECS="${SS_POLL_SECS:-5}"
+# A rotation that defers this many times for one session clears it with a WARN line.
+SS_ROTATE_MAX_TRIES="${SS_ROTATE_MAX_TRIES:-3}"
+# A download that fails this many times for one file is skipped with a WARN line.
+SS_DOWNLOAD_MAX_TRIES="${SS_DOWNLOAD_MAX_TRIES:-3}"
+# The wait for the project file lock of the lock file (scripts/apply). Provisional, not measured.
+SS_PROJECT_LOCK_WAIT="${SS_PROJECT_LOCK_WAIT:-600}"
 SS_DISPATCH_IDLE_SECS="${SS_DISPATCH_IDLE_SECS:-86400}"
 SS_OK_STOP_REASONS="${SS_OK_STOP_REASONS:-end_turn}"
-SS_EXPORT_ROOT="${SS_EXPORT_ROOT:-${TMPDIR:-/tmp}/cc-session-scribe-$(id -u)/export}"
+# The export root is under the state dir: it does not change with TMPDIR, and no other user can
+# create it first. ss_export_dir creates it with mode 0700.
+SS_EXPORT_ROOT="${SS_EXPORT_ROOT:-$SS_STATE_DIR/export}"
 # Step of a lock wait. A wait of N seconds makes N / SS_LOCK_STEP tries. Provisional, not measured.
 SS_LOCK_STEP=0.05
 
@@ -90,6 +103,12 @@ _ss_name_ok() {
   _ss_plain "$1" || return 1
   case "$1" in */*) return 1 ;; esac
   return 0
+}
+
+# _q <text>: the text in single quotes, each single quote inside as '\''.
+_q() {
+  local sq="'" bs='\'
+  printf "'%s'" "${1//$sq/$sq$bs$sq$sq}"
 }
 
 # --- Locks ---
@@ -274,13 +293,17 @@ ss_config_get() {
   fi
 }
 
-# --- Jobs file: TSV job, job-hash, skill-hash, state, session-id, last-cost ---
+# --- Jobs file: TSV job, job-hash, skill-hash, state, session-id, last-cost, rotate-pending,
+# rotate-fails, reset-month ---
+# rotate-pending is 1 after an apply or a credential rotation that did not end. rotate-fails counts
+# the deferred rotations of the session. reset-month is the month of the last monthly reset check.
 _ss_jobs_file() { printf '%s/%s/jobs\n' "$SS_STATE_DIR" "$1"; }
 
 _ss_jobs_col() {
   case "$1" in
     job-hash) echo 2 ;; skill-hash) echo 3 ;; state) echo 4 ;;
-    session-id) echo 5 ;; last-cost) echo 6 ;; *) return 1 ;;
+    session-id) echo 5 ;; last-cost) echo 6 ;; rotate-pending) echo 7 ;;
+    rotate-fails) echo 8 ;; reset-month) echo 9 ;; *) return 1 ;;
   esac
 }
 
@@ -328,7 +351,7 @@ ss_jobs_set() {
   SS_K="$job" SS_SETS="$sets" ss_tsv_update "$(_ss_jobs_file "$pid")" "file.jobs.$pid" "$wait" awk '
     BEGIN { FS = OFS = "\t"; key = ENVIRON["SS_K"]; n = split(ENVIRON["SS_SETS"], sets, "\n") }
     function apply(   i, p) {
-      for (i = NF + 1; i <= 6; i++) $i = ""
+      for (i = NF + 1; i <= 9; i++) $i = ""
       for (i = 1; i <= n; i++) {
         if (sets[i] == "") continue
         p = index(sets[i], "=")
@@ -394,7 +417,7 @@ ss_hash() {
 }
 
 # --- The other libs, when they exist ---
-for _ss_lib in lib-fm lib-job lib-cloud lib-collect lib-export lib-sync; do
+for _ss_lib in lib-fm lib-job lib-cloud lib-collect lib-rotate lib-export lib-sync; do
   # shellcheck disable=SC1090
   [ -f "$SS_LIB_DIR/$_ss_lib.sh" ] && . "$SS_LIB_DIR/$_ss_lib.sh"
 done

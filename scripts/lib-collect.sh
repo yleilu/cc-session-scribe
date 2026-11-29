@@ -7,17 +7,21 @@
 
 SS_FILES_BETA=managed-agents-2026-04-01
 
-# --- Manifest: TSV direction path size hash file-id copy-id resource-id session-id state ---
+# --- Manifest: TSV direction path size hash file-id copy-id resource-id session-id state mount ---
+# The state of an up line: attached, released or orphan (a resource of a failed send, with no
+# path). The state of a down line: "-" (written back), failed (one failed download) or skipped.
+# mount is the mount path of an up line below /mnt/session/uploads.
 ss_manifest() {
   printf '%s/%s/%s/manifest\n' "$SS_STATE_DIR" "$1" "$2"
 }
 
 # ss_manifest_add <project-id> <job> <dir> <path> <size> <hash> <file-id> <copy-id>
-#   <resource-id> <session-id> <state>: append one line. An empty field is "-".
+#   <resource-id> <session-id> <state> [<mount>]: append one line. An empty field is "-".
 ss_manifest_add() {
   local pid="$1" job="$2" line='' f
   shift 2
-  if [ "$#" != 9 ] || ! _ss_name_ok "$pid" || ! _ss_name_ok "$job"; then
+  [ "$#" != 9 ] || set -- "$@" -
+  if [ "$#" != 10 ] || ! _ss_name_ok "$pid" || ! _ss_name_ok "$job"; then
     ss_log - - manifest-add-refused reason=bad-argument
     return 1
   fi
@@ -44,12 +48,22 @@ ss_manifest_set_state() {
     END { exit !f }'
 }
 
-# _ss_attached <project-id> <job> <sid>: "<resource-id>\t<copy-id>" of each attached upload.
+# _ss_attached <project-id> <job> <sid>: "<resource-id>\t<copy-id>" of each attached or orphan
+# upload. Each one holds a slot of the session until a release.
 _ss_attached() {
   local m
   m=$(ss_manifest "$1" "$2")
   [ -f "$m" ] || return 0
-  SS_SID="$3" awk -F'\t' '$1 == "up" && ($8 "") == (ENVIRON["SS_SID"] "") && $9 == "attached" { print $7 "\t" $6 }' "$m"
+  SS_SID="$3" awk -F'\t' '$1 == "up" && ($8 "") == (ENVIRON["SS_SID"] "") && ($9 == "attached" || $9 == "orphan") { print $7 "\t" $6 }' "$m"
+}
+
+# ss_attached_mounts <project-id> <job> <sid>: the mount path of each attached upload of the
+# session, in manifest order. A resend after a failed turn lists them again (scribe intent 11).
+ss_attached_mounts() {
+  local m
+  m=$(ss_manifest "$1" "$2")
+  [ -f "$m" ] || return 0
+  SS_SID="$3" awk -F'\t' '$1 == "up" && ($8 "") == (ENVIRON["SS_SID"] "") && $9 == "attached" && $10 != "" && $10 != "-" { print $10 }' "$m"
 }
 
 # --- Write-back helpers ---
@@ -86,6 +100,22 @@ ss_wb_entry() {
   idx=$(printf '%s' "$2" | jq -er --arg f "$from" \
     '[to_entries[] | select((.value.from // "") == $f) | .key][0] // empty') || return 1
   printf '%s\t%s\n' "$idx" "$name"
+}
+
+# ss_wb_state_target <to-dir> [<name>]: exit 0 when a write-back to the dir would write into the
+# framework state: the state dir itself, a dir less than three levels below it (the project dir
+# and the job dir hold the manifest, the notice and the dispatch files), a path with a part that
+# the framework uses, or a file name that the framework uses. A dir that does not resolve counts.
+SS_STATE_RESERVED='manifest notice dispatch claude-lock.json jobs ledger log locks config export bundles'
+ss_wb_state_target() {
+  local to st
+  st=$(_ss_canon_any "$SS_STATE_DIR") || return 0
+  to=$(_ss_canon_any "$1") || return 0
+  case "$to/" in "$st"/*) ;; *) return 1 ;; esac
+  printf '%s\n' "${to#"$st"}" | SS_R="$SS_STATE_RESERVED" SS_N="${2:-}" awk -F/ '
+    BEGIN { n = split(ENVIRON["SS_R"], a, " "); for (i = 1; i <= n; i++) r[a[i]] = 1 }
+    { if (NF < 4) bad = 1; for (i = 2; i <= NF; i++) if ($i in r) bad = 1 }
+    END { nm = ENVIRON["SS_N"]; if (nm == "manifest" || nm == "notice" || nm == "dispatch") bad = 1; exit !bad }'
 }
 
 # ss_wb_copy <file> <to-dir> <name>: a temporary file in <to-dir>, then a rename.
@@ -201,17 +231,23 @@ ss_wb_git() {
 
 # --- Release (scribe -> Resource lifecycle) ---
 # ss_resource_delete <sid> <resource-id> <copy-id>: the resource delete. For an archived
-# session, which refuses it, the files delete of the session copy.
+# session, which refuses it, the files delete of the session copy. A resource or a copy that
+# the API reports as not found is gone already, so it counts as released.
 ss_resource_delete() {
   local out rc=0
   out=$(ss_ant beta:sessions:resources delete --session-id "$1" --resource-id "$2" --format json 2>&1) || rc=$?
   [ "$rc" = 0 ] && return 0
   case "$out" in
+    *not_found*) return 0 ;;
     *archived*) ;;
     *) return 1 ;;
   esac
   case "$3" in '' | -) return 1 ;; esac
-  ss_ant files delete --file-id "$3" --format json >/dev/null 2>&1
+  rc=0
+  out=$(ss_ant files delete --file-id "$3" --format json 2>&1) || rc=$?
+  [ "$rc" = 0 ] && return 0
+  case "$out" in *not_found*) return 0 ;; esac
+  return 1
 }
 
 # _ss_release <project-id> <job> <sid>: delete each attached upload of the session.
@@ -300,12 +336,35 @@ _ss_collect_list() {
   printf '%s\n' "$out"
 }
 
-# _ss_has_down <manifest> <path> <file-id> <size>
+# _ss_has_down <manifest> <path> <file-id> <size>: exit 0 when a down line of the output exists
+# that is not a failed download (a written or a skipped output).
 _ss_has_down() {
   [ -f "$1" ] || return 1
   SS_P="$2" SS_F="$3" SS_Z="$4" awk -F'\t' '
-    $1 == "down" && ($2 "") == (ENVIRON["SS_P"] "") && ($5 "") == (ENVIRON["SS_F"] "") && ($3 "") == (ENVIRON["SS_Z"] "") { f = 1; exit }
+    $1 == "down" && $9 != "failed" && ($2 "") == (ENVIRON["SS_P"] "") && ($5 "") == (ENVIRON["SS_F"] "") && ($3 "") == (ENVIRON["SS_Z"] "") { f = 1; exit }
     END { exit !f }' "$1"
+}
+
+# _ss_down_fails <manifest> <file-id>: the count of failed downloads of the output.
+_ss_down_fails() {
+  [ -f "$1" ] || { echo 0; return 0; }
+  SS_F="$2" awk -F'\t' '$1 == "down" && $9 == "failed" && ($5 "") == (ENVIRON["SS_F"] "") { n++ } END { print n + 0 }' "$1"
+}
+
+# _ss_download_failed <project-id> <job> <manifest> <filename> <size> <file-id> <sid>: record a
+# failed download. After SS_DOWNLOAD_MAX_TRIES failures the output is skipped: one WARN line and
+# one notice line, and the collect no longer counts it as an ant error. Exit 1 while it counts.
+_ss_download_failed() {
+  local n
+  n=$(($(_ss_down_fails "$3" "$6") + 1))
+  if [ "$n" -lt "$SS_DOWNLOAD_MAX_TRIES" ]; then
+    ss_wb_error "$1" "$2" "download of $4 ($6) failed"
+    ss_manifest_add "$1" "$2" down "$4" "$5" '' "$6" '' '' "$7" failed || true
+    return 1
+  fi
+  ss_manifest_add "$1" "$2" down "$4" "$5" '' "$6" '' '' "$7" skipped || return 1
+  ss_log "$1" "$2" WARN "download of $4 ($6) failed $n times, skipped"
+  ss_wb_error "$1" "$2" "download of $4 ($6) failed $n times and is skipped"
 }
 
 # _ss_write_back <file> <filename> <wb-json> <project-root> <project-id> <sync-roots>:
@@ -320,6 +379,10 @@ _ss_write_back() {
   to=$(printf '%s' "$e" | jq -r '.to // empty')
   [ -n "$to" ] || { echo "entry has no to"; return 1; }
   to=$(ss_wb_expand "$to" "$4" "$5")
+  if ss_wb_state_target "$to" "$name"; then
+    echo "the target $to/$name is in the framework state"
+    return 1
+  fi
   case "$method" in
     copy)
       ss_wb_copy "$1" "$to" "$name" || { echo "copy to $to failed"; return 1; }
@@ -379,9 +442,8 @@ ss_collect() {
       _ss_has_down "$m" "$fname" "$id" "$size" && continue
       dl="$tmpd/$id"
       if ! ss_ant files download --file-id "$id" --output "$dl" >/dev/null 2>&1; then
-        ss_wb_error "$pid" "$job" "download of $fname ($id) failed"
         rc=1
-        SS_COLLECT_ANT_ERR=1
+        _ss_download_failed "$pid" "$job" "$m" "$fname" "$size" "$id" "$sid" || SS_COLLECT_ANT_ERR=1
       elif ! reason=$(_ss_write_back "$dl" "$fname" "$wb" "$root" "$pid" "$roots"); then
         ss_wb_error "$pid" "$job" "write-back of $fname ($id) failed: $reason"
         rc=1
@@ -395,96 +457,5 @@ ss_collect() {
 
   freed=$(ss_release_turn "$pid" "$job" "$sid") || { rc=1; SS_COLLECT_ANT_ERR=1; }
   printf 'freed=%s\n' "${freed:-0}"
-  return "$rc"
-}
-
-# --- Rotation (dream -> Session lifecycle and rotation, step 3) ---
-# _ss_rotate_check <sid>: prints the reason when the wait can end. Prints nothing while the
-# old session can still change. Reasons: idle, terminated, error, gone (the API reports the
-# session as not found) and retrieve-failed (any other retrieve failure).
-_ss_rotate_check() {
-  local json status ev out=''
-  if ! json=$(ss_session_json "$1" 2>&1); then
-    case "$json" in
-      *not_found*) echo gone ;;
-      *) echo retrieve-failed ;;
-    esac
-    return 0
-  fi
-  status=$(ss_session_status "$json") || { echo retrieve-failed; return 0; }
-  if [ "$status" = terminated ] || printf '%s' "$json" | jq -e '.archived_at != null' >/dev/null 2>&1; then
-    echo terminated
-    return 0
-  fi
-  [ "$status" != running ] || return 0
-  ev=$(mktemp "${TMPDIR:-/tmp}/ss-events.XXXXXX") || return 0
-  if ss_events "$1" > "$ev"; then
-    if [ "$status" = idle ] && ss_all_processed "$ev"; then
-      out=idle
-    elif ss_last_turn_failed "$ev" "$status"; then
-      out=error
-    fi
-  fi
-  rm -f "$ev"
-  [ -z "$out" ] || echo "$out"
-}
-
-# ss_rotate <project-id> <job> <project-root> <old-sid>: the caller holds the sender lock.
-# Waits for the turn of the old session (up to SS_WAIT_BOUND_SECS), collects one time,
-# deletes each remaining resource, then clears session-id and last-cost.
-# Exit: 0 cleared. 2 deferred after an ant error (nothing cleared, log rotate-deferred, the
-# next send runs the rotation again). 3 cleared, but a write-back or manifest step had an
-# error (the notice holds it). A session that is not found counts as terminated and skips
-# collect and release. Any other retrieve failure ends the wait at once and defers.
-ss_rotate() {
-  local pid="$1" job="$2" root="$3" sid="$4" start reason waited rc=0 deferred=''
-  start=$(ss_now)
-  while :; do
-    reason=$(_ss_rotate_check "$sid")
-    [ -z "$reason" ] || break
-    if [ $(($(ss_now) - start)) -ge "$SS_WAIT_BOUND_SECS" ]; then
-      reason=bound
-      break
-    fi
-    sleep "$SS_POLL_SECS"
-  done
-  waited=$(($(ss_now) - start))
-  if [ "$reason" = retrieve-failed ]; then
-    ss_log "$pid" "$job" rotate-deferred "reason=retrieve-failed waited=$waited"
-    return 2
-  fi
-  if [ "$reason" = gone ]; then
-    reason=terminated
-    ss_log "$pid" "$job" rotate-session-gone "session=$sid"
-  else
-    ss_collect "$pid" "$job" "$root" "$sid" >/dev/null || rc=3
-    [ "${SS_COLLECT_ANT_ERR:-0}" = 0 ] || deferred=collect
-    ss_release_all "$pid" "$job" "$sid" >/dev/null || deferred="${deferred:-release}"
-  fi
-  if [ -z "$deferred" ] && ! ss_jobs_set "$pid" "$job" session-id= last-cost=; then
-    deferred=clear
-  fi
-  if [ -n "$deferred" ]; then
-    ss_log "$pid" "$job" rotate-deferred "reason=$deferred-failed waited=$waited"
-    return 2
-  fi
-  ss_log "$pid" "$job" rotate "waited=$waited reason=$reason"
-  if [ "$reason" = bound ]; then
-    ss_log "$pid" "$job" WARN 'outputs and cost written after the clear may be missed'
-  fi
-  return "$rc"
-}
-
-# ss_rotate_locked <project-id> <job> <project-root> <sid>: takes the sender lock (waits up to
-# SS_WAIT_BOUND_SECS), runs ss_rotate, drops the lock. Exit 1 when the lock is not held,
-# else the exit of ss_rotate (0, 2 or 3).
-ss_rotate_locked() {
-  local lock="send.$1.$2" rc=0
-  if ! ss_lock_take "$lock" "$SS_WAIT_BOUND_SECS"; then
-    ss_log "$1" "$2" rotate-skip reason=sender-lock
-    return 1
-  fi
-  ss_rotate "$@" || rc=$?
-  ss_lock_drop "$lock"
   return "$rc"
 }

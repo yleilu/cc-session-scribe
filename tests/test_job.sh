@@ -287,3 +287,14 @@ test_job_set_parses_each_lead_once() {
   assert_eq 3 "$(ss_job_set "$HOME/r" | wc -l | tr -d ' ')"
   assert_lines 3 "$HOME/parses"
 }
+
+# --- Job names (final fix wave item 18) ---
+
+test_job_name_with_bad_characters_skipped() {
+  load_lib
+  mk_job "$HOME/r" good
+  mk_job "$HOME/r" bad
+  _jo_sub "$HOME/r/.claude/agents/bad/agent.md" 'cc-session-scribe: bad' "cc-session-scribe: \"a b'c\""
+  assert_eq good "$(ss_job_set "$HOME/r" | cut -f1 | tr '\n' ' ' | sed 's/ $//')"
+  assert_contains "$(cat "$SS_LOG")" 'job-name-invalid'
+}

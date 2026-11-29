@@ -156,7 +156,7 @@ test_jobs_parallel_writes_keep_rows() {
   done
   wait
   assert_lines 20 "$SS_STATE_DIR/P/jobs"
-  assert_eq 0 "$(awk -F'\t' 'NF != 6' "$SS_STATE_DIR/P/jobs" | wc -l | tr -d ' ')" "rows with other than 6 fields"
+  assert_eq 0 "$(awk -F'\t' 'NF != 9' "$SS_STATE_DIR/P/jobs" | wc -l | tr -d ' ')" "rows with other than 9 fields"
   assert_eq s7 "$(ss_jobs_get P job7 | cut -f5)"
 }
 
@@ -167,13 +167,13 @@ test_jobs_empty_field_kept() {
   row=$(ss_jobs_get P j)
   assert_eq asked "$(printf '%s\n' "$row" | cut -f4)"
   assert_eq "" "$(printf '%s\n' "$row" | cut -f5)"
-  assert_eq 6 "$(printf '%s\n' "$row" | awk -F'\t' '{print NF}')"
+  assert_eq 9 "$(printf '%s\n' "$row" | awk -F'\t' '{print NF}')"
   # a later set of one column keeps the other columns, empty ones included
   ss_jobs_set P j last-cost=40
   row=$(ss_jobs_get P j)
   assert_eq asked "$(printf '%s\n' "$row" | cut -f4)"
   assert_eq 40 "$(printf '%s\n' "$row" | cut -f6)"
-  assert_eq 6 "$(printf '%s\n' "$row" | awk -F'\t' '{print NF}')"
+  assert_eq 9 "$(printf '%s\n' "$row" | awk -F'\t' '{print NF}')"
   # a value can be cleared
   ss_jobs_set P j state=
   assert_eq "" "$(ss_jobs_get P j | cut -f4)"
@@ -267,4 +267,62 @@ test_no_forbidden_forms_in_lib() {
   assert_eq "" "$hits"
   # positive: the probe lines carry the tag
   [ "$(grep -c 'ss-platform-probe' "$f")" -ge 3 ] || fail "probe lines lost their tag"
+}
+
+# --- The export root and the modes (final fix wave item 3) ---
+
+test_export_root_under_state_dir_mode_0700() {
+  local d
+  unset SS_EXPORT_ROOT
+  TMPDIR="$HOME/tmp-a"
+  mkdir -p "$TMPDIR"
+  load_lib
+  assert_eq "$SS_STATE_DIR/export" "$SS_EXPORT_ROOT"
+  d=$(ss_export_dir P j)
+  assert_eq "$(cd "$SS_STATE_DIR" && pwd -P)/export/P/j" "$d"
+  assert_eq drwx------ "$(ls -ld "$SS_STATE_DIR/export" | cut -c1-10)"
+  assert_eq drwx------ "$(ls -ld "$SS_STATE_DIR" | cut -c1-10)"
+  # the lock key does not change with TMPDIR
+  assert_eq ../export/P/j "$(ss_export_dir_rel P j)"
+  assert_eq ../export/P/j "$(TMPDIR="$HOME/tmp-b" ss_export_key P j)"
+}
+
+# --- Lock contention (final fix wave item 25) ---
+
+# _contend <name> <i>: take the lock, mark the critical part, count one, drop the lock. A second
+# holder at the same time finds the mark and records an overlap.
+_contend() {
+  ss_lock_take "$1" 20 || { echo "no-take $2" >> "$HOME/overlap"; return 0; }
+  mkdir "$HOME/inside" 2>/dev/null || echo "overlap $2" >> "$HOME/overlap"
+  n=$(cat "$HOME/count")
+  sleep 0.05
+  echo $((n + 1)) > "$HOME/count"
+  rmdir "$HOME/inside"
+  ss_lock_drop "$1"
+}
+
+test_lock_contention_many_takers() {
+  local i
+  load_lib
+  echo 0 > "$HOME/count"
+  : > "$HOME/overlap"
+  for i in 1 2 3 4 5 6 7 8; do _contend c "$i" & done
+  wait
+  assert_eq '' "$(cat "$HOME/overlap")"
+  assert_eq 8 "$(cat "$HOME/count")"
+  assert_no_file "$SS_LOCKS_DIR/c"
+}
+
+test_lock_contention_two_stale_takeovers() {
+  local i
+  load_lib
+  echo 0 > "$HOME/count"
+  : > "$HOME/overlap"
+  mkdir -p "$SS_LOCKS_DIR/s"
+  printf '%s Thu Jan  1 00:00:00 1970\n' "$(dead_pid)" > "$SS_LOCKS_DIR/s/pid"
+  for i in 1 2; do _contend s "$i" & done
+  wait
+  assert_eq '' "$(cat "$HOME/overlap")"
+  assert_eq 2 "$(cat "$HOME/count")"
+  assert_no_file "$SS_LOCKS_DIR/s.claim"
 }

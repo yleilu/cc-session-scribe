@@ -68,6 +68,12 @@ JD=$(printf '%s\n' "$line" | cut -f4)
 ss_lock_take "send.$PID.$S_JOB" "$SS_LOCK_WAIT" || skip sender-lock
 S_LOCK="send.$PID.$S_JOB"
 S_TMP=$(mktemp -d "${TMPDIR:-/tmp}/ss-send.XXXXXX") || skip tmp-failed
+# With no key, each cloud call fails. A schedule entry runs a login shell, so the usual cause is
+# an export that no login profile holds. The notice line reaches the user at the next Stop.
+if [ -z "${ANTHROPIC_API_KEY:-}" ]; then
+  ss_wb_error "$PID" "$S_JOB" "ANTHROPIC_API_KEY is empty for the send, so it sent nothing. Export the key in a file that a login shell reads: ~/.zprofile for zsh, ~/.bash_profile or ~/.profile for bash."
+  skip no-api-key
+fi
 KEYS=$(ss_fm_json "$JD/agent.md" 2>/dev/null) || skip lead-unreadable
 BUDGET=$(printf '%s' "$KEYS" | jq -r --arg d "$SS_SESSION_BUDGET_USD" '."session-budget-usd" // $d')
 BUDGET=$(ss_usd_to_cents "$BUDGET") || skip bad-session-budget
@@ -114,19 +120,22 @@ _dispatch_cleanup() {
 }
 
 # _monthly_reset: the first send of the month raises the budget of a session at its budget to
-# the current cost plus session-budget-usd. It runs before the collect, which can add the first
-# ledger row of the month (C11).
+# the current cost plus session-budget-usd. The reset-month column records the month of the
+# check, so a ledger row that a waiter wrote after midnight never skips the reset (C11). It runs
+# before the collect.
 _monthly_reset() {
-  local json cost
+  local json cost month
   [ -n "$SID" ] || return 0
-  ! ss_ledger_has "$(ss_month)" "$PID" "$S_JOB" || return 0
+  month=$(ss_month)
+  [ "$(ss_jobs_get "$PID" "$S_JOB" | cut -f9)" != "$month" ] || return 0
   json=$(ss_session_json "$SID" 2>/dev/null) || return 0
-  ss_at_budget "$json" || return 0
-  cost=$(ss_cost_cents "$json") || return 0
-  if ss_ant beta:sessions update --session-id "$SID" --format json \
-    --budget "{type: limit, max_list_cost: {amount: $(ss_cents_amount $((cost + BUDGET))), currency: USD}}" >/dev/null; then
+  if ss_at_budget "$json"; then
+    cost=$(ss_cost_cents "$json") || return 0
+    ss_ant beta:sessions update --session-id "$SID" --format json \
+      --budget "{type: limit, max_list_cost: {amount: $(ss_cents_amount $((cost + BUDGET))), currency: USD}}" >/dev/null || return 0
     ss_log "$PID" "$S_JOB" monthly-reset "session=$SID" "budget=$((cost + BUDGET))"
   fi
+  ss_jobs_set "$PID" "$S_JOB" "reset-month=$month" || ss_log "$PID" "$S_JOB" reset-month-write-failed
 }
 
 _dispatch_cleanup
@@ -180,10 +189,13 @@ cap=$(ss_usd_to_cents "$(ss_config_get monthly-cap-usd "$SS_MONTHLY_CAP_USD")") 
 [ "$(ss_ledger_sum "$month")" -lt "$cap" ] || skip monthly-cap
 
 # --- Step 6: the rotation ---
+# rotate-pending: an apply or a credential command could not end its rotation.
 if [ -n "$SID" ]; then
   rot=''
   if [ "$STATUS" = terminated ]; then
     rot=terminated
+  elif [ "$(printf '%s\n' "$row" | cut -f7)" = 1 ]; then
+    rot=pending
   else
     n=$(ss_child_threads "$SID") || skip threads-failed "session=$SID"
     [ "$n" -lt "$SS_THREAD_ROTATE_AT" ] || rot=threads
@@ -232,14 +244,26 @@ done 3< "$S_TMP/batch"
 
 # With no item, a scribe send goes out only as the resend of a failed turn. A dream always goes
 # out (C7). With items that do not fit (MORE=1), the waiter forks the next send.
+# _turn_failed: exit 0 when the last turn of the session failed. One events list.
+_turn_failed() {
+  [ -n "$SID" ] && ss_events "$SID" > "$S_TMP/events" 2>/dev/null \
+    && ss_last_turn_failed "$S_TMP/events" "$STATUS"
+}
+# After a failed turn, the message lists again each upload that is still attached: the lead may
+# not have copied it (scribe intent 11). Only a session with attached uploads costs the check.
+OLD_MOUNTS='' FAILED=''
 if [ "$N" = 0 ]; then
   why=no-change
   [ "$MORE" = 0 ] || why=no-slots
   [ "$S_CONT" = 0 ] || skip "$why"
   if [ "$S_PHASE" = scribe ]; then
-    [ -n "$SID" ] && ss_events "$SID" > "$S_TMP/events" 2>/dev/null \
-      && ss_last_turn_failed "$S_TMP/events" "$STATUS" || skip "$why" "attached=$att"
+    _turn_failed || skip "$why" "attached=$att"
+    FAILED=1
   fi
+fi
+if [ -n "$SID" ] && [ "$S_PHASE" = scribe ] && [ "$att" -gt 0 ]; then
+  [ -n "$FAILED" ] || ! _turn_failed || FAILED=1
+  [ -z "$FAILED" ] || OLD_MOUNTS=$(ss_attached_mounts "$PID" "$S_JOB" "$SID")
 fi
 
 if [ -z "$SID" ]; then
@@ -268,6 +292,13 @@ _delete_file() {
     || ss_log "$PID" "$S_JOB" file-delete-failed "file=${U_FID[$1]}"
 }
 
+# _orphan <i>: an orphan row for a resource of item i that the send could not track. The rotation
+# and the next release delete it. The row has no path, so no plan counts it as uploaded.
+_orphan() {
+  ss_manifest_add "$PID" "$S_JOB" up - "${U_LEN[$1]}" - "${U_FID[$1]:-}" "${U_COPY[$1]:-}" \
+    "${U_RID[$1]}" "$SID" orphan || ss_log "$PID" "$S_JOB" ERROR "orphan line of ${U_RID[$1]} failed"
+}
+
 # _fail <step>: delete each resource that this send attached and each workspace file, write no
 # manifest line, send no message, exit 0.
 _fail() {
@@ -275,8 +306,10 @@ _fail() {
   ss_log "$PID" "$S_JOB" send-failed "step=$1" "session=${SID:--}"
   while [ "$j" -lt "$N" ]; do
     if [ -n "${U_RID[$j]:-}" ] && [ "${U_RID[$j]}" != - ]; then
-      ss_resource_delete "$SID" "${U_RID[$j]}" "${U_COPY[$j]:-}" \
-        || ss_log "$PID" "$S_JOB" resource-delete-failed "resource=${U_RID[$j]}"
+      ss_resource_delete "$SID" "${U_RID[$j]}" "${U_COPY[$j]:-}" || {
+        ss_log "$PID" "$S_JOB" resource-delete-failed "resource=${U_RID[$j]}"
+        _orphan "$j"
+      }
     fi
     _delete_file "$j"
     j=$((j + 1))
@@ -285,6 +318,7 @@ _fail() {
 }
 
 # _upload <i>: the item to the Files API. A transcript part and a text file are redacted first.
+# A transcript and each *.jsonl take the line-local mode, each other text file the block mode.
 _upload() {
   local i=$1 src="${U_ABS[$1]}" out
   case "${U_KIND[$i]}" in
@@ -294,9 +328,12 @@ _upload() {
       if [ "${U_KIND[$i]}" = transcript ]; then
         # No producer stops early in a pipe: under pipefail, a tail that head cut off fails.
         tail -c +$((U_OFF[i] + 1)) "${U_ABS[$i]}" > "$S_TMP/u/$i/range" || return 1
-        head -c "${U_LEN[$i]}" "$S_TMP/u/$i/range" | ss_redact > "$src" || return 1
+        head -c "${U_LEN[$i]}" "$S_TMP/u/$i/range" | ss_redact lines > "$src" || return 1
       else
-        ss_redact < "${U_ABS[$i]}" > "$src" || return 1
+        case "${U_ABS[$i]}" in
+          *.jsonl) ss_redact lines < "${U_ABS[$i]}" > "$src" || return 1 ;;
+          *) ss_redact < "${U_ABS[$i]}" > "$src" || return 1 ;;
+        esac
       fi
       ;;
   esac
@@ -321,12 +358,33 @@ _create_body() {
 
 # _create: create the session, read the ID of each file resource by its mount path.
 _create() {
-  local out j=0 ids line miss=0
+  local out j=0 miss=0
   out=$(_create_body | ss_ant_body beta:sessions create --format json) || _fail create
   SID=$(printf '%s' "$out" | jq -er '.id // empty') || { SID=''; _fail create; }
-  ss_jobs_set "$PID" "$S_JOB" "session-id=$SID" last-cost= || ss_log "$PID" "$S_JOB" ERROR "write of session-id $SID failed"
   ss_log "$PID" "$S_JOB" session-create "session=$SID"
-  printf '%s' "$out" | jq -r '.resources[]? | select(.type == "file") | [.mount_path, .id, .file_id] | @tsv' > "$S_TMP/res"
+  # With no session-id row, the waiter adds no cost and the next send creates a second session.
+  # So a failed write fails the send: no message goes to the new session. It stays idle. The
+  # framework never archives a session (overview intent 27).
+  if ! ss_jobs_set "$PID" "$S_JOB" "session-id=$SID" last-cost= rotate-fails= rotate-pending= \
+    && ! ss_jobs_set "$PID" "$S_JOB" "session-id=$SID" last-cost= rotate-fails= rotate-pending=; then
+    ss_log "$PID" "$S_JOB" ERROR "write of session-id $SID failed"
+    _ids_from_create "$out"
+    _fail session-id
+  fi
+  _ids_from_create "$out"
+  j=0
+  while [ "$j" -lt "$N" ]; do
+    [ "${U_RID[$j]}" != - ] || miss=1
+    _delete_file "$j"
+    j=$((j + 1))
+  done
+  [ "$miss" = 0 ] || _fail create-resources
+}
+
+# _ids_from_create <create-json>: set U_RID and U_COPY of each item, by its mount path.
+_ids_from_create() {
+  local j=0 line
+  printf '%s' "$1" | jq -r '.resources[]? | select(.type == "file") | [.mount_path, .id, .file_id] | @tsv' > "$S_TMP/res"
   printf '%s\n' "${U_MOUNT[@]+"${U_MOUNT[@]}"}" | awk -F'\t' -v OFS='\t' -v pre=/mnt/session/uploads '
     NR == FNR { r[$1] = $2 OFS $3; next }
     $0 == "" { next }
@@ -334,12 +392,8 @@ _create() {
   while IFS= read -r line <&3; do
     U_RID[j]=$(printf '%s\n' "$line" | cut -f1)
     U_COPY[j]=$(printf '%s\n' "$line" | cut -f2)
-    [ "${U_RID[$j]}" != - ] || miss=1
     j=$((j + 1))
   done 3< "$S_TMP/ids"
-  j=0
-  while [ "$j" -lt "$N" ]; do _delete_file "$j"; j=$((j + 1)); done
-  [ "$miss" = 0 ] || _fail create-resources
 }
 
 # _attach: add each upload to the session, then delete its workspace file.
@@ -373,7 +427,8 @@ _message() {
   printf 'date: %s\ntime: %s\n' "$(ss_date)" "$(ss_hhmm)"
   # The checked-out branch of the project root. Empty when HEAD is detached or no repo exists.
   printf 'branch: %s\n' "$(git -C "$ROOT" symbolic-ref --quiet --short HEAD 2>/dev/null </dev/null || true)"
-  if [ "$N" = 0 ]; then printf 'uploads: []\n'; else printf 'uploads:\n'; fi
+  if [ "$N" = 0 ] && [ -z "$OLD_MOUNTS" ]; then printf 'uploads: []\n'; else printf 'uploads:\n'; fi
+  [ -z "$OLD_MOUNTS" ] || printf '%s\n' "$OLD_MOUNTS" | sed 's|^|  - /mnt/session/uploads|'
   while [ "$j" -lt "$N" ]; do
     printf '  - /mnt/session/uploads%s\n' "${U_MOUNT[$j]}"
     j=$((j + 1))
@@ -382,15 +437,25 @@ _message() {
   if [ "$S_PHASE" = dream ]; then echo 'Run the dream of this job.'
   elif [ "$N" -gt 0 ]; then echo 'New files are synced.'
   else echo 'No new files are synced.'; fi
+  [ -z "$OLD_MOUNTS" ] || echo 'The last turn failed. The uploads of that turn are listed again.'
+
 }
 ev=$(_message | jq -Rsc '{type: "user.message", content: [{type: "text", text: .}]}') || _fail message
 ss_ant beta:sessions:events send --session-id "$SID" --event "$ev" --format json >/dev/null || _fail message
 
 # --- Step 11: the manifest ---
+# A line that does not write after one retry becomes an orphan row, so that a rotation still
+# deletes its resource.
+_manifest_up() {
+  ss_manifest_add "$PID" "$S_JOB" up "${U_PATH[$1]}" "${U_LEN[$1]}" "${U_HASH[$1]}" "${U_FID[$1]}" \
+    "${U_COPY[$1]}" "${U_RID[$1]}" "$SID" attached "${U_MOUNT[$1]}"
+}
 i=0
 while [ "$i" -lt "$N" ]; do
-  ss_manifest_add "$PID" "$S_JOB" up "${U_PATH[$i]}" "${U_LEN[$i]}" "${U_HASH[$i]}" "${U_FID[$i]}" \
-    "${U_COPY[$i]}" "${U_RID[$i]}" "$SID" attached || ss_log "$PID" "$S_JOB" ERROR "manifest line of ${U_PATH[$i]} failed"
+  _manifest_up "$i" || _manifest_up "$i" || {
+    ss_log "$PID" "$S_JOB" ERROR "manifest line of ${U_PATH[$i]} failed"
+    _orphan "$i"
+  }
   i=$((i + 1))
 done
 

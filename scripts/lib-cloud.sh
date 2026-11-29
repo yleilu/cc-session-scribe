@@ -34,9 +34,10 @@ _ss_canon_mk() {
   mkdir -p "$1" && (cd "$1" && pwd -P)
 }
 
-# ss_export_dir <project-id> <job>: one fixed dir for each job pair.
+# ss_export_dir <project-id> <job>: one fixed dir for each job pair. The export root gets mode 0700.
 ss_export_dir() {
   local root
+  [ -d "$SS_EXPORT_ROOT" ] || (umask 077 && mkdir -p "$SS_EXPORT_ROOT") || return 1
   root=$(_ss_canon_mk "$SS_EXPORT_ROOT") || return 1
   _ss_canon_mk "$root/$1/$2"
 }
@@ -238,7 +239,7 @@ ss_cred_state() {
     return 0
   fi
   rows=$(ss_ant_list beta:vaults:credentials list --vault-id "$vault") || return 1
-  creds=$(printf '%s\n' "$rows" | jq -r '.display_name // empty') || return 1
+  creds=$(printf '%s\n' "$rows" | jq -r 'select(type == "object" and .archived_at == null) | .display_name // empty') || return 1
   while IFS= read -r name; do
     printf '%s\n' "$creds" | grep -Fxq -- "$name" || {
       echo needs-credential
