@@ -1,0 +1,170 @@
+# Tests of the recovery after a lost lock file (ss_recover in scripts/apply) and its fallback.
+
+SVC=('services:' '  - name: linear' '    credential: "env:LINEAR_API_KEY"' '    hosts: [api.linear.app]')
+
+apply_cmd() { "$REPO/scripts/apply" "$@"; }
+
+# setup_lost: setup_apply, then the lock file of the project is gone.
+setup_lost() {
+  setup_apply
+  rm -f "$(ss_lockfile "$PID")"
+}
+
+empty_lists() {
+  : > "$HOME/empty.jsonl"
+  local k
+  for k in beta:agents.list beta:environments.list beta:memory-stores.list beta:vaults.list; do
+    stub_ant_default "$k" "$HOME/empty.jsonl"
+  done
+}
+
+test_recovery_finds_pieces_by_name() {
+  setup_lost
+  stub_lists_with_names "$PID" j
+  local out ed
+  out=$(apply_cmd j)
+  assert_contains "$out" 'recovered agent agent_01TEST1'
+  assert_contains "$out" 'recovered agent agent_01TEST2'
+  assert_contains "$out" 'recovered environment env_01TEST1'
+  assert_contains "$out" 'recovered memory_store memstore_01TEST1'
+  assert_not_contains "$out" 'new agent'
+  assert_no_file "$(ss_lockfile "$PID")"
+  ed=$(ss_export_dir "$PID" j)
+  assert_contains "$(stub_ant_argv apply 1)" "\"--lock-file\",\"$ed/claude-lock.json\""
+  assert_eq agent_01TEST1 "$(jq -r '.resources["src/agent.md"].id' "$ed/claude-lock.json")"
+  assert_eq agent_01TEST2 "$(jq -r '.resources["src/scribe/agent.md"].id' "$ed/claude-lock.json")"
+}
+
+test_recovery_none_found() {
+  setup_lost
+  empty_lists
+  local out
+  out=$(apply_cmd j)
+  assert_contains "$out" 'new agent'
+  assert_contains "$out" 'new environment'
+  assert_contains "$out" 'new memory_store'
+  assert_not_contains "$out" 'recovered'
+  assert_eq 0 "$(jq '.resources | length' "$(ss_export_dir "$PID" j)/claude-lock.json")"
+}
+
+test_recovery_skips_archived_and_other_names() {
+  setup_lost
+  empty_lists
+  {
+    jq -nc --arg n "cc-session-scribe/$PID/j" '{id: "agent_01TEST7", name: $n, version: 1, archived_at: "2026-11-01T00:00:00Z"}'
+    jq -nc --arg n "cc-session-scribe/$PID/jj" '{id: "agent_01TEST8", name: $n, version: 1, archived_at: null}'
+  } | stub_ant_default beta:agents.list -
+  local out
+  out=$(apply_cmd j)
+  assert_not_contains "$out" 'recovered agent'
+  assert_contains "$out" 'new agent'
+}
+
+test_recovery_list_failure_stops() {
+  setup_lost
+  stub_lists_with_names "$PID" j
+  stub_ant_reply beta:environments.list - 1 <<< 'boom'
+  assert_exit 1 apply_cmd j
+  assert_eq 0 "$(stub_ant_count apply)"
+}
+
+test_recovery_moves_lock_after_yes() {
+  setup_lost
+  stub_lists_with_names "$PID" j
+  apply_cmd j --yes > /dev/null
+  local lock ed k abs
+  lock=$(ss_lockfile "$PID")
+  assert_file "$lock"
+  assert_contains "$(cat "$lock")" 'memstore_01TEST1'
+  ed=$(ss_export_dir "$PID" j)
+  [ "$(jq '.resources | length' "$lock")" -ge 4 ] || fail "few keys: $(cat "$lock")"
+  while IFS= read -r k; do
+    abs=$(cd "$(dirname "$lock")" && cd "$(dirname "$k")" && pwd -P)/$(basename "$k")
+    assert_file "$abs"
+    assert_contains "$abs" "$ed/"
+  done < <(jq -r '.resources | keys[]' "$lock")
+  assert_contains "$(stub_ant_argv apply 2)" '"--yes"'
+  assert_contains "$(stub_ant_argv apply 2)" "\"--lock-file\",\"$lock\""
+  assert_eq '' "$(ls -A "$(dirname "$lock")" | grep -v -e '^claude-lock.json$' -e '^jobs$' || true)"
+}
+
+test_recovery_vault_by_display_name() {
+  setup_lost
+  mk_job_files "$JD" "${SVC[@]}"
+  git -C "$HOME/r" add .claude
+  git -C "$HOME/r" commit -q -m svc
+  stub_lists_with_names "$PID" j
+  local out
+  out=$(apply_cmd j)
+  assert_contains "$out" 'recovered vault vlt_01TEST1'
+}
+
+test_recovery_vault_needs_metadata() {
+  setup_lost
+  mk_job_files "$JD" "${SVC[@]}"
+  git -C "$HOME/r" add .claude
+  git -C "$HOME/r" commit -q -m svc
+  stub_lists_with_names "$PID" j
+  jq -nc --arg n "cc-session-scribe/$PID/j" '{id: "vlt_01TEST1", display_name: $n, metadata: {}, archived_at: null}' |
+    stub_ant_default beta:vaults.list -
+  local out
+  out=$(apply_cmd j)
+  assert_contains "$out" 'new vault'
+}
+
+test_recovery_no_fallback_when_unchanged() {
+  setup_lost
+  stub_lists_with_names "$PID" j
+  stub_ant_reply apply "$(fixture apply-dry-run-unchanged.txt)"
+  local out
+  out=$(apply_cmd j)
+  assert_not_contains "$out" 'recovery fallback'
+  assert_eq 1 "$(stub_ant_count apply)"
+}
+
+test_recovery_fallback_store_only() {
+  setup_lost
+  stub_lists_with_names "$PID" j
+  stub_ant_reply apply "$(fixture apply-dry-run-new.txt)"
+  local out
+  out=$(apply_cmd j)
+  assert_contains "$out" 'recovery fallback: only the memory store is kept'
+  assert_eq 2 "$(stub_ant_count apply)"
+  assert_contains "$(stub_ant_argv apply 1)" 'memory_store.yaml'
+  assert_not_contains "$(stub_ant_argv apply 2)" 'memory_store.yaml'
+  assert_contains "$(stub_ant_argv apply 2)" '"--dry-run"'
+  assert_eq 0 "$(jq '.resources | length' "$(ss_export_dir "$PID" j)/claude-lock.json")"
+}
+
+test_recovery_fallback_after_yes() {
+  setup_lost
+  stub_lists_with_names "$PID" j
+  stub_ant_reply apply "$(fixture apply-dry-run-new.txt)"
+  apply_cmd j --yes > /dev/null
+  assert_eq 2 "$(stub_ant_count apply)"
+  assert_contains "$(stub_ant_argv apply 2)" '"--yes"'
+  assert_not_contains "$(stub_ant_argv apply 2)" 'memory_store.yaml'
+  assert_eq 0 "$(jq '.resources | length' "$(ss_lockfile "$PID")")"
+}
+
+# After a fallback, the lock file holds agents of the job and no memory store. A later apply
+# must not create a second store.
+test_fallback_lock_leaves_store_out() {
+  setup_apply
+  local lock k
+  lock=$(ss_lockfile "$PID")
+  k="$(ss_export_dir_rel "$PID" j)/src/memory_store.yaml"
+  jq --arg k "$k" 'del(.resources[$k])' "$lock" > "$lock.new" && mv "$lock.new" "$lock"
+  apply_cmd j --yes > /dev/null
+  assert_not_contains "$(stub_ant_argv apply 1)" 'memory_store.yaml'
+  assert_contains "$(stub_ant_argv apply 1)" '"src/agent.md"'
+}
+
+test_new_job_names_store() {
+  setup_apply
+  local lock
+  lock=$(ss_lockfile "$PID")
+  jq '.resources = {}' "$lock" > "$lock.new" && mv "$lock.new" "$lock"
+  apply_cmd j --yes > /dev/null
+  assert_contains "$(stub_ant_argv apply 1)" '"src/memory_store.yaml"'
+}

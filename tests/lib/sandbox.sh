@@ -196,3 +196,69 @@ mk_bundle_repo() {
   rm -f "$HOME/b.bundle"
   git -C "$HOME/src" bundle create -q "$HOME/b.bundle" scribe/insight-observer
 }
+
+# mk_lockfile_for <project-id> <job> <version> <vault-id|->: the lock file of the project in
+# the form of lock-spike.json, with the keys of ss_export_dir_rel. Each agent gets <version>.
+# With "-", the file has no src/vault.yaml entry.
+mk_lockfile_for() {
+  local rel
+  rel=$(ss_export_dir_rel "$1" "$2")
+  mkdir -p "$SS_STATE_DIR/$1"
+  sed "s#<EXPORT>#$rel#g" "$(fixture lock-spike.json)" |
+    jq --arg v "$3" --arg vault "$4" --arg k "$rel/src/vault.yaml" '
+      .resources |= with_entries(if .value.kind == "agent" then .value.version = $v else . end)
+      | if $vault == "-" then del(.resources[$k]) else .resources[$k].id = $vault end' \
+    > "$(ss_lockfile "$1")"
+}
+
+# stub_lock_bump <project-id> <job> <version>: after each successful "ant apply --yes", the
+# lock file of the project gets <version> for each agent of the job pair. A wrapper first on
+# PATH calls the stub ant, then rewrites the file.
+stub_lock_bump() {
+  local rel lock w="$HOME/.stub/bin/ant"
+  rel=$(ss_export_dir_rel "$1" "$2")
+  lock=$(ss_lockfile "$1")
+  mkdir -p "$HOME/.stub/bin"
+  {
+    echo '#!/usr/bin/env bash'
+    printf 'rc=0; %q "$@" || rc=$?\n' "$REPO/tests/stub/ant"
+    echo 'case " $* " in *" --yes "*)'
+    printf '  [ "$rc" = 0 ] && [ "$1" = apply ] && jq --arg p %q --arg v %q ' "$rel/" "$3"
+    echo "'.resources |= with_entries(if (.key | startswith(\$p)) and .value.kind == \"agent\" then .value.version = \$v else . end)' \\"
+    printf '    %q > %q && mv %q %q ;;\n' "$lock" "$lock.new" "$lock.new" "$lock"
+    echo 'esac'
+    echo 'exit "$rc"'
+  } > "$w"
+  chmod +x "$w"
+  PATH="$HOME/.stub/bin:$PATH"
+  export PATH
+}
+
+# stub_lists_with_names <project-id> <job>: the agents, environments, memory stores and vaults
+# lists hold the pieces of the job pair, with its names and metadata. The lead is
+# agent_01TEST1, the helper scribe agent_01TEST2, then env_01TEST1, memstore_01TEST1, vlt_01TEST1.
+stub_lists_with_names() {
+  local n="cc-session-scribe/$1/$2" m
+  m=$(jq -nc --arg p "$1" --arg j "$2" '{project: $p, job: $j}')
+  jq -nc --arg n "$n" --argjson m "$m" '
+    {id: "agent_01TEST1", type: "agent", name: $n, version: 1, metadata: $m, archived_at: null},
+    {id: "agent_01TEST2", type: "agent", name: ($n + "/scribe"), version: 1, metadata: ($m + {helper: "scribe"}), archived_at: null}' |
+    stub_ant_default beta:agents.list -
+  jq -nc --arg n "$n" --argjson m "$m" '{id: "env_01TEST1", type: "environment", name: $n, metadata: $m, archived_at: null}' |
+    stub_ant_default beta:environments.list -
+  jq -nc --arg n "$n" --argjson m "$m" '{id: "memstore_01TEST1", type: "memory_store", name: $n, metadata: $m, archived_at: null}' |
+    stub_ant_default beta:memory-stores.list -
+  jq -nc --arg n "$n" --argjson m "$m" '{id: "vlt_01TEST1", type: "vault", display_name: $n, metadata: $m, archived_at: null}' |
+    stub_ant_default beta:vaults.list -
+}
+
+# setup_apply: setup_export, the cron backend, the lock file of j at version 1 with no vault,
+# the apply reply apply-yes.txt, and the cwd $HOME/r.
+setup_apply() {
+  setup_export
+  SS_SCHED_BACKEND=cron
+  export SS_SCHED_BACKEND
+  mk_lockfile_for "$PID" j 1 -
+  stub_ant_default apply "$(fixture apply-yes.txt)"
+  cd "$HOME/r"
+}
