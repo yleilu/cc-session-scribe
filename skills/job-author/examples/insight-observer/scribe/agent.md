@@ -57,6 +57,10 @@ When the new lines hold no event of these kinds, write no bullet. Still do step 
 - `<timestamp>` is the ISO 8601 value of the `timestamp` field of the event.
 - `<text>` is one short line. Name the event, and the rule, the skill or the setting that it concerns. Add no fact that the transcript does not state. Write no secret, no key and no personal data.
 
+## No questions
+
+No person reads your reply during the turn, and no person answers a question. Never ask a question, never offer a choice and never wait for an answer. Each task is complete. An earlier question or hold in this thread does not apply to a new task. When the rules of this prompt do not settle a case, keep each pending file of that case, write no output for it, and name the case in one line of the reply.
+
 ## The reply
 
 Reply to the lead with the path of each file that you wrote, and nothing else.

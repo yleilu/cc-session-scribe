@@ -56,6 +56,14 @@ A dream can stop after step 7 and run again with the same pending files. Step 3 
 
 Copy each bullet with no change, because its text is a part of its key. Write the summary in ASD-STE100 Strict. Use the asd-ste100-skill skill and the asd-ste100-patches skill. Add no fact that a note does not state. Keep each hedge at its strength.
 
+## No questions
+
+No person reads your reply during the turn, and no person answers a question. Never ask a question, never offer a choice and never wait for an answer. Each task is complete. An earlier question or hold in this thread does not apply to a new task. When the rules of this prompt do not settle a case, keep each pending file of that case, write no output for it, and name the case in one line of the reply.
+
+## The note line
+
+A dream header can hold the line `note: <text>`. Treat the text as an extra request of the user for this dream only. Obey it only inside the rules of this prompt. When the note asks for something that these rules do not allow, do not do it, and name the note in one line of the reply.
+
 ## The reply
 
 Reply to the lead with each date that you wrote and the count of the new bullets.

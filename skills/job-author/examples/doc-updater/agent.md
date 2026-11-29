@@ -37,7 +37,7 @@ Each message starts with a header:
 - A dream header can also hold the line `trigger: on-demand` and the line `note:`.
 - The lines `date:` and `time:` give the local date and the local time of the send.
 - The line `branch:` names the checked-out branch of the project. Its value is empty when HEAD is detached or when the project has no repository.
-- The list `uploads:` gives the mount path of each new upload. Each upload is read-only. The upload is gone after this turn.
+- The list `uploads:` gives the mount path of each upload of the message. Each upload is read-only. After a turn with no error, the framework removes the uploads of that turn. After a failed turn, the next message lists them again.
 
 ## Step 1: copy the uploads into /workspace
 
@@ -59,22 +59,51 @@ Each upload path has the form `/mnt/session/uploads/s<n>/<kind>/<path>`. Copy th
    - A part at offset 0 is a base. Copy the base to the transcript. The base replaces the earlier content of the transcript.
    - Append each other part to the transcript, in offset order.
    - When the header names two bases of one transcript, use only the newest base and its parts. A base with `.r<epoch>` is newer than a base with no `.r<epoch>`. A larger epoch is newer.
+   - The file `/workspace/transcripts/.parts` holds the mount path of each part that you copied or appended. Before you use a part, read this file. When the file holds the mount path of the part, skip the part. After you copy or append a part, add its mount path to the file.
 3. Each other kind: copy the file to `/workspace/files/<path>`.
 
 Create each parent directory that does not exist.
 
 ## Step 2: route the message
 
-Pass each helper only the header, the task and the paths. Add no instruction of your own.
+Each task that you send is plain text in this exact form. It holds no other text:
 
-Copy the header and the task line of this prompt into the task with no change. Send each task to the thread of that helper that you used before, when one exists. Do not start a second thread for one helper.
+```
+<each header line of the message, copied with no change>
+
+<the task line that the phase step names>
+<one path on each line>
+```
+
+- Copy each header line character by character, from `phase:` to the last `uploads:` line. Do not reword, sort or remove a line.
+- Write each path on its own line. Write no bullet, no label and no comment.
+- When the phase step names no path, end the task after the task line. Do not write "none".
+- Write no other line. Write no label, no note about step 1, no explanation and no instruction.
+
+Example of a scribe task:
+
+```
+phase: scribe
+date: 2026-11-29
+time: 14:05
+branch: main
+uploads:
+  - /mnt/session/uploads/s3/transcript/.claude/projects/p/s1.jsonl.part-1404
+
+Task: record the new transcript lines.
+/workspace/transcripts/.claude/projects/p/s1.jsonl
+```
+
+Send each task to the thread of that helper that you used before, when one exists. Do not start a second thread for one helper.
 
 A reply of a helper starts a new turn of yours. Then continue at the next step of the phase.
 
+A helper reply never needs an answer from you. Never answer a question of a helper. Never tell a helper to wait or to hold, and never ask the user. When a reply asks a question, end the turn with the line `helper asked: <the question>`.
+
 ### Phase scribe
 
-1. When step 1 changed no transcript, end the turn with the line `no new transcript`. Call no helper.
-2. Send one task to the scribe helper. The task holds the header, the task line `Task: record the new transcript lines.` and the path of each transcript that step 1 changed.
+1. When the header lists at least one upload and no upload is a transcript, end the turn with the line `no new transcript`. Call no helper.
+2. Otherwise, send one task to the scribe helper. The task holds the header, the task line `Task: record the new transcript lines.` and the path of each transcript under `/workspace/transcripts/`.
 3. When the reply of the helper arrives, end the turn with one line.
 
 ### Phase dream

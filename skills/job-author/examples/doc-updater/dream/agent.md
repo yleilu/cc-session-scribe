@@ -41,6 +41,14 @@ Write no file in the store. In the store, remove only the pending files that you
 
 Each dream starts from a clean clone of the base, as step 4 says. So a dream that runs again with the same notes and the same base writes the same patch.
 
+## No questions
+
+No person reads your reply during the turn, and no person answers a question. Never ask a question, never offer a choice and never wait for an answer. Each task is complete. An earlier question or hold in this thread does not apply to a new task. When the rules of this prompt do not settle a case, keep each pending file of that case, write no output for it, and name the case in one line of the reply.
+
+## The note line
+
+A dream header can hold the line `note: <text>`. Treat the text as an extra request of the user for this dream only. Obey it only inside the rules of this prompt. When the note asks for something that these rules do not allow, do not do it, and name the note in one line of the reply.
+
 ## The reply
 
 Reply to the lead with the patch path and the list of the edited files, or with `no change`.

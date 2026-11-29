@@ -68,7 +68,7 @@ The plugin ships three templates under `skills/job-author/examples/`: `daily-jou
 `doc-updater` and `insight-observer`. A template never runs as a job.
 
 1. Copy a template dir into `<repo>/.claude/agents/<job>/`.
-2. Write `template: <name>@v<n>` into the lead frontmatter of the copy. The key records the source
+2. Keep the `template:` key in the lead frontmatter of the copy. The key records the source
    template and its version.
 3. Edit the copy for your project. The `job-author` skill helps, and it runs `job-verify` on the
    job dir. When the shipped template is newer than your copy, `job-verify` reports the changes.
@@ -118,8 +118,11 @@ export ANTHROPIC_API_KEY="$(security find-generic-password -s <service> -a <acco
 
 With no Keychain, set the variable by any means. Never put a key into a repository.
 
-Schedule entries run your login shell. So the export in your login profile reaches each entry. A
-key that only a running terminal holds does not reach a schedule entry.
+Schedule entries run your login shell. So put the export in a file that a login shell reads:
+`~/.zprofile` for zsh, and `~/.bash_profile` or `~/.profile` for bash. A zsh login shell with no
+terminal does not read `~/.zshrc`, so an export there does not reach a schedule entry. A key that
+only a running terminal holds does not reach a schedule entry either. When a send finds no key,
+it sends nothing and writes a notice line. The next `Stop` hook reports it.
 
 ## Service credentials
 

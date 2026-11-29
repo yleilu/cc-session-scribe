@@ -30,3 +30,24 @@ test_readme_rulings() {
   grep -Fq 'git repository' "$README" || fail 'no git repository assumption'
   grep -Fq 'notice' "$README" || fail 'no write-back notice sentence'
 }
+
+# --- README and manifest wording (final fix wave items 21, 26, 27) ---
+
+test_readme_template_key_and_login_profile() {
+  grep -Fq 'Keep the `template:` key' "$README" || fail 'README does not say to keep the template key'
+  if grep -Fq 'Write `template:' "$README"; then fail 'README says to write the template key'; fi
+  grep -Fq '`~/.zprofile` for zsh' "$README" || fail 'README does not name ~/.zprofile'
+  grep -Fq '`~/.bash_profile` or `~/.profile` for bash' "$README" || fail 'README does not name the bash profiles'
+}
+
+test_manifests_say_jobs() {
+  local f
+  for f in "$REPO/.claude-plugin/plugin.json" "$REPO/.claude-plugin/marketplace.json"; do
+    if grep -Fq 'job-agents' "$f"; then fail "$f says job-agents"; fi
+    grep -Fq 'user-authored jobs' "$f" || fail "$f does not say jobs"
+  done
+}
+
+test_gitignore_holds_superpowers() {
+  grep -Fxq '.superpowers/' "$REPO/.gitignore" || fail '.gitignore does not hold .superpowers/'
+}

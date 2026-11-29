@@ -25,3 +25,7 @@
 
 # Plans and other throwaway working docs. Git does not track them.
 docs/scratch/
+
+# Agent work records of the maintainer (briefs, reports, review diffs). They can name local
+# credential stores. Git does not track them.
+.superpowers/

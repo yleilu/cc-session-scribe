@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
 # tests/vm/e2e.sh: the paid VM end-to-end checks E1 to E21 of Task 25.
-# Run it on the VM, with a test HOME, and the key in the environment of this one command only:
-#   <key pipe> | ssh <vm> '~/spike/k.sh env HOME=$HOME/vmtest/home bash ~/cc-session-scribe-dev/tests/vm/e2e.sh <step>...'
+# Run it on the VM, with a test HOME, and the key in the environment of this one command only.
+# The key comes on stdin, never in argv:
+#   <key pipe> | ssh <vm> 'IFS= read -r ANTHROPIC_API_KEY && export ANTHROPIC_API_KEY \
+#     ANTHROPIC_WORKSPACE_ID=<workspace> && env HOME=$HOME/vmtest/home bash ~/cc-session-scribe-dev/tests/vm/e2e.sh <step>...'
 # A step is specs, e1 to e21, fixtures or cleanup. Each check step prints "PASS E<n>",
 # "FAIL E<n> <reason>", "PARTLY E<n> <reason>" or "SKIP E<n> spend-guard". The details of a step
 # go to $E2E/E<n>.txt, and each result line also goes to $E2E/results.

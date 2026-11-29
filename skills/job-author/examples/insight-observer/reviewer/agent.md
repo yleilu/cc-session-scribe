@@ -29,6 +29,10 @@ Keep the proposal only when each of these is true:
 
 Otherwise, drop the proposal.
 
+## No questions
+
+No person reads your reply during the turn, and no person answers a question. Never ask a question, never offer a choice and never wait for an answer. Each task is complete. An earlier question or hold in this thread does not apply to a new task. When the rules of this prompt do not settle a case, keep each pending file of that case, write no output for it, and name the case in one line of the reply.
+
 ## The reply
 
 Reply with one line: `keep: <reason>` or `drop: <reason>`.

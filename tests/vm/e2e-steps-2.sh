@@ -54,27 +54,29 @@ e14() {
   if [ -z "$bad" ]; then result "PASS $STEP"; else result "PARTLY $STEP$bad"; fi
 }
 
-# E16: fixtures intent 11. Each line of each task is a header line, a path or a lead prompt line.
+# E16: fixtures intent 11. Each line of each task is a header line, a task line of the lead
+# prompt, or a path. For insight-observer, a line of a helper reply also counts: that lead passes a
+# reply on with no change. A line that the lead copies from other prompt text does not count.
 e16() {
-  local s lead bad='' line tl n=0
-  for s in "$(st dj_sid1)|$DJ/.claude/agents/$DJJ/agent.md" "$(st du_sid)|$DU/.claude/agents/$DUJ/agent.md" \
-    "$(st io_sid)|$REPO/skills/job-author/examples/insight-observer/agent.md"; do
+  local s lead bad='' line tl n=0 io
+  for s in "$(st dj_sid1)|$DJ/.claude/agents/$DJJ/agent.md|0" "$(st du_sid)|$DU/.claude/agents/$DUJ/agent.md|0" \
+    "$(st io_sid)|$REPO/skills/job-author/examples/insight-observer/agent.md|1"; do
+    io=${s##*|} s=${s%|*}
     lead=${s#*|}
     [ -f "$lead" ] || lead="$REPO/skills/job-author/examples/$(basename "$(dirname "$lead")")/agent.md"
-    # The allowed text: the lead prompt, each message of the framework (the header and its task
-    # line), and each helper reply (insight-observer passes a reply on with no change).
-    { cat "$lead"
-      ev_of "${s%%|*}" | jq -r 'select(.type == "user.message" or .type == "agent.thread_message_received") | [.content[]?.text // empty] | join("")'
-    } > "$E2E/e16.allowed"
-    lead="$E2E/e16.allowed"
+    # The task lines of the lead prompt, then (insight-observer only) each line of each helper reply.
+    { grep -o 'Task: [^`]*' "$lead"
+      [ "$io" = 0 ] || ev_of "${s%%|*}" | jq -r 'select(.type == "agent.thread_message_received") | [.content[]?.text // empty] | join("")'
+    } | sed 's/^[[:space:]]*//; s/[[:space:]]*$//' > "$E2E/e16.allowed"
     while IFS= read -r line; do
       [ "$line" != '<<END>>' ] || { n=$((n + 1)); continue; }
       tl=$(printf '%s' "$line" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')
       [ -n "$tl" ] || continue
       [[ $tl =~ ^(phase|trigger|note|date|time|branch|uploads):  ]] && continue
       [[ $tl =~ ^(phase|trigger|note|date|time|branch|uploads):$ ]] && continue
-      [[ $tl =~ ^(-[[:space:]]+)?\`?/[^[:space:]]+\`?$ ]] && continue
-      grep -Fq -- "$tl" "$lead" && continue
+      [[ $tl =~ ^-[[:space:]]+/mnt/session/uploads/[^[:space:]]+$ ]] && continue
+      [[ $tl =~ ^/(workspace|mnt/memory|mnt/session/uploads)/[^[:space:]]+$ ]] && continue
+      grep -Fxq -- "$tl" "$E2E/e16.allowed" && continue
       bad="$bad|$tl"
       say "outside: $tl"
     done <<< "$(task_texts "${s%%|*}")"
@@ -324,8 +326,10 @@ cleanup() {
     done
   done
   say "cron entries left: $(crontab -l 2>/dev/null | grep -c cc-session-scribe)"
+  # The prefix of the cloud pieces of each test project: the test HOME holds each project.
+  pre="cc-session-scribe/$(ss_encode "$(cd "$HOME" && pwd -P)")"
   for k in agents environments memory-stores vaults; do
-    ss_ant_list "beta:$k" list | jq -r --arg p 'cc-session-scribe/-home-ubuntu-vmtest-home' \
+    ss_ant_list "beta:$k" list | jq -r --arg p "$pre" \
       'select(((.name // .display_name) // "") | startswith($p)) | select(.archived_at == null) | "\(.id) \(.name // .display_name)"' | say
   done
   result "DONE $STEP"

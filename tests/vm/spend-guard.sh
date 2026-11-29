@@ -5,6 +5,9 @@
 # <budget-usd>. The rest is the cap, minus the spend before Task 25, minus the sum.
 # It needs ANTHROPIC_API_KEY and ANTHROPIC_WORKSPACE_ID in the environment. It reads only:
 # each call is "ant beta:sessions retrieve".
+# A session that the API no longer finds counts with its last known cost, from the cost file
+# (<sessions>.cost, one "<session-id> <cents>" line for each session). A gone session with no
+# known cost makes the spend unknown.
 # Output: one line "spent=<usd> rest=<usd> sessions=<n>". Exit 0 when the budget fits, 1 when
 # it does not fit, 2 on a usage error or a failed retrieve (the spend is then unknown).
 set -u
@@ -20,20 +23,26 @@ CAP_USD="${E2E_CAP_USD:-15}"
 # The spike spent $0.29 of the test budget before Task 25.
 BEFORE_USD="${E2E_BEFORE_USD:-0.29}"
 
+COSTS="$SESSIONS.cost"
 sum=0 n=0
 if [ -f "$SESSIONS" ]; then
   while IFS= read -r sid <&3; do
     [ -n "$sid" ] || continue
-    out=$(ant beta:sessions retrieve --session-id "$sid" --format json </dev/null 2>&1) || {
+    if out=$(ant beta:sessions retrieve --session-id "$sid" --format json </dev/null 2>&1); then
+      c=$(printf '%s' "$out" | jq -er '.usage.list_cost.amount | tonumber') || {
+        echo "spend-guard: no usage.list_cost.amount for $sid" >&2
+        exit 2
+      }
+      { [ ! -f "$COSTS" ] || awk -v s="$sid" '$1 != s' "$COSTS"; printf '%s %s\n' "$sid" "$c"; } > "$COSTS.new" &&
+        mv "$COSTS.new" "$COSTS"
+    else
       case "$out" in
-        *not_found*) continue ;;
+        *not_found*)
+          c=$( [ ! -f "$COSTS" ] || awk -v s="$sid" '$1 == s { c = $2 } END { if (c != "") print c }' "$COSTS")
+          [ -n "$c" ] || { echo "spend-guard: $sid is gone and has no known cost" >&2; exit 2; } ;;
         *) echo "spend-guard: retrieve of $sid failed" >&2; exit 2 ;;
       esac
-    }
-    c=$(printf '%s' "$out" | jq -er '.usage.list_cost.amount | tonumber') || {
-      echo "spend-guard: no usage.list_cost.amount for $sid" >&2
-      exit 2
-    }
+    fi
     sum=$(awk -v a="$sum" -v b="$c" 'BEGIN { printf "%.4f", a + b }')
     n=$((n + 1))
   done 3< <(awk '!seen[$0]++' "$SESSIONS")

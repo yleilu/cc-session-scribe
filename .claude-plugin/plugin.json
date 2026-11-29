@@ -1,6 +1,6 @@
 {
   "name": "cc-session-scribe",
-  "description": "Observe Claude Code sessions and act on them on a schedule — a thin bash framework driven by user-authored job-agents.",
+  "description": "Observe Claude Code sessions and act on them on a schedule — a thin bash framework driven by user-authored jobs.",
   "version": "0.1.0",
   "author": { "name": "Lei" },
   "license": "MIT",

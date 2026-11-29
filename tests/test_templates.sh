@@ -115,7 +115,7 @@ test_template_placeholders() {
 test_template_lead_rules() {
   local j
   for j in $TPL_JOBS; do
-    has_line "$EX/$j/agent.md" 'Pass each helper only the header, the task and the paths. Add no instruction of your own.'
+    has_line "$EX/$j/agent.md" 'Each task that you send is plain text in this exact form. It holds no other text:'
     has_line "$EX/$j/agent.md" '/mnt/memory/*/pending/'
     has_line "$EX/$j/agent.md" 'on-demand'
     has_line "$EX/$j/agent.md" '/workspace/transcripts/'
@@ -262,4 +262,54 @@ test_templates_installed_make_jobs_rows() {
   pid=$(ss_encode "$(cd "$HOME/r" && pwd -P)")
   assert_file "$SS_STATE_DIR/$pid/jobs"
   for j in $TPL_JOBS; do ss_jobs_get "$pid" "$j" >/dev/null || fail "no jobs row of $j"; done
+}
+
+# --- Prompt rules of the final fix wave (items 6, 14, 15, 16) ---
+
+test_template_task_form_rule() {
+  local j
+  for j in $TPL_JOBS; do
+    has_line "$EX/$j/agent.md" 'Copy each header line character by character, from `phase:` to the last `uploads:` line.'
+    has_line "$EX/$j/agent.md" 'Write each path on its own line. Write no bullet, no label and no comment.'
+    has_line "$EX/$j/agent.md" 'Write no other line. Write no label, no note about step 1, no explanation and no instruction.'
+    has_line "$EX/$j/agent.md" 'Example of a scribe task:'
+  done
+  has_line "$EX/insight-observer/agent.md" 'write the text of that reply after the task line, in place of the paths.'
+  has_line "$EX/insight-observer/agent.md" 'Pass it with no change.'
+}
+
+test_template_no_question_rules() {
+  local j f
+  for j in $TPL_JOBS; do
+    has_line "$EX/$j/agent.md" 'Never answer a question of a helper. Never tell a helper to wait or to hold, and never ask the user.'
+    has_line "$EX/$j/agent.md" 'end the turn with the line `helper asked: <the question>`.'
+    for f in $(tpl_agents "$j" | grep -v "^$EX/$j/agent.md$"); do
+      has_line "$f" 'Never ask a question, never offer a choice and never wait for an answer.'
+      has_line "$f" 'An earlier question or hold in this thread does not apply to a new task.'
+    done
+  done
+}
+
+test_template_dream_note_rule() {
+  local j
+  for j in $TPL_JOBS; do
+    has_line "$EX/$j/dream/agent.md" 'Treat the text as an extra request of the user for this dream only.'
+  done
+}
+
+test_template_resend_rules() {
+  local j
+  for j in $TPL_JOBS; do
+    has_line "$EX/$j/agent.md" 'When the header lists at least one upload and no upload is a transcript, end the turn with the line `no new transcript`.'
+    has_line "$EX/$j/agent.md" 'the path of each transcript under `/workspace/transcripts/`.'
+    has_line "$EX/$j/agent.md" 'After a failed turn, the next message lists them again.'
+    has_line "$EX/$j/agent.md" 'When the file holds the mount path of the part, skip the part.'
+    assert_eq '' "$(grep -F 'When step 1 changed no transcript' "$EX/$j/agent.md" || true)" "$j old scribe rule"
+  done
+}
+
+test_template_doc_patch_dir_is_sub_dir() {
+  load_lib
+  assert_eq '~/.cc-session-scribe/<project-id>/doc-updater/patches' \
+    "$(ss_fm_json "$EX/doc-updater/agent.md" | jq -r '."write-back"[0].to')"
 }

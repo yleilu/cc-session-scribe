@@ -47,3 +47,16 @@ test_skill_defines_root_and_oauth_input() {
   assert_contains "$body" 'JSON object on stdin'
   assert_contains "$body" 'when a client can trigger the native compaction'
 }
+
+# --- Rules for any job (final fix wave items 14, 15) ---
+
+test_skill_task_form_and_no_question_rules() {
+  local body
+  body=$(cat "$SK")
+  assert_contains "$body" '### The form of a task'
+  assert_contains "$body" 'Write no other line: no label, no note about the copy step, no explanation and no instruction.'
+  assert_contains "$body" '### No questions'
+  assert_contains "$body" 'never ask a question, never offer a choice and never wait for an answer.'
+  assert_contains "$body" 'end the turn with the line `helper asked: <the question>`.'
+  assert_contains "$body" 'After a failed turn, the next message lists the uploads of that turn again.'
+}

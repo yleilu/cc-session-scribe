@@ -84,10 +84,30 @@ The framework prescribes no helper, no helper name, no model and no call order. 
 - The helpers that each phase calls, and the order of the calls.
 - What passes from one helper to the next.
 - The task, the mount paths and the output paths of each task. A helper sees nothing of the lead conversation.
-- The copy of each new upload into `/workspace`, in the turn of its message.
+- The copy of each upload into `/workspace`, in the turn of its message.
 - Any check before a helper call. For example, end the turn when no pending note exists. This is prompt text. It is not a framework mechanism.
 
 Only one level of delegation exists. Each chain goes through the lead.
+
+### The form of a task
+
+Tell the lead to send each task as plain text in one exact form, and to add no other text. A lead with no exact form adds labels, notes and instructions. Give the lead these rules and one example task:
+
+- The task starts with each header line of the message, copied character by character. The lead does not reword, sort or remove a line.
+- Then one empty line, the task line that the phase step names, and one path on each line.
+- A path line holds no bullet, no label and no comment. With no path, the task ends after the task line.
+- Write no other line: no label, no note about the copy step, no explanation and no instruction.
+
+A lead that passes the reply of a helper to a different helper writes the text of the reply after the task line, in place of the paths. It passes the reply with no change.
+
+### No questions
+
+No person reads a helper reply during the turn, and no person answers a question. Write these rules into the prompts of each job:
+
+- Each helper: never ask a question, never offer a choice and never wait for an answer. Each task is complete. An earlier question or hold in the thread does not apply to a new task. When the rules do not settle a case, keep each pending file of that case, write no output for it, and name the case in one line of the reply.
+- The lead: a helper reply never needs an answer. Never answer a question of a helper, never tell a helper to wait or to hold, and never ask the user. When a reply asks a question, end the turn with the line `helper asked: <the question>`.
+
+A dream thread persists. One held thread with no such rules stops each later dream of the job until a rotation.
 
 ## The scribe message and the dream message
 
@@ -98,13 +118,17 @@ The framework sends only two message kinds to the lead. Each message starts with
 - `note: <text>`, when the user gave a note.
 - `date:` and `time:`.
 - `branch:`, the checked-out branch of the project root. It is empty when HEAD is detached.
-- `uploads:`, the list of new mount paths under `/mnt/session/uploads/`.
+- `uploads:`, the list of the mount paths of the uploads of the message, under `/mnt/session/uploads/`. After a failed turn, the next message lists the uploads of that turn again.
 
 A scribe message ends with the text that new files are synced, or that no new file is synced. A dream message ends with the text to run the dream of the job. The lead routes by `phase`. The framework never names a cursor. Keep each cursor in the memory store, and give the instruction in the prompt.
 
 ## The copy of the uploads into /workspace
 
-Each upload mounts read-only. The framework releases each upload after the collect of its turn. An upload that no prompt copies is gone from the next turn. So the lead prompt must copy each new upload of the header into `/workspace` first, in each turn. Tell the user this rule when they write a lead prompt.
+Each upload mounts read-only. The framework releases the uploads of a turn after the collect of a turn with no error. An upload that no prompt copies is gone after that turn. So the lead prompt must copy each upload of the header into `/workspace` first, in each turn. Tell the user this rule when they write a lead prompt.
+
+After a failed turn, the next message lists the uploads of that turn again. The lead can have copied some of them before the failure. So the copy must skip a transcript part that it appended before. The templates keep the mount path of each copied part in `/workspace/transcripts/.parts`. A scribe step that ends the turn must not depend on new uploads only: the templates end the scribe turn only when the header lists uploads and none is a transcript.
+
+A dream header can hold the line `note: <text>`. Tell each dream helper how a note applies. The templates treat it as an extra request of the user for this dream only, inside the rules of the helper.
 
 ## The outputs
 
