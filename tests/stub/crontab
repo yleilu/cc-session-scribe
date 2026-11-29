@@ -1,0 +1,12 @@
+#!/usr/bin/env bash
+# Stub of crontab. "-l" prints $HOME/.stub/crontab (exit 1 when it is absent,
+# as the real one does). "-" replaces it from stdin. A file argument replaces it too.
+mkdir -p "$HOME/.stub"
+f="$HOME/.stub/crontab"
+case "${1:-}" in
+  -l)
+    if [ -f "$f" ]; then cat "$f"; else echo "no crontab for stub" >&2; exit 1; fi ;;
+  -) cat > "$f" ;;
+  -*) echo "crontab stub: unsupported flag $1" >&2; exit 2 ;;
+  *) cp "$1" "$f" ;;
+esac

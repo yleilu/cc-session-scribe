@@ -1,0 +1,122 @@
+# Test helpers: repos, jobs, transcripts, hook events and stub ant control.
+# Later tasks add helpers to this file.
+
+# mk_repo <dir>: git init and one commit.
+mk_repo() {
+  mkdir -p "$1"
+  git -C "$1" init -q
+  git -C "$1" symbolic-ref HEAD refs/heads/main
+  printf 'test\n' > "$1/README.md"
+  git -C "$1" add README.md
+  git -C "$1" commit -q -m init
+}
+
+# mk_job <root> <job> [<extra lead frontmatter line>...]
+# Creates a valid job dir under <root>/.claude/agents/<job>/ and commits it.
+mk_job() {
+  local root="$1" job="$2" d line
+  shift 2
+  d="$root/.claude/agents/$job"
+  [ -d "$root/.git" ] || mk_repo "$root"
+  mkdir -p "$d/scribe"
+  {
+    echo '---'
+    echo "cc-session-scribe: $job"
+    echo "name: cc-session-scribe-<project-id>-$job"
+    echo 'model: claude-sonnet-4-6'
+    echo 'tools:'
+    echo '  - type: agent_toolset_20260401'
+    echo '    default_config: {permission_policy: {type: always_allow}}'
+    echo 'metadata: {cc-session-scribe: <project-id>}'
+    echo 'multiagent:'
+    echo '  type: multiagent_20261001'
+    echo '  subagents:'
+    echo '    type: enabled'
+    echo '    predefined_agents:'
+    echo '      - ./scribe/agent.md'
+    echo '    inline_agents: {type: disabled}'
+    echo '  workflows: {type: disabled}'
+    for line in "$@"; do printf '%s\n' "$line"; done
+    echo '---'
+    echo "Route each scribe message to the scribe helper."
+  } > "$d/agent.md"
+  {
+    echo '---'
+    echo "name: cc-session-scribe-<project-id>-$job-scribe"
+    echo 'model: claude-sonnet-4-6'
+    echo 'tools:'
+    echo '  - type: agent_toolset_20260401'
+    echo '    default_config: {permission_policy: {type: always_allow}}'
+    echo 'metadata: {cc-session-scribe: <project-id>}'
+    echo '---'
+    echo "Write notes."
+  } > "$d/scribe/agent.md"
+  {
+    echo "name: cc-session-scribe/<project-id>/$job"
+    echo 'config: {type: cloud, networking: {type: limited}}'
+    echo 'metadata: {cc-session-scribe: <project-id>}'
+  } > "$d/environment.yaml"
+  {
+    echo "name: cc-session-scribe/<project-id>/$job"
+    echo 'metadata: {cc-session-scribe: <project-id>}'
+  } > "$d/memory_store.yaml"
+  git -C "$root" add .claude
+  git -C "$root" commit -q -m "add job $job"
+}
+
+# mk_transcript <path> <n-lines>
+mk_transcript() {
+  local i=0
+  mkdir -p "$(dirname "$1")"
+  : > "$1"
+  while [ "$i" -lt "$2" ]; do
+    i=$((i + 1))
+    printf '{"type":"user","message":{"role":"user","content":"line %s"}}\n' "$i" >> "$1"
+  done
+}
+
+# stop_event <cwd> <cc-session-id> <transcript> [true|false]: the hook JSON.
+stop_event() {
+  jq -nc --arg cwd "$1" --arg sid "$2" --arg tp "$3" --argjson active "${4:-false}" \
+    '{session_id:$sid, transcript_path:$tp, cwd:$cwd, hook_event_name:"Stop", stop_hook_active:$active}'
+}
+
+# fixture <name>: the path of tests/fixtures/ant/<name>.
+fixture() {
+  printf '%s\n' "$REPO/tests/fixtures/ant/$1"
+}
+
+# stub ant control. A reply is a file, or "-" for stdin.
+# stub_ant_reply <key> <file|-> [exit]: add one reply to the queue of <key>.
+stub_ant_reply() {
+  local key="$1" src="$2" code="${3:-}" d n name last
+  d="$STUB_ANT_DIR/$key"
+  mkdir -p "$d/used"
+  last=$(ls "$d" "$d/used" 2>/dev/null | grep -E '^[0-9]{4}$' | sort | tail -n 1)
+  n=$(( 10#${last:-0} + 1 ))
+  name=$(printf '%04d' "$n")
+  if [ "$src" = "-" ]; then cat > "$d/$name"; else cp "$src" "$d/$name"; fi
+  [ -z "$code" ] || printf '%s\n' "$code" > "$d/$name.exit"
+}
+
+# stub_ant_default <key> <file|->
+stub_ant_default() {
+  mkdir -p "$STUB_ANT_DIR"
+  if [ "$2" = "-" ]; then cat > "$STUB_ANT_DIR/$1.default"; else cp "$2" "$STUB_ANT_DIR/$1.default"; fi
+}
+
+# stub_ant_count <key>
+stub_ant_count() {
+  [ -f "$STUB_ANT_LOG" ] || { echo 0; return 0; }
+  jq -sr --arg k "$1" '[.[] | select(.key == $k)] | length' "$STUB_ANT_LOG"
+}
+
+# stub_ant_argv <key> <n>: JSON array of call n (1-based).
+stub_ant_argv() {
+  jq -sc --arg k "$1" --argjson n "$2" '[.[] | select(.key == $k)][$n - 1].argv' "$STUB_ANT_LOG"
+}
+
+# stub_ant_stdin <key> <n>
+stub_ant_stdin() {
+  jq -sr --arg k "$1" --argjson n "$2" '[.[] | select(.key == $k)][$n - 1].stdin' "$STUB_ANT_LOG"
+}

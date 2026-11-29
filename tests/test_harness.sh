@@ -1,0 +1,93 @@
+# Tests of the test harness itself: runner, sandbox, stubs, assertions.
+
+test_runner_isolates_home() {
+  [ -z "${SS_HARNESS_PROBE:-}" ] || printf '%s' "$SS_REAL_HOME" > "$SS_HARNESS_PROBE"
+  assert_ne "$SS_REAL_HOME" "$HOME" "HOME must differ from SS_REAL_HOME"
+  assert_eq "$REPO/tests/stub/ant" "$(command -v ant)"
+  assert_eq "$REPO/tests/stub/launchctl" "$(command -v launchctl)"
+  assert_eq "$REPO/tests/stub/crontab" "$(command -v crontab)"
+  assert_eq 1 "$SS_TEST"
+  assert_eq "$HOME/.stub/ant.jsonl" "$STUB_ANT_LOG"
+  assert_eq "$HOME/.gitconfig" "$GIT_CONFIG_GLOBAL"
+  assert_eq "" "${ANTHROPIC_API_KEY:-}"
+}
+
+test_stub_records_argv_and_stdin() {
+  printf body | ant beta:sessions create --format json >/dev/null
+  assert_eq 1 "$(stub_ant_count beta:sessions.create)"
+  assert_eq body "$(stub_ant_stdin beta:sessions.create 1)"
+  assert_contains "$(stub_ant_argv beta:sessions.create 1)" '"--format"'
+  # positive: a different key does not count
+  assert_eq 0 "$(stub_ant_count files.upload)"
+}
+
+test_stub_queue_order_and_exit() {
+  printf one > "$HOME/one"; printf two > "$HOME/two"
+  stub_ant_reply files.upload "$HOME/one"
+  stub_ant_reply files.upload "$HOME/two" 3
+  local o1 o2 o3 rc2=0 rc3=0
+  o1=$(ant files upload)
+  o2=$(ant files upload) || rc2=$?
+  o3=$(ant files upload) || rc3=$?
+  assert_eq one "$o1"
+  assert_eq two "$o2"
+  assert_eq 3 "$rc2"
+  assert_eq '{}' "$o3"
+  assert_eq 0 "$rc3"
+  assert_eq 3 "$(stub_ant_count files.upload)"
+}
+
+test_stub_consumes_stdin() {
+  printf 'a\nb\nc\n' | while read -r line; do
+    echo x >> "$HOME/loop"
+    ant beta:sessions list >/dev/null
+  done
+  assert_lines 1 "$HOME/loop"
+}
+
+test_runner_refuses_real_home() {
+  assert_exit 2 env SS_RUNNER_SELFTEST_HOME="$SS_REAL_HOME" bash "$REPO/tests/run.sh" harness
+}
+
+test_assert_no_file_on_dir() {
+  mkdir "$HOME/d"
+  if ( assert_no_file "$HOME/d" ) >/dev/null 2>&1; then
+    fail "assert_no_file passed on an existing dir"
+  fi
+  # positive: it passes on a missing path
+  assert_no_file "$HOME/missing"
+}
+
+test_runner_args_are_regexes() {
+  local out
+  out=$(bash "$REPO/tests/run.sh" 'harn.ss' 'stub_q.*' 2>/dev/null)
+  assert_eq "ok harness:test_stub_queue_order_and_exit" "$out"
+}
+
+test_runner_keeps_inherited_real_home() {
+  local probe="$HOME/probe"
+  SS_HARNESS_PROBE="$probe" SS_REAL_HOME=/x/y bash "$REPO/tests/run.sh" '^harness$' 'isolates' >/dev/null 2>&1
+  assert_eq /x/y "$(cat "$probe")"
+}
+
+test_run_suite_needs_ss_vm() {
+  mkdir -p "$HOME/bin"
+  printf '#!/bin/sh\necho "$@" >> "$HOME/rsync.log"\n' > "$HOME/bin/rsync"
+  printf '#!/bin/sh\necho "$@" >> "$HOME/ssh.log"\nexit 7\n' > "$HOME/bin/ssh"
+  chmod +x "$HOME/bin/rsync" "$HOME/bin/ssh"
+  local err rc=0
+  err=$(env -u SS_VM PATH="$HOME/bin:$PATH" bash "$REPO/tests/vm/run-suite.sh" 2>&1 >/dev/null) || rc=$?
+  assert_eq 2 "$rc"
+  assert_contains "$err" 'set SS_VM'
+  assert_no_file "$HOME/rsync.log"
+  # positive: with SS_VM set, it syncs, then runs ssh with quoted args and returns its exit code
+  mk_repo "$HOME/wt"
+  mkdir -p "$HOME/wt/tests/vm"
+  cp "$REPO/tests/vm/run-suite.sh" "$HOME/wt/tests/vm/"
+  rc=0
+  SS_VM=vmhost PATH="$HOME/bin:$PATH" bash "$HOME/wt/tests/vm/run-suite.sh" a 'b c' >/dev/null 2>&1 || rc=$?
+  assert_eq 7 "$rc"
+  assert_contains "$(cat "$HOME/rsync.log")" '-az --delete --exclude=.git'
+  assert_contains "$(cat "$HOME/rsync.log")" 'vmhost:~/cc-session-scribe-dev/'
+  assert_contains "$(cat "$HOME/ssh.log")" 'bash tests/run.sh a b\ c'
+}
