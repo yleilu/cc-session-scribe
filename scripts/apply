@@ -60,12 +60,8 @@ _export() {
 # store of the pair in the cloud (by name or metadata). That store stays out of ant apply, and
 # the session create finds it by name (D15). Exit 1 on a list error: never risk a second store.
 _kept_store() {
-  local rows
   [ -z "$(ss_lock_ids "$AP_PID" "$AP_JOB" | jq -r '.memory_store // empty')" ] || return 0
-  rows=$(ss_ant_list beta:memory-stores list) || { err "the memory store list failed, nothing applied"; return 1; }
-  printf '%s\n' "$rows" | jq -sr --arg n "cc-session-scribe/$AP_PID/$AP_JOB" --arg p "$AP_PID" --arg j "$AP_JOB" '
-    map(select(type == "object" and .archived_at == null
-      and (.name == $n or (.metadata.project == $p and .metadata.job == $j)))) | first | .id // empty'
+  ss_store_by_name "$AP_PID" "$AP_JOB" || { err "the memory store list failed, nothing applied"; return 1; }
 }
 
 # _use_kept_store: set AP_KEPT_STORE and AP_OMIT_STORE from the lock file and the cloud.

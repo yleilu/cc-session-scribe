@@ -281,7 +281,8 @@ dispatch_file() {
   printf '%s/%s/%s/dispatch/%s\n' "$SS_STATE_DIR" "$1" "$2" "$3"
 }
 
-# stub_create_resources: a wrapper first on PATH calls the stub ant. For a session create that
+# stub_create_resources: a wrapper first on PATH calls the stub ant. It keeps a copy of each
+# uploaded file in $HOME/.stub/uploads/. For a session create that
 # succeeds, it sets the resources of the reply from the request body: one file resource for
 # each "- {type: file, ...}" line, with the ID sesrsc_01TESTc<n>, the session copy ID
 # file_01TESTc<n> and the mount path /mnt/session/uploads<mount-path>, in body order.
@@ -290,6 +291,18 @@ stub_create_resources() {
   mkdir -p "$HOME/.stub/bin"
   cat > "$w" <<'EOS'
 #!/usr/bin/env bash
+# Keep a copy of each uploaded file in $HOME/.stub/uploads/<n>-<name>, so a test can read it.
+case " $* " in *" files upload "*)
+  prev=''
+  for a in "$@"; do
+    if [ "$prev" = --file ]; then
+      mkdir -p "$HOME/.stub/uploads"
+      n=$(ls "$HOME/.stub/uploads" | wc -l | tr -d ' ')
+      cp "$a" "$HOME/.stub/uploads/$((n + 1))-${a##*/}"
+    fi
+    prev=$a
+  done ;;
+esac
 case " $* " in *" beta:sessions create "*) ;; *) exec "$REPO/tests/stub/ant" "$@" ;; esac
 body=$(cat)
 rc=0

@@ -455,3 +455,78 @@ test_send_vault_ids_with_service() {
   send_r scribe
   assert_contains "$(create_body)" 'vault_ids: [vlt_01TEST1'
 }
+
+test_send_no_slots_dream_sends_with_more() {
+  setup_send
+  ss_jobs_set "$PID" j session-id=sesn_01TEST1
+  # negative: a scribe send with no free slot and an ok last turn sends nothing
+  SS_RESOURCE_MARGIN=500 send_r scribe --cc-session s1 --lines 10
+  assert_eq 0 "$(msg_count)"
+  assert_contains "$(log_text)" 'reason=no-slots'
+  SS_RESOURCE_MARGIN=500 send_r dream
+  assert_eq 1 "$(msg_count)"
+  assert_contains "$(msg_text 1)" 'uploads: []'
+  assert_contains "$(msg_text 1)" 'Run the dream of this job.'
+  case "$(wait_log)" in *" dream - 1") ;; *) fail "waiter argv: $(wait_log)" ;; esac
+}
+
+test_send_no_slots_resend_after_failed_turn() {
+  setup_send
+  ss_jobs_set "$PID" j session-id=sesn_01TEST1
+  stub_ant_default beta:sessions:events.list "$(fixture events-s6.jsonl)"
+  SS_RESOURCE_MARGIN=500 send_r scribe --cc-session s1 --lines 10
+  assert_eq 1 "$(msg_count)"
+  assert_contains "$(msg_text 1)" 'No new files are synced.'
+  case "$(wait_log)" in *" scribe - 1") ;; *) fail "waiter argv: $(wait_log)" ;; esac
+}
+
+test_send_part_with_long_tail_uploads() {
+  local len f
+  setup_send
+  len=$(wc -c < "$CCD/s1.jsonl" | tr -d ' ')
+  # a partial last line of 200 KiB: the plan cuts before it, the file holds much more
+  head -c 204800 /dev/zero | tr '\0' 'x' >> "$CCD/s1.jsonl"
+  send_r scribe
+  assert_eq 1 "$(msg_count)"
+  assert_eq "$len" "$(awk -F'\t' '$1 == "up" && $2 ~ /s1\.jsonl\.part-0$/ { print $3 }' "$(man)")"
+  f=$(ls "$HOME/.stub/uploads/"*-s1.jsonl.part-0)
+  assert_eq "$len" "$(wc -c < "$f" | tr -d ' ')"
+}
+
+test_send_redacts_transcript_upload() {
+  local f
+  setup_send
+  printf '{"type":"user","message":{"content":"key sk-ant-abcdefghijklmnop"}}\n' >> "$CCD/s1.jsonl"
+  send_r scribe
+  f=$(ls "$HOME/.stub/uploads/"*-s1.jsonl.part-0)
+  assert_contains "$(cat "$f")" '[REDACTED]'
+  assert_not_contains "$(cat "$f")" 'sk-ant-abcdefghijklmnop'
+  # positive: the other lines go up unchanged
+  assert_contains "$(cat "$f")" '"line 10"'
+}
+
+test_send_upload_failure_mid_batch() {
+  setup_send
+  stub_ant_reply files.upload "$(fixture file-upload.json)"
+  stub_ant_reply files.upload "$(fixture file-upload.json)" 1
+  send_r scribe
+  assert_eq 2 "$(stub_ant_count files.upload)"
+  assert_eq 0 "$(stub_ant_count beta:sessions.create)"
+  assert_eq 0 "$(stub_ant_count beta:sessions:resources.add)"
+  assert_eq 0 "$(msg_count)"
+  assert_eq 0 "$(up_count)"
+  # the one upload that succeeded is deleted
+  assert_eq 1 "$(stub_ant_count files.delete)"
+  assert_contains "$(log_text)" 'step=upload'
+}
+
+test_send_dispatch_without_transcript_removed() {
+  setup_send
+  printf '0\n' | ss_atomic_write "$(dispatch_file "$PID" j gone1)"
+  printf '0\n' | ss_atomic_write "$(dispatch_file "$PID" j s1)"
+  send_r scribe
+  assert_no_file "$(dispatch_file "$PID" j gone1)"
+  assert_contains "$(log_text)" 'reason=no-transcript'
+  # positive: a session with a live transcript keeps its file
+  assert_file "$(dispatch_file "$PID" j s1)"
+}

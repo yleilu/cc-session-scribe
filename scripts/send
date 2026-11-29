@@ -85,13 +85,21 @@ _uploaded() {
 }
 
 # _dispatch_cleanup: remove the dispatch file of each ended session (D8) whose transcript the
-# manifest covers up to its last complete line. Keep each other dispatch file.
+# manifest covers up to its last complete line, and of each session with no transcript left.
+# Keep each other dispatch file.
 _dispatch_cleanup() {
   local d="$SS_STATE_DIR/$PID/$S_JOB/dispatch" m f t end
   [ -d "$d" ] || return 0
   m=$(ss_manifest "$PID" "$S_JOB")
   for f in "$d"/*; do
     [ -f "$f" ] || continue
+    set -- "$HOME/.claude/projects"/*/"${f##*/}.jsonl"
+    if [ ! -f "$1" ]; then
+      # No transcript is left, so nothing is left to sync.
+      rm -f "$f"
+      ss_log "$PID" "$S_JOB" dispatch-removed "cc-session=${f##*/}" reason=no-transcript
+      continue
+    fi
     for t in "$HOME/.claude/projects"/*/"${f##*/}.jsonl"; do
       [ -f "$t" ] || continue
       [ -n "$(find "$t" -mmin +$((SS_DISPATCH_IDLE_SECS / 60)) 2>/dev/null)" ] || break
@@ -195,14 +203,9 @@ IDS=$(ss_lock_ids "$PID" "$S_JOB") || skip lock-file
 
 # _store_id: the memory store of the job pair, from the lock file, else by name (D15).
 _store_id() {
-  local s rows
+  local s
   s=$(printf '%s' "$IDS" | jq -r '.memory_store // empty')
-  if [ -z "$s" ]; then
-    rows=$(ss_ant_list beta:memory-stores list) || return 1
-    s=$(printf '%s\n' "$rows" | jq -sr --arg n "cc-session-scribe/$PID/$S_JOB" --arg p "$PID" --arg j "$S_JOB" '
-      map(select(type == "object" and .archived_at == null
-        and (.name == $n or (.metadata.project == $p and .metadata.job == $j)))) | first | .id // empty')
-  fi
+  [ -n "$s" ] || s=$(ss_store_by_name "$PID" "$S_JOB") || return 1
   [ -n "$s" ] || return 1
   printf '%s\n' "$s"
 }
@@ -227,12 +230,15 @@ while IFS= read -r line <&3; do
   N=$((N + 1))
 done 3< "$S_TMP/batch"
 
+# With no item, a scribe send goes out only as the resend of a failed turn. A dream always goes
+# out (C7). With items that do not fit (MORE=1), the waiter forks the next send.
 if [ "$N" = 0 ]; then
-  [ "$MORE" = 0 ] || skip no-slots "attached=$att"
-  [ "$S_CONT" = 0 ] || skip no-change
+  why=no-change
+  [ "$MORE" = 0 ] || why=no-slots
+  [ "$S_CONT" = 0 ] || skip "$why"
   if [ "$S_PHASE" = scribe ]; then
     [ -n "$SID" ] && ss_events "$SID" > "$S_TMP/events" 2>/dev/null \
-      && ss_last_turn_failed "$S_TMP/events" "$STATUS" || skip no-change
+      && ss_last_turn_failed "$S_TMP/events" "$STATUS" || skip "$why" "attached=$att"
   fi
 fi
 
@@ -286,7 +292,9 @@ _upload() {
       mkdir -p "$S_TMP/u/$i" || return 1
       src="$S_TMP/u/$i/${U_PATH[$i]##*/}"
       if [ "${U_KIND[$i]}" = transcript ]; then
-        tail -c +$((U_OFF[i] + 1)) "${U_ABS[$i]}" | head -c "${U_LEN[$i]}" | ss_redact > "$src" || return 1
+        # No producer stops early in a pipe: under pipefail, a tail that head cut off fails.
+        tail -c +$((U_OFF[i] + 1)) "${U_ABS[$i]}" > "$S_TMP/u/$i/range" || return 1
+        head -c "${U_LEN[$i]}" "$S_TMP/u/$i/range" | ss_redact > "$src" || return 1
       else
         ss_redact < "${U_ABS[$i]}" > "$src" || return 1
       fi

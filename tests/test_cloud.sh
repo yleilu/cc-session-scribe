@@ -340,3 +340,26 @@ test_cost_missing_path_is_error() {
   assert_eq 2 "$rc"
   assert_contains "$(cat "$SS_LOG")" session-json-missing
 }
+
+test_store_by_name_finds_name_or_metadata() {
+  load_lib
+  {
+    echo '{"id":"memstore_01TESTa","type":"memory_store","name":"cc-session-scribe/p/other","metadata":{},"archived_at":null}'
+    echo '{"id":"memstore_01TESTb","type":"memory_store","name":"cc-session-scribe/p/j","metadata":{},"archived_at":"2026-11-01T00:00:00Z"}'
+    echo '{"id":"memstore_01TESTc","type":"memory_store","name":"cc-session-scribe/p/j","metadata":{},"archived_at":null}'
+  } | stub_ant_default beta:memory-stores.list -
+  assert_eq memstore_01TESTc "$(ss_store_by_name p j)"
+  echo '{"id":"memstore_01TESTd","type":"memory_store","name":"x","metadata":{"project":"p","job":"j"},"archived_at":null}' \
+    | stub_ant_default beta:memory-stores.list -
+  assert_eq memstore_01TESTd "$(ss_store_by_name p j)"
+  # negative: no store of the pair prints nothing
+  assert_eq '' "$(ss_store_by_name p k)"
+}
+
+test_store_by_name_list_error_fails() {
+  load_lib
+  stub_ant_reply beta:memory-stores.list - 1 <<< 'boom'
+  assert_exit 1 ss_store_by_name p j
+  # positive: the next call succeeds
+  assert_exit 0 ss_store_by_name p j
+}

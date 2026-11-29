@@ -178,6 +178,16 @@ ss_store_fingerprint() {
   printf '%s\n' "$lines" | ss_hash
 }
 
+# ss_store_by_name <project-id> <job>: the ID of the live memory store of the job pair in the
+# cloud, by its name or its metadata (D15). Empty when none. Exit 1 on a list error.
+ss_store_by_name() {
+  local rows
+  rows=$(ss_ant_list beta:memory-stores list) || return 1
+  printf '%s\n' "$rows" | jq -sr --arg n "cc-session-scribe/$1/$2" --arg p "$1" --arg j "$2" '
+    map(select(type == "object" and .archived_at == null
+      and (.name == $n or (.metadata.project == $p and .metadata.job == $j)))) | first | .id // empty'
+}
+
 # --- Credential state ---
 # ss_cred_state <project-id> <job> <job-dir>: prints applied or needs-credential.
 ss_cred_state() {
