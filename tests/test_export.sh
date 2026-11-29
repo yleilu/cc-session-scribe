@@ -209,3 +209,63 @@ test_source_git_with_special_prefix() {
   echo extra > "$JD/new.md"
   assert_eq disk "$(ss_job_source "$JD")"
 }
+
+# setup_nested: repo $HOME/r, and the job n in a job dir that is its own repository (ND).
+setup_nested() {
+  load_lib
+  mk_repo "$HOME/r"
+  ND="$HOME/r/.claude/agents/n"
+  mk_job_files "$ND"
+  git -C "$ND" init -q
+  git -C "$ND" add -A .
+  git -C "$ND" commit -q -m "nested job"
+  PID=$(ss_encode "$(_ss_canon "$HOME/r")")
+}
+
+test_source_nested_repo_is_git() {
+  setup_nested
+  assert_eq git "$(ss_job_source "$ND")"
+  # Positive twin: an uncommitted new file still makes it a disk source.
+  echo extra > "$ND/new.md"
+  assert_eq disk "$(ss_job_source "$ND")"
+}
+
+# The hash of a job repository changes only with its commits, not with the git internals.
+test_job_hash_nested_repo_stable_over_git_internals() {
+  setup_nested
+  local h1 d1
+  h1=$(ss_job_hash "$ND" git)
+  d1=$(ss_job_hash "$ND" disk)
+  git -C "$ND" gc -q
+  git -C "$ND" update-ref refs/remotes/origin/main HEAD
+  printf 'x\n' > "$ND/.git/FETCH_HEAD"
+  assert_eq "$h1" "$(ss_job_hash "$ND" git)"
+  assert_eq "$d1" "$(ss_job_hash "$ND" disk)"
+  echo changed >> "$ND/scribe/agent.md"
+  git -C "$ND" commit -qam change
+  assert_ne "$h1" "$(ss_job_hash "$ND" git)"
+}
+
+test_export_nested_repo_holds_no_git() {
+  setup_nested
+  local ed
+  ss_export "$PID" n "$ND" git > /dev/null
+  ed=$(ss_export_dir "$PID" n)
+  assert_file "$ed/src/scribe/agent.md"
+  assert_no_file "$ed/src/.git"
+  ss_export "$PID" n "$ND" disk > /dev/null
+  assert_file "$ed/src/scribe/agent.md"
+  assert_no_file "$ed/src/.git"
+}
+
+# A .git file (the form of a submodule) at any depth is no job file.
+test_job_files_skip_git_file_at_any_depth() {
+  setup_export
+  printf 'gitdir: ../x\n' > "$JD/.git"
+  printf 'gitdir: ../y\n' > "$JD/scribe/.git"
+  assert_not_contains "$(_ss_job_files "$JD")" '.git'
+  assert_contains "$(_ss_job_files "$JD")" 'scribe/agent.md'
+  ss_export "$PID" j "$JD" disk > /dev/null
+  assert_no_file "$(ss_export_dir "$PID" j)/src/.git"
+  assert_no_file "$(ss_export_dir "$PID" j)/src/scribe/.git"
+}

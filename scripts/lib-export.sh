@@ -3,9 +3,11 @@
 # Sourced by lib.sh. Serves docs/specs/overview.md -> Apply gate and The background apply.
 # bash 3.2: no associative arrays, no mapfile.
 
-# _ss_job_files <job-dir>: each file under the dir, relative, sorted.
+# _ss_job_files <job-dir>: each file under the dir, relative, sorted. A .git file or dir at any
+# depth is no job file: a job dir that is its own repository (or a submodule) holds one, and its
+# content changes with each git operation. ss_export copies only these files.
 _ss_job_files() {
-  (cd "$1" && find . -type f | sed 's|^\./||' | LC_ALL=C sort)
+  (cd "$1" && find . -name .git -prune -o -type f -print | sed 's|^\./||' | LC_ALL=C sort)
 }
 
 # ss_job_source <job-dir>: "git" when the dir is in a work tree and HEAD holds each file
