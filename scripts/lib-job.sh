@@ -69,7 +69,7 @@ _ss_in_list() {
 
 # ss_job_set <cwd>: "<job>\t<project-id>\t<project-root>\t<job-dir>\t<project|global>".
 ss_job_set() {
-  local roots main wt croot job dir wdir wkey names="" disabled leads
+  local roots main wt croot job dir wdir wkey names="" disabled leads line
   roots=$(ss_roots "${1:-$PWD}")
   main=${roots%%"$SS_TAB"*}
   wt=${roots#*"$SS_TAB"}
@@ -77,8 +77,10 @@ ss_job_set() {
 
   # Project jobs. The main-root copy decides worktrees.
   leads=$(ss_job_leads "$main")
-  while IFS="$SS_TAB" read -r job dir; do
-    [ -n "$job" ] || continue
+  while IFS= read -r line; do
+    [ -n "$line" ] || continue
+    job=$(printf '%s\n' "$line" | cut -f1)
+    dir=$(printf '%s\n' "$line" | cut -f2-)
     names="$names$job$SS_NL"
     wkey=$(ss_fm_value "$dir/agent.md" worktrees 2>/dev/null) || wkey=""
     if [ "$wt" != "$main" ] && [ "$wkey" = separate ]; then
@@ -93,8 +95,10 @@ ss_job_set() {
   # A job that only the worktree holds counts when its own copy says separate.
   if [ "$wt" != "$main" ]; then
     leads=$(ss_job_leads "$wt")
-    while IFS="$SS_TAB" read -r job dir; do
-      [ -n "$job" ] || continue
+    while IFS= read -r line; do
+      [ -n "$line" ] || continue
+      job=$(printf '%s\n' "$line" | cut -f1)
+      dir=$(printf '%s\n' "$line" | cut -f2-)
       _ss_in_list "$names" "$job" && continue
       wkey=$(ss_fm_value "$dir/agent.md" worktrees 2>/dev/null) || wkey=""
       [ "$wkey" = separate ] || continue
@@ -107,8 +111,10 @@ ss_job_set() {
   [ "$main" != "$croot" ] || return 0
   disabled=$(ss_disabled_jobs "$main")
   leads=$(ss_job_leads "$croot")
-  while IFS="$SS_TAB" read -r job dir; do
-    [ -n "$job" ] || continue
+  while IFS= read -r line; do
+    [ -n "$line" ] || continue
+    job=$(printf '%s\n' "$line" | cut -f1)
+    dir=$(printf '%s\n' "$line" | cut -f2-)
     _ss_in_list "$names" "$job" && continue
     _ss_in_list "$disabled" "$job" && continue
     printf '%s\t%s\t%s\t%s\tglobal\n' "$job" "$(ss_encode "$croot")" "$croot" "$dir"

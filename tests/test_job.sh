@@ -167,7 +167,7 @@ test_worktree_main_merge_beats_worktree_separate() {
   mk_job "$HOME/r" j
   mk_worktree "$HOME/r" "$HOME/w"
   # the worktree copy says separate, the main copy says nothing
-  sed 's/^cc-session-scribe: j$/&\nworktrees: separate/' "$HOME/w/.claude/agents/j/agent.md" > "$HOME/lead.tmp"
+  awk '{ print } /^cc-session-scribe: j$/ { print "worktrees: separate" }' "$HOME/w/.claude/agents/j/agent.md" > "$HOME/lead.tmp"
   cp "$HOME/lead.tmp" "$HOME/w/.claude/agents/j/agent.md"
   assert_eq separate "$(ss_fm_value "$HOME/w/.claude/agents/j/agent.md" worktrees)"
   local row
@@ -209,4 +209,27 @@ test_job_set_non_git_cwd() {
   assert_eq "" "$(ss_job_set "$HOME/p")"
   mk_job "$HOME/.claude" g
   assert_eq global "$(field "$(ss_job_set "$HOME/p")" 5)"
+}
+
+test_unreadable_lead_is_skipped_and_logged() {
+  load_lib
+  mk_job "$HOME/r" good
+  mkdir -p "$HOME/r/.claude/agents/bad"
+  # the frontmatter has no closing line
+  printf -- '---\ncc-session-scribe: bad\nname: bad\n' > "$HOME/r/.claude/agents/bad/agent.md"
+  assert_eq "good${SS_TAB}$HOME/r/.claude/agents/good" "$(ss_job_leads "$HOME/r")"
+  assert_contains "$(cat "$SS_LOG")" job-lead-unreadable
+}
+
+test_worktree_separate_without_worktree_copy_has_no_row() {
+  load_lib
+  mk_job "$HOME/r" j 'worktrees: separate'
+  mk_job "$HOME/r" k
+  mk_worktree "$HOME/r" "$HOME/w"
+  rm -rf "$HOME/w/.claude/agents/j"
+  local rows
+  rows=$(ss_job_set "$HOME/w")
+  assert_eq "" "$(row_of "$rows" j)"
+  # positive: a merge job of the same worktree still resolves to the main copy
+  assert_eq "$(canon "$HOME/r")" "$(field "$(row_of "$rows" k)" 3)"
 }
