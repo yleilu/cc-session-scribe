@@ -156,6 +156,29 @@ test_git_sync_root_prefix_is_not_under() {
   # $HOME/t is a text prefix of $HOME/tt, but not a parent dir
   ss_wb_git "$HOME/b.bundle" "$HOME/tt" "$REF" 0 "$HOME/t" >/dev/null || rc=$?
   assert_eq 1 "$rc"
+  assert_contains "$(cat "$SS_LOG")" 'target not in sync input'
+}
+
+test_git_target_not_repo_root() {
+  setup_wb
+  mkdir -p "$HOME/t/sub"
+  local rc=0 out
+  out=$(ss_wb_git "$HOME/b.bundle" "$HOME/t/sub" "$REF" 0 "$HOME/t") || rc=$?
+  assert_eq 1 "$rc"
+  assert_eq 'target is not a repository root' "$out"
+  assert_contains "$(cat "$SS_LOG")" 'target is not a repository root'
+  assert_eq '' "$(ref_of || true)"
+  # positive: the top level of the same work tree is accepted
+  ss_wb_git "$HOME/b.bundle" "$HOME/t" "$REF" 0 "$HOME/t"
+  assert_eq "$(git -C "$HOME/src" rev-parse HEAD)" "$(ref_of)"
+}
+
+test_git_target_root_through_symlink() {
+  setup_wb
+  ln -s "$HOME/t" "$HOME/tlink"
+  # a link to the root is the same root after canonical paths
+  ss_wb_git "$HOME/b.bundle" "$HOME/tlink" "$REF" 0 "$HOME/t"
+  assert_eq "$(git -C "$HOME/src" rev-parse HEAD)" "$(ref_of)"
 }
 
 test_git_bundle_branch_ambiguous() {

@@ -141,6 +141,8 @@ ss_wb_git() {
   [ "$(git -C "$to" rev-parse --is-inside-work-tree 2>/dev/null)" = true ] \
     || { _ss_wb_git_fail "target missing" "$to" "$ref"; return 1; }
   to=$(_ss_canon "$to")
+  [ "$(_ss_canon "$(git -C "$to" rev-parse --show-toplevel 2>/dev/null)")" = "$to" ] \
+    || { _ss_wb_git_fail "target is not a repository root" "$to" "$ref"; return 1; }
   _ss_under "$to" "$roots" || { _ss_wb_git_fail "target not in sync input" "$to" "$ref"; return 1; }
 
   heads=$(git -C "$to" bundle list-heads "$bundle" 2>/dev/null) \
