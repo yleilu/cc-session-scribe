@@ -62,7 +62,7 @@ test_sync_global_adds_dispatch_sessions() {
   out=$(ss_sync_list "$G" "$J" "$(ss_claude_root)" '{}')
   assert_contains "$out" "transcript	$HOME/.claude/projects/P/s1.jsonl"
   assert_contains "$out" "transcript	$HOME/.claude/projects/Q/s2.jsonl"
-  assert_contains "$out" "transcript	$HOME/.claude/projects/Q/s2/tool.txt"
+  assert_contains "$out" "text	$HOME/.claude/projects/Q/s2/tool.txt"
   assert_not_contains "$out" s3.jsonl
   assert_eq 2 "$(printf '%s\n' "$out" | grep -c '\.jsonl$')"
 }
@@ -113,7 +113,7 @@ test_sync_path_kinds() {
   echo x > "$HOME/extra/b.txt"
   echo x > "$HOME/one.md"
   out=$(ss_sync_list "$P" "$J" "$HOME/plain" '{"sync":["~/extra/","~/one.md"]}')
-  assert_contains "$out" "transcript	$HOME/extra/sub/a.jsonl"
+  assert_contains "$out" "text	$HOME/extra/sub/a.jsonl"
   assert_contains "$out" "file	$HOME/extra/b.txt"
   assert_contains "$out" "file	$HOME/one.md"
 }
@@ -132,8 +132,9 @@ test_redact_four_rules() {
 
 test_redact_open_key_block() {
   load_lib
+  # With no END line, the block runs to the end of the input (fail closed).
   out=$(printf '%s\n' 'x -----BEGIN PRIVATE KEY-----MIIE' 'next' | ss_redact)
-  assert_eq "x [REDACTED]${SS_NL}next" "$out"
+  assert_eq "x [REDACTED]" "$out"
 }
 
 test_redact_keeps_normal_text() {
@@ -272,16 +273,17 @@ test_other_session_lines_ignored() {
 
 test_mount_paths_count_session_lines() {
   load_lib
-  mkdir -p /tmp/ss-out.$$
-  o="/tmp/ss-out.$$/o.txt"
-  echo o > "$o"
-  echo a > "$HOME/a.txt"
+  S=$HOME
+  mkdir -p "$S/out" "$S/h"
+  echo o > "$S/out/o.txt"
+  echo a > "$S/h/a.txt"
+  HOME="$S/h"
   up "$HOME/old" 1 h sid
   up "$HOME/old2" 1 h sid-other
-  { printf 'file\t%s\n' "$HOME/a.txt"; printf 'file\t%s\n' "$o"; } > "$HOME/list"
-  plan_of sid "$HOME/list"
-  rm -rf "/tmp/ss-out.$$"
-  assert_eq "/s2/file/a.txt${SS_NL}/s3/file/tmp/ss-out.$$/o.txt" "$(col 7)"
+  { printf 'file\t%s\n' "$HOME/a.txt"; printf 'file\t%s\n' "$S/out/o.txt"; } > "$S/list"
+  ss_plan_uploads "$P" "$J" sid "$S/list" > "$S/plan"
+  HOME=$S
+  assert_eq "/s2/file/a.txt${SS_NL}/s3/file/${S#/}/out/o.txt" "$(col 7)"
 }
 
 test_skip_over_max() {
@@ -344,4 +346,94 @@ test_plan_full_bundle_before_incremental() {
     printf 'bundle\t/b/full-1.bundle\t/b/full-1.bundle\t0\t1\ttips:a\t/s2/bundle/f\n'
   } > "$HOME/plan"
   assert_contains "$(ss_batch "$HOME/plan" 1)" full-1.bundle
+}
+
+test_sync_projects_classification() {
+  load_lib
+  mk_repo "$HOME/r"
+  R=$(_ss_canon "$HOME/r")
+  d="$HOME/.claude/projects/$(ss_encode "$R")"
+  mkdir -p "$d/memory" "$HOME/extra"
+  mk_transcript "$d/s1.jsonl" 1
+  echo m > "$d/memory/m.md"
+  printf 'no newline' > "$d/tool.txt"
+  mk_transcript "$HOME/extra/a.jsonl" 1
+  echo b > "$HOME/extra/b.txt"
+  out=$(ss_sync_list "$P" "$J" "$R" '{"sync":["~/extra"]}')
+  assert_contains "$out" "transcript	$d/s1.jsonl"
+  assert_contains "$out" "text	$d/memory/m.md"
+  assert_contains "$out" "text	$d/tool.txt"
+  assert_contains "$out" "text	$HOME/extra/a.jsonl"
+  assert_contains "$out" "file	$HOME/extra/b.txt"
+}
+
+test_text_file_no_final_newline_uploads_whole() {
+  load_lib
+  f="$HOME/tool.txt"
+  printf 'abc' > "$f"
+  list_of text "$f"
+  plan_of sid "$HOME/list"
+  assert_eq "text	$f	$f	0	3	$(hash_of "$f")" "$(cut -f1-6 "$HOME/plan")"
+  printf 'abcd' > "$f"
+  up "$f" 4 "$(hash_of "$f")" sid
+  plan_of sid "$HOME/list"
+  assert_lines 0 "$HOME/plan"
+}
+
+test_sync_list_fails_closed_on_bad_deny() {
+  load_lib
+  mkdir -p "$HOME/plain" "$HOME/extra"
+  echo x > "$HOME/extra/notes.md"
+  rc=0
+  out=$(ss_sync_list "$P" "$J" "$HOME/plain" '{"sync":["~/extra"],"deny":"secret*"}') || rc=$?
+  assert_ne 0 "$rc"
+  assert_eq '' "$out"
+  rc=0
+  out=$(ss_sync_list "$P" "$J" "$HOME/plain" 'not json') || rc=$?
+  assert_ne 0 "$rc"
+  assert_eq '' "$out"
+  assert_contains "$(ss_sync_list "$P" "$J" "$HOME/plain" '{"sync":["~/extra"],"deny":["secret*"]}')" notes.md
+}
+
+test_sync_skip_logs_pid_job_path() {
+  load_lib
+  mkdir -p "$HOME/plain" "$HOME/extra"
+  echo x > "$HOME/extra/a${SS_NL}b"
+  echo x > "$HOME/extra/ok.md"
+  out=$(ss_sync_list "$P" "$J" "$HOME/plain" '{"sync":["~/extra"]}')
+  assert_contains "$out" ok.md
+  assert_contains "$(log_text)" "$P $J sync-skip reason=bad-name path=$HOME/extra/a b"
+}
+
+test_redact_multiline_pem_text() {
+  load_lib
+  out=$(printf '%s\n' a '-----BEGIN RSA PRIVATE KEY-----' MIIEabc 'def+/=' '-----END RSA PRIVATE KEY-----' b | ss_redact)
+  assert_eq "a${SS_NL}[REDACTED]${SS_NL}b" "$out"
+}
+
+test_redact_multiline_pem_jsonl() {
+  load_lib
+  out=$(printf '%s\n' '{"a":"x -----BEGIN PRIVATE KEY-----' MIIE '-----END PRIVATE KEY-----"}' '{"b":1}' | ss_redact)
+  assert_eq "{\"a\":\"x [REDACTED]${SS_NL}\"}${SS_NL}{\"b\":1}" "$out"
+  assert_not_contains "$out" MIIE
+}
+
+test_part_end_holds_open_block() {
+  load_lib
+  f="$HOME/t.jsonl"
+  printf '%s\n' l1 '-----BEGIN PRIVATE KEY-----' MIIE > "$f"
+  assert_eq 3 "$(ss_part_end "$f" 0)"
+  printf '%s\n' '-----END PRIVATE KEY-----' l5 >> "$f"
+  assert_eq "$(size_of "$f")" "$(ss_part_end "$f" 0)"
+  assert_eq "$(size_of "$f")" "$(ss_part_end "$f" 3)"
+}
+
+test_plan_part_stops_before_open_block() {
+  load_lib
+  t="$HOME/t.jsonl"
+  printf '%s\n' '{"a":1}' '{"k":"-----BEGIN PRIVATE KEY-----' MIIE > "$t"
+  list_of transcript "$t"
+  plan_of sid "$HOME/list"
+  assert_eq 8 "$(col 5)"
+  assert_eq "$(head -c 8 "$t" | ss_hash)" "$(col 6)"
 }

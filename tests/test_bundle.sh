@@ -109,3 +109,17 @@ test_bundle_over_max_skipped() {
   assert_contains "$(log_text)" 'skip-large path='
   assert_eq '' "$(ls "$SS_STATE_DIR/$P/$J/bundles")"
 }
+
+test_bundle_excludes_stash() {
+  setup_bundle
+  echo 'K=1' > "$HOME/r/.env"
+  git -C "$HOME/r" stash -q -u
+  git -C "$HOME/r" rev-parse -q --verify refs/stash >/dev/null
+  ss_bundle_make "$HOME/r" - "$HOME/b5"
+  heads=$(git -C "$HOME/r" bundle list-heads "$HOME/b5")
+  assert_contains "$heads" refs/heads/main
+  assert_not_contains "$heads" stash
+  git clone -q "$HOME/b5" "$HOME/clone"
+  assert_no_file "$HOME/clone/.env"
+  assert_eq '' "$(git -C "$HOME/clone" log --all --format=%H -- .env)"
+}
