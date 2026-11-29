@@ -20,4 +20,9 @@ args=''
 for a in "$@"; do
   args="$args $(printf '%q' "$a")"
 done
-ssh "$SS_VM" "cd ~/cc-session-scribe-dev && bash tests/run.sh$args"
+# SS_BASH (default bash) runs the runner and each test. A local $HOME prefix is
+# read as the remote $HOME, so SS_BASH=~/opt/bash-3.2/bin/bash works from the Mac.
+sb="${SS_BASH:-bash}"
+case "$sb" in "$HOME"/*) sb="\$HOME/${sb#"$HOME"/}" ;; esac
+# A bash shim first on PATH makes "env bash" in a script resolve to the same bash.
+ssh "$SS_VM" "cd ~/cc-session-scribe-dev && sb=\$(command -v $sb) && mkdir -p .shim && ln -sf \"\$sb\" .shim/bash && PATH=\"\$PWD/.shim:\$PATH\" \"\$sb\" tests/run.sh$args"

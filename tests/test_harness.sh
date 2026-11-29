@@ -90,7 +90,12 @@ test_run_suite_needs_ss_vm() {
   assert_contains "$(cat "$HOME/rsync.log")" '-az --delete --exclude=.git'
   assert_contains "$(cat "$HOME/rsync.log")" "--filter=:- .gitignore"
   assert_contains "$(cat "$HOME/rsync.log")" 'vmhost:~/cc-session-scribe-dev/'
-  assert_contains "$(cat "$HOME/ssh.log")" 'bash tests/run.sh a b\ c'
+  assert_contains "$(cat "$HOME/ssh.log")" '"$sb" tests/run.sh a b\ c'
+  assert_contains "$(cat "$HOME/ssh.log")" 'sb=$(command -v bash)'
+  # SS_BASH names the bash of the runner. A local $HOME prefix becomes the remote $HOME.
+  : > "$HOME/ssh.log"
+  SS_BASH="$HOME/opt/bash-3.2/bin/bash" SS_VM=vmhost PATH="$HOME/bin:$PATH" bash "$HOME/wt/tests/vm/run-suite.sh" a >/dev/null 2>&1 || true
+  assert_contains "$(cat "$HOME/ssh.log")" 'sb=$(command -v $HOME/opt/bash-3.2/bin/bash)'
 }
 
 test_stub_key_skips_global_flags() {

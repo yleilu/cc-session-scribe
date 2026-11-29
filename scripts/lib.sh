@@ -5,7 +5,7 @@
 # Runs under bash 3.2 (macOS) and bash 4+ (Linux).
 
 # --- Plugin root (overview -> Plugin root) ---
-SS_LIB_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
+SS_LIB_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SS_PLUGIN_ROOT="${SS_PLUGIN_ROOT:-$(dirname "$SS_LIB_DIR")}"
 
 # --- Local state (overview -> Local state) ---
@@ -110,10 +110,12 @@ ss_lock_dir() { printf '%s/%s\n' "$SS_LOCKS_DIR" "$1"; }
 
 # _ss_lock_write_pid <dir>: write "<pid> <start>" of the calling shell, with an atomic rename.
 _ss_lock_write_pid() {
-  local dir="$1" me
+  local dir="$1" me start
   me=$(ss_mypid)
   [ -n "$me" ] || return 1
-  printf '%s %s\n' "$me" "$(_ss_lstart "$me")" > "$dir/.pid.new" 2>/dev/null || return 1
+  start=$(_ss_lstart "$me")
+  [ -n "$start" ] || return 1
+  printf '%s %s\n' "$me" "$start" > "$dir/.pid.new" 2>/dev/null || return 1
   mv "$dir/.pid.new" "$dir/pid" 2>/dev/null || return 1
 }
 

@@ -1,7 +1,7 @@
 # Tests of scripts/lib.sh: paths, time, log, locks, TSV files, ledger.
 
 test_plugin_root_without_env() {
-  unset SS_PLUGIN_ROOT
+  unset SS_PLUGIN_ROOT CLAUDE_PLUGIN_ROOT
   load_lib
   assert_eq "$REPO" "$SS_PLUGIN_ROOT"
 }
@@ -84,12 +84,16 @@ test_lock_no_pid_file_age() {
 
 test_lock_pid_is_subshell_pid() {
   load_lib
-  local got
-  got=$(ss_lock_take a 1; cut -d' ' -f1 "$SS_LOCKS_DIR/a/pid")
-  assert_ne "$$" "$got"
-  # positive: ss_mypid names the shell that runs the substitution, so it equals the PID in the file
-  ss_lock_take b 1
-  assert_eq "$(ss_mypid)" "$(cut -d' ' -f1 "$SS_LOCKS_DIR/b/pid")"
+  local held
+  # a holder that ends with no ss_lock_drop: the PID file names that holder, not an ancestor
+  ( ss_lock_take a 1 ) || fail "the holder did not take the lock"
+  held=$(cut -d' ' -f1 "$SS_LOCKS_DIR/a/pid")
+  assert_exit 1 kill -0 "$held"
+  ss_lock_take a 1
+  assert_eq "$(ss_mypid)" "$(cut -d' ' -f1 "$SS_LOCKS_DIR/a/pid")"
+  # positive: a live holder keeps its lock against the same call
+  hold_lock b 3
+  assert_exit 1 ss_lock_take b 1
 }
 
 test_with_lock_runs_and_releases() {
