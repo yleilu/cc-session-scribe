@@ -141,10 +141,11 @@ _ss_lock_write_pid() {
 }
 
 # ss_lock_is_stale <dir>: exit 0 when no live process holds the lock.
-# With a PID file: stale when the PID is not alive, or its start time differs
-# (the PID was reused). With no valid PID file: stale when the dir is older than 60 s.
+# With a PID file: stale when the PID is not alive, or its start time differs (the PID was
+# reused), and the PID file still holds the same line after that check. With no valid PID file:
+# stale when the dir is older than 60 s.
 ss_lock_is_stale() {
-  local dir="$1" line pid start
+  local dir="$1" line pid start now
   line=$(head -n 1 "$dir/pid" 2>/dev/null) || line=''
   pid=${line%% *}
   case "$pid" in
@@ -154,14 +155,24 @@ ss_lock_is_stale() {
       ;;
   esac
   if [ "$line" = "$pid" ]; then start=''; else start=${line#* }; fi
-  kill -0 "$pid" 2>/dev/null || return 0
-  [ "$(_ss_lstart "$pid")" = "$start" ] && return 1
-  return 0
+  if kill -0 "$pid" 2>/dev/null; then
+    now=$(_ss_lstart "$pid")
+    # A live PID with no start time is a process that exits now: it is stale only after it is gone.
+    if [ -z "$now" ]; then kill -0 "$pid" 2>/dev/null && return 1
+    elif [ "$now" = "$start" ]; then return 1; fi
+  fi
+  # The holder is gone. A holder that dropped its lock moved the dir away first, so the lock is
+  # stale only when the dir still holds the same PID line. A different line or no dir is a new
+  # holder or a free lock.
+  [ "$(head -n 1 "$dir/pid" 2>/dev/null)" = "$line" ]
 }
 
 # _ss_lock_takeover <dir>: exit 0 when this shell now owns a stale lock.
-# The claim dir <dir>.claim is outside the lock dir, so that it does not change the
-# age of the lock dir. Only one contender wins the claim, and it checks again under the claim.
+# The claim dir <dir>.claim is outside the lock dir, so that it does not change the age of the
+# lock dir. Only one contender holds the claim. A live holder drops its lock with one atomic move
+# (ss_lock_drop), so a lock dir that stays stale under the claim belongs to a holder that died
+# with no drop, and nothing else changes it. The contender moves it away, then takes the lock
+# with mkdir, the same as a free lock. It never writes into a lock dir that it did not make.
 _ss_lock_takeover() {
   local dir="$1" claim="$1.claim"
   ss_lock_is_stale "$dir" || return 1
@@ -169,18 +180,26 @@ _ss_lock_takeover() {
     [ -n "$(find "$claim" -maxdepth 0 -mmin +1 2>/dev/null)" ] && rm -rf "$claim"
     return 1
   fi
-  if ss_lock_is_stale "$dir" && _ss_lock_write_pid "$dir"; then
-    rmdir "$claim" 2>/dev/null
-    return 0
-  fi
+  ss_lock_is_stale "$dir" && _ss_lock_remove "$dir"
   rmdir "$claim" 2>/dev/null
-  return 1
+  mkdir "$dir" 2>/dev/null || return 1
+  _ss_lock_write_pid "$dir" || { _ss_lock_remove "$dir"; return 1; }
+}
+
+# _ss_lock_remove <dir>: move the dir out of the lock path in one step, then remove it. A reader
+# never sees a lock dir that is half removed.
+_ss_lock_remove() {
+  local t
+  [ -d "$1" ] || return 0
+  t=$(mktemp -d "$SS_LOCKS_DIR/.gone.XXXXXX" 2>/dev/null) || { rm -rf "$1"; return 0; }
+  mv "$1" "$t/" 2>/dev/null || true
+  rm -rf "$t"
 }
 
 _ss_lock_try() {
   local dir="$1"
   if mkdir "$dir" 2>/dev/null; then
-    _ss_lock_write_pid "$dir" || { rm -rf "$dir"; return 1; }
+    _ss_lock_write_pid "$dir" || { _ss_lock_remove "$dir"; return 1; }
     return 0
   fi
   _ss_lock_takeover "$dir"
@@ -202,7 +221,7 @@ ss_lock_take() {
 }
 
 ss_lock_drop() {
-  rm -rf "$(ss_lock_dir "$1")" 2>/dev/null
+  _ss_lock_remove "$(ss_lock_dir "$1")"
   return 0
 }
 

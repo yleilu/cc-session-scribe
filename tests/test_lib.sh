@@ -295,7 +295,7 @@ _contend() {
   ss_lock_take "$1" 20 || { echo "no-take $2" >> "$HOME/overlap"; return 0; }
   mkdir "$HOME/inside" 2>/dev/null || echo "overlap $2" >> "$HOME/overlap"
   n=$(cat "$HOME/count")
-  sleep 0.05
+  sleep "${CONTEND_SLEEP:-0.05}"
   echo $((n + 1)) > "$HOME/count"
   rmdir "$HOME/inside"
   ss_lock_drop "$1"
@@ -311,6 +311,22 @@ test_lock_contention_many_takers() {
   assert_eq '' "$(cat "$HOME/overlap")"
   assert_eq 8 "$(cat "$HOME/count")"
   assert_no_file "$SS_LOCKS_DIR/c"
+}
+
+# Holders that exit at once after the drop: a contender can read a live PID with no start time
+# (the holder exits between kill -0 and ps). A takeover must never write into a lock dir that a
+# new holder made in that time.
+test_lock_no_double_hold_when_holders_exit() {
+  local r i
+  load_lib
+  : > "$HOME/overlap"
+  for r in 1 2 3 4 5 6; do
+    echo 0 > "$HOME/count"
+    for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16; do ( _contend x "$r.$i" ) & done
+    wait
+    [ "$(cat "$HOME/count")" = 16 ] || echo "lost round $r: $(cat "$HOME/count")" >> "$HOME/overlap"
+  done
+  assert_eq '' "$(cat "$HOME/overlap")"
 }
 
 test_lock_contention_two_stale_takeovers() {
