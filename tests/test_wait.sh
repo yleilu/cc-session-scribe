@@ -121,13 +121,50 @@ test_wait_waits_for_sender_lock() {
   assert_no_file "$SS_LOCKS_DIR/send.$PID.j"
 }
 
-test_wait_skips_collect_without_sender_lock() {
+# The lock wait has no bound: the holder keeps the lock longer than SS_WAIT_BOUND_SECS, and the
+# waiter still collects after the release (overview -> Locks).
+test_wait_lock_wait_outlasts_bound() {
   setup_wait
   SS_WAIT_BOUND_SECS=1
-  hold_lock "send.$PID.j" 4
+  hold_lock "send.$PID.j" 3
   wait_r dream - 0
-  assert_eq 0 "$(list_calls)"
-  assert_contains "$(log_text)" 'wait-skip reason=sender-lock'
+  assert_eq 1 "$(list_calls)"
+  assert_not_contains "$(log_text)" wait-skip
+}
+
+# A stale idle status of the retrieve, with only session.status_running after the processed
+# message, is not the end of the turn. The idle of the earlier turn does not count.
+test_wait_stale_idle_keeps_waiting() {
+  setup_wait
+  no_stream
+  printf '%s\n' \
+    '{"id":"sevt_01TEST220","processed_at":"2026-11-28T21:29:00.000000Z","stop_reason":{"type":"end_turn"},"type":"session.status_idle"}' \
+    '{"content":[{"text":"phase: dream","type":"text"}],"id":"sevt_01TEST221","processed_at":"2026-11-28T21:30:00.100000Z","type":"user.message"}' \
+    '{"id":"sevt_01TEST222","processed_at":"2026-11-28T21:30:00.200000Z","type":"session.status_running"}' |
+    stub_ant_reply beta:sessions:events.list -
+  wait_r dream - 0
+  assert_eq 2 "$(event_lists)"
+  assert_eq 1 "$(list_calls)"
+  assert_contains "$(log_text)" 'turn status=idle stop_reason=end_turn'
+}
+
+test_wait_failed_first_list_keeps_waiting() {
+  setup_wait
+  no_stream
+  stub_ant_reply beta:sessions:events.list - 1 <<< '{"error":"overloaded"}'
+  wait_r dream - 0
+  assert_eq 2 "$(event_lists)"
+  assert_eq 1 "$(list_calls)"
+}
+
+test_wait_error_message_one_line() {
+  setup_wait
+  no_stream
+  events_plus events-s2.jsonl '{"error":{"message":"line one\nline two","type":"unknown_error"},"id":"sevt_01TEST903","processed_at":"2026-11-28T17:00:00.000000Z","type":"session.error"}' |
+    stub_ant_default beta:sessions:events.list -
+  wait_r dream - 0
+  assert_contains "$(log_text)" 'session-error message=line one line two'
+  assert_eq 1 "$(grep -c session-error "$SS_LOG")"
 }
 
 test_wait_advance_warning() {
@@ -253,6 +290,16 @@ EOS
   export PATH
 }
 
+# assert_dead <pid>: the process ends within 2 s (40 tries of 0.05 s).
+assert_dead() {
+  local n=0
+  while kill -0 "$1" 2>/dev/null; do
+    n=$((n + 1))
+    if [ "$n" -gt 40 ]; then kill "$1"; fail "the stream process $1 is still open"; fi
+    sleep 0.05
+  done
+}
+
 test_wait_kills_stream() {
   local p
   setup_wait
@@ -260,8 +307,10 @@ test_wait_kills_stream() {
   wait_r dream - 0
   wait_for_path "$HOME/.stub/stream.pid"
   p=$(cat "$HOME/.stub/stream.pid")
-  if kill -0 "$p" 2>/dev/null; then kill "$p"; fail "the stream process $p is still open"; fi
+  assert_dead "$p"
   assert_eq 1 "$(list_calls)"
+  # The stop of the stream is normal, so it logs no ant error.
+  assert_not_contains "$(log_text)" ant-error
 }
 
 test_wait_bound_kills_stream() {
@@ -273,6 +322,6 @@ test_wait_bound_kills_stream() {
   wait_r dream - 0
   wait_for_path "$HOME/.stub/stream.pid"
   p=$(cat "$HOME/.stub/stream.pid")
-  if kill -0 "$p" 2>/dev/null; then kill "$p"; fail "the stream process $p is still open"; fi
+  assert_dead "$p"
   assert_contains "$(log_text)" 'wait-bound status=running'
 }

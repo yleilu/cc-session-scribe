@@ -4,6 +4,7 @@
 #   wait <project-id> <project-root> <job> <sid> <scribe|dream> <fingerprint|-> <more 0|1>
 # The sender forks it with stdin from /dev/null. It is bash plus ant, never a claude process.
 # Exit: 0 after the collect, at the bound or on a skip. 2 a usage error.
+# The stream is the one ant call outside ss_ant: ss_ant would log the kill as an ant error.
 set -uo pipefail
 SS_SELF_DIR="$(cd "$(dirname "$0")" && pwd)"
 . "$SS_SELF_DIR/lib.sh"
@@ -49,7 +50,10 @@ W_TMP=$(mktemp -d "${TMPDIR:-/tmp}/ss-wait.XXXXXX") || { ss_log "$W_PID" "$W_JOB
 : > "$W_TMP/denied"
 
 # --- Step 1: the stream, then the list, merged by event ID ---
-ss_ant beta:sessions:events stream --session-id "$W_SID" --format jsonl > "$W_TMP/stream" 2>/dev/null &
+# The subshell execs ant, so $! is the ant process. The kill at the end is a normal stop, and
+# no wrapper logs it as an ant error. The stdin is closed, the same as in ss_ant.
+(exec ant beta:sessions:events stream --session-id "$W_SID" --format jsonl </dev/null) \
+  > "$W_TMP/stream" 2>/dev/null &
 W_STREAM=$!
 
 # _merge: the events of the list, then each stream event that the list does not hold yet. The
@@ -65,14 +69,19 @@ _merge() {
 # _ev <jq-filter>: the filter over the merged events, as one array.
 _ev() { jq -sr "$1" "$W_TMP/events"; }
 
-# The stop reason type of the last session.status_idle, or "-".
-_last_stop() { _ev '[.[] | select(.type == "session.status_idle")] | last | .stop_reason.type // "-"'; }
+# _turn_idle: the last session.status_idle after the last user.message, or null. The turn is
+# each event after the last user.message (D12). An idle of an earlier turn does not count.
+SS_TURN_IDLE='(map(.type) | rindex("user.message") // -1) as $u
+  | [to_entries[] | select(.key > $u and .value.type == "session.status_idle") | .value] | last'
+
+# The stop reason type of the idle of the turn, or "-".
+_last_stop() { _ev "$SS_TURN_IDLE | .stop_reason.type // \"-\""; }
 
 # --- Step 2: one deny for each tool call that waits for confirmation ---
 _deny() {
   local id
   [ "$(_last_stop)" = requires_action ] || return 0
-  for id in $(_ev '[.[] | select(.type == "session.status_idle")] | last | (.stop_reason.event_ids // [])[]'); do
+  for id in $(_ev "$SS_TURN_IDLE | (.stop_reason.event_ids // [])[]"); do
     [[ "$id" =~ ^[A-Za-z0-9_-]+$ ]] || continue
     ! grep -Fxq -- "$id" "$W_TMP/denied" || continue
     if ss_ant beta:sessions:events send --session-id "$W_SID" --format json \
@@ -88,7 +97,7 @@ _done() {
   [ "$1" = terminated ] && return 0
   [ "$1" = idle ] || return 1
   ss_all_processed "$W_TMP/events" || return 1
-  [ "$(_last_stop)" != requires_action ] || return 1
+  case "$(_last_stop)" in - | requires_action) return 1 ;; esac
   [ "$(_ev '[.[] | select(.type | startswith("session.status_"))] | last | .type // ""')" != session.status_rescheduled ]
 }
 
@@ -120,7 +129,7 @@ _stop_stream
 stop=$(_last_stop)
 ss_log "$W_PID" "$W_JOB" turn "status=$status" "stop_reason=$stop" "session=$W_SID"
 _ev '(map(.type) | rindex("user.message") // 0) as $u | .[$u:][] | select(.type == "session.error")
-  | (.error.message // .message // (.error | tostring))' |
+  | (.error.message // .message // (.error | tostring)) | gsub("[\\r\\n\\t]"; " ")' |
   while IFS= read -r msg; do ss_log "$W_PID" "$W_JOB" session-error "message=$msg"; done
 [ "$stop" != budget_reached ] || ss_log "$W_PID" "$W_JOB" budget-reached "session=$W_SID"
 
@@ -128,10 +137,9 @@ _ev '(map(.type) | rindex("user.message") // 0) as $u | .[$u:][] | select(.type 
 # waiter does nothing for compact-after-dream and compact-at.
 
 # --- Step 5: the collect, under the sender lock. A write-back error goes to the notice file. ---
-if ! ss_lock_take "send.$W_PID.$W_JOB" "$SS_WAIT_BOUND_SECS"; then
-  ss_log "$W_PID" "$W_JOB" wait-skip reason=sender-lock "session=$W_SID"
-  exit 0
-fi
+# The wait for the lock has no bound: no other process collects this turn (overview -> Locks).
+# A dead holder frees the lock through the stale-lock rule of ss_lock_take.
+until ss_lock_take "send.$W_PID.$W_JOB" "$SS_LOCK_WAIT"; do :; done
 W_LOCK="send.$W_PID.$W_JOB"
 out=$(ss_collect "$W_PID" "$W_JOB" "$W_ROOT" "$W_SID") || ss_log "$W_PID" "$W_JOB" collect-error "session=$W_SID"
 ss_lock_drop "$W_LOCK"
