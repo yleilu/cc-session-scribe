@@ -21,6 +21,27 @@ test_encode() {
   assert_eq -a-b-c "$(ss_encode /a/b_c)"
 }
 
+# Claude Code 2.1.285 on the VM (2026-11-29) names the dir of "/x/a_b c <e-acute>.x" as
+# -x-a-b-c---x and the dir of "/x/e<grinning face>f" as -x-e--f: one "-" for each UTF-16 unit.
+# The locale must not change the result. In en_US.UTF-8, [A-Za-z] of GNU sed holds the e-acute.
+test_encode_non_ascii_each_locale() {
+  load_lib
+  local l e=$'\xc3\xa9' face=$'\xf0\x9f\x98\x80'
+  for l in C C.UTF-8 en_US.UTF-8; do
+    assert_eq -x-a-b-c---x "$(LC_ALL=$l ss_encode "/x/a_b c $e.x")"
+    assert_eq -x-e--f "$(LC_ALL=$l ss_encode "/x/e${face}f")"
+  done
+}
+
+# Positive twin: the ASCII letters, digits and "-" stay in each locale.
+test_encode_ascii_kept_each_locale() {
+  load_lib
+  local l
+  for l in C C.UTF-8 en_US.UTF-8; do
+    assert_eq -Ab-09-z "$(LC_ALL=$l ss_encode /Ab-09.z)"
+  done
+}
+
 test_claude_root_and_id() {
   load_lib
   mkdir -p "$HOME/.claude"

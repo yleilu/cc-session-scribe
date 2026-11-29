@@ -33,9 +33,12 @@ ss_roots() {
   fi
 }
 
-# ss_encode <path>: each character outside [A-Za-z0-9-] becomes -.
+# ss_encode <path>: each character outside [A-Za-z0-9-] becomes one - for each UTF-16 unit, the
+# same as Claude Code: a 4-byte UTF-8 character gives --. It reads bytes in the C locale, so
+# that no locale changes the result: drop each continuation byte, then change each other byte.
 ss_encode() {
-  printf '%s\n' "$1" | sed 's/[^A-Za-z0-9-]/-/g'
+  local lead4=$'\xf0'-$'\xf7' cont=$'\x80'-$'\xbf'
+  printf '%s\n' "$1" | LC_ALL=C sed -e "s/[$lead4]/--/g" -e "s/[$cont]//g" -e 's/[^A-Za-z0-9-]/-/g'
 }
 
 # ss_claude_root: the canonical ~/.claude project root.
