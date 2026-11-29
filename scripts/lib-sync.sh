@@ -1,0 +1,264 @@
+#!/usr/bin/env bash
+# lib-sync.sh: the sync list, the redaction, the transcript parts, the repository bundles, the
+# upload plan and the batches. Sourced by lib.sh. Serves docs/specs/scribe.md -> Sync in,
+# Resource lifecycle, Upload safety: the deny list and the redaction.
+# The caller of ss_plan_uploads holds the sender lock of the job pair.
+# bash 3.2: no associative arrays, no mapfile. Each TSV loop reads whole lines and uses cut.
+
+# --- The sync list ---
+
+# ss_cc_dirs <project-root> <merge|separate>: each existing dir under ~/.claude/projects/ of
+# the project. Under merge: the main root and each worktree of git worktree list.
+ss_cc_dirs() {
+  local root="$1" mode="${2:-merge}" d
+  {
+    printf '%s\n' "$root"
+    if [ "$mode" != separate ]; then
+      git -C "$root" worktree list --porcelain 2>/dev/null </dev/null | sed -n 's/^worktree //p'
+    fi
+  } | while IFS= read -r d; do
+    d="$HOME/.claude/projects/$(ss_encode "$(_ss_canon "$d")")"
+    [ -d "$d" ] && printf '%s\n' "$d"
+  done | awk '!seen[$0]++'
+}
+
+# _ss_list_emit <path> <relpath> <transcript|file|auto>: one sync list line, unless the deny
+# list matches. The caller sets SS_DENY_X (the extra patterns of the job).
+_ss_list_emit() {
+  local k="$3"
+  if ! _ss_plain "$1"; then
+    ss_log - - sync-skip reason=bad-name
+    return 0
+  fi
+  ss_deny_match "$2" ${SS_DENY_X[@]+"${SS_DENY_X[@]}"} && return 0
+  if [ "$k" = auto ]; then
+    case "$1" in "$HOME/.claude/projects/"* | *.jsonl) k=transcript ;; *) k=file ;; esac
+  fi
+  printf '%s\t%s\n' "$k" "$1"
+}
+
+# _ss_list_tree <file-or-dir> <kind>: each file of the tree, in sorted order.
+_ss_list_tree() {
+  local top="$1" f
+  if [ -f "$top" ]; then
+    _ss_list_emit "$top" "${top##*/}" "$2"
+    return 0
+  fi
+  [ -d "$top" ] || return 0
+  find "$top" -type f -print0 2>/dev/null | LC_ALL=C sort -z | while IFS= read -r -d '' f; do
+    _ss_list_emit "$f" "${f#"$top"/}" "$2"
+  done
+}
+
+# _ss_list_global <project-id> <job>: the transcript files of each session with a dispatch file.
+_ss_list_global() {
+  local s sid d
+  for s in "$SS_STATE_DIR/$1/$2/dispatch"/*; do
+    [ -f "$s" ] || continue
+    sid=${s##*/}
+    for d in "$HOME/.claude/projects"/*; do
+      [ -f "$d/$sid.jsonl" ] && _ss_list_emit "$d/$sid.jsonl" "$sid.jsonl" transcript
+      [ -d "$d/$sid" ] && _ss_list_tree "$d/$sid" transcript
+    done
+  done
+}
+
+# ss_sync_list <project-id> <job> <project-root> <keys-json>: TSV "<kind>\t<abs-path>", with
+# kind bundle, transcript or file. Each path once.
+ss_sync_list() {
+  local pid="$1" job="$2" root="$3" keys="$4" wt p
+  SS_DENY_X=()
+  while IFS= read -r p; do [ -n "$p" ] && SS_DENY_X+=("$p"); done < <(_ss_deny_extras "$keys" 2>/dev/null)
+  wt=$(printf '%s' "$keys" | jq -r '.worktrees // "merge"' 2>/dev/null) || wt=merge
+  {
+    git -C "$root" rev-parse --git-dir >/dev/null 2>&1 </dev/null && printf 'bundle\t%s\n' "$root"
+    ss_cc_dirs "$root" "$wt" | while IFS= read -r p; do _ss_list_tree "$p" transcript; done
+    [ "$root" != "$(ss_claude_root)" ] || _ss_list_global "$pid" "$job"
+    printf '%s' "$keys" | jq -r '(.sync // [])[] | strings' 2>/dev/null | while IFS= read -r p; do
+      case "$p" in
+        '~') p=$HOME ;;
+        '~/'*) p="$HOME/${p#'~/'}" ;;
+        /*) ;;
+        *) p="$root/$p" ;;
+      esac
+      [ "$p" = / ] || p=${p%/}
+      [ -e "$p" ] || { ss_log "$pid" "$job" sync-path-missing "path=$p"; continue; }
+      _ss_list_tree "$p" auto
+    done
+  } | awk -F'\t' '!seen[$2]++'
+}
+
+# --- The redaction (a fixed list that the framework keeps) ---
+ss_redact() {
+  LC_ALL=C sed -E \
+    -e 's/sk-ant-[A-Za-z0-9_-]{8,}/[REDACTED]/g' \
+    -e 's/github_pat_[A-Za-z0-9_]{20,}/[REDACTED]/g' \
+    -e 's/gh[pousr]_[A-Za-z0-9]{20,}/[REDACTED]/g' \
+    -e 's/AKIA[0-9A-Z]{16}/[REDACTED]/g' \
+    -e 's/xox[abprs]-[A-Za-z0-9-]{10,}/[REDACTED]/g' \
+    -e 's/-----BEGIN [A-Z ]*PRIVATE KEY-----[^-]*-----END [A-Z ]*PRIVATE KEY-----/[REDACTED]/g' \
+    -e 's/-----BEGIN [A-Z ]*PRIVATE KEY-----.*/[REDACTED]/'
+}
+
+# --- Transcript parts ---
+
+# ss_part_end <file> <offset>: the end offset of the last complete line after the offset.
+ss_part_end() {
+  local f="$1" off="$2" tmp size end
+  tmp=$(mktemp "${TMPDIR:-/tmp}/ss-part.XXXXXX") || return 1
+  tail -c +$((off + 1)) "$f" > "$tmp" 2>/dev/null || { rm -f "$tmp"; return 1; }
+  size=$(wc -c < "$tmp" | tr -d ' ')
+  if [ "$size" = 0 ] || [ -z "$(tail -c 1 "$tmp")" ]; then
+    end=$((off + size))
+  else
+    end=$((off + size - $(tail -n 1 "$tmp" | wc -c)))
+  fi
+  rm -f "$tmp"
+  printf '%s\n' "$end"
+}
+
+# --- Repository bundles ---
+
+# ss_bundle_tips <repo>: "tips:<sha>,<sha>,...", the sorted unique tips of the branches and tags.
+ss_bundle_tips() {
+  local t
+  t=$(git -C "$1" for-each-ref --format='%(objectname)' refs/heads refs/tags </dev/null) || return 1
+  printf 'tips:%s\n' "$(printf '%s\n' "$t" | LC_ALL=C sort -u | paste -s -d, -)"
+}
+
+# ss_bundle_make <repo> <last-tips|-> <out>: exit 0 with a bundle, 1 when no commit is new,
+# 2 when git fails. An old tip that the repo no longer holds is left out of --not.
+ss_bundle_make() {
+  local repo="$1" last="$2" out="$3" t
+  set --
+  if [ "$last" != - ]; then
+    for t in $(printf '%s\n' "${last#tips:}" | tr ',' ' '); do
+      case "$t" in *[!0-9a-f]*) continue ;; esac
+      git -C "$repo" cat-file -e "$t" 2>/dev/null </dev/null && set -- "$@" "$t"
+    done
+  fi
+  [ -n "$(git -C "$repo" rev-list -n 1 --all ${1+--not "$@"} 2>/dev/null </dev/null)" ] || return 1
+  git -C "$repo" bundle create -q "$out" --all ${1+--not "$@"} >/dev/null 2>&1 </dev/null && return 0
+  rm -f "$out"
+  return 2
+}
+
+# --- The upload plan ---
+
+# _ss_plan_bundle <project-id> <job> <repo> <ups>: the bundle line, when the tips changed.
+_ss_plan_bundle() {
+  local tips last dir out size rc=0
+  tips=$(ss_bundle_tips "$3") || return 0
+  last=$(awk -F'\t' 'index($4, "tips:") == 1 { h = $4 } END { print h }' "$4")
+  [ "$tips" != "$last" ] || return 0
+  dir="$SS_STATE_DIR/$1/$2/bundles"
+  mkdir -p "$dir" || return 0
+  if [ -z "$last" ]; then last=- out="$dir/full-$(ss_now).bundle"; else out="$dir/incr-$(ss_now).bundle"; fi
+  ss_bundle_make "$3" "$last" "$out" || rc=$?
+  [ "$rc" = 1 ] && return 0
+  if [ "$rc" != 0 ]; then
+    ss_log "$1" "$2" bundle-failed "repo=$3"
+    return 0
+  fi
+  size=$(wc -c < "$out" | tr -d ' ')
+  if [ "$size" -gt "$SS_UPLOAD_MAX" ]; then
+    ss_log "$1" "$2" skip-large "path=$out" "size=$size"
+    rm -f "$out"
+    return 0
+  fi
+  printf 'bundle\t%s\t%s\t0\t%s\t%s\n' "$out" "$out" "$size" "$tips"
+}
+
+# _ss_plan_transcript <project-id> <job> <path> <ups>: the next part, or a new base after a rewrite.
+_ss_plan_transcript() {
+  local p="$3" cur last lp prefix start=0 up end len
+  [ -f "$p" ] || return 0
+  cur=$(wc -c < "$p" | tr -d ' ')
+  last=$(SS_P="$p." awk -F'\t' '
+    BEGIN { p = ENVIRON["SS_P"] }
+    index($2, p) == 1 && substr($2, length(p) + 1) ~ /^(r[0-9]+\.)?part-[0-9]+$/ { l = $2 "\t" $3 "\t" $4 }
+    END { print l }' "$4")
+  prefix=$p
+  if [ -n "$last" ]; then
+    lp=$(printf '%s\n' "$last" | cut -f1)
+    up=$(( ${lp##*.part-} + $(printf '%s\n' "$last" | cut -f2) ))
+    if [ "$cur" -lt "$up" ] || [ "$(head -c "$up" "$p" | ss_hash)" != "$(printf '%s\n' "$last" | cut -f3)" ]; then
+      ss_log "$1" "$2" rewrite "path=$p"
+      prefix="$p.r$(ss_now)"
+    else
+      prefix=${lp%.part-*}
+      start=$up
+    fi
+  fi
+  end=$(ss_part_end "$p" "$start") || return 0
+  [ "$end" -gt "$start" ] || return 0
+  len=$((end - start))
+  if [ "$len" -gt "$SS_UPLOAD_MAX" ]; then
+    ss_log "$1" "$2" skip-large "path=$p" "size=$len"
+    return 0
+  fi
+  printf 'transcript\t%s\t%s\t%s\t%s\t%s\n' "$p" "$prefix.part-$start" "$start" "$len" \
+    "$(head -c "$end" "$p" | ss_hash)"
+}
+
+# _ss_plan_file <project-id> <job> <path> <ups>: the whole file, when its hash changed.
+_ss_plan_file() {
+  local p="$3" size h
+  [ -f "$p" ] || return 0
+  size=$(wc -c < "$p" | tr -d ' ')
+  if [ "$size" -gt "$SS_UPLOAD_MAX" ]; then
+    ss_log "$1" "$2" skip-large "path=$p" "size=$size"
+    return 0
+  fi
+  h=$(ss_hash < "$p")
+  [ "$(SS_P="$p" awk -F'\t' '($2 "") == (ENVIRON["SS_P"] "") { h = $4 } END { print h }' "$4")" != "$h" ] || return 0
+  printf 'file\t%s\t%s\t0\t%s\t%s\n' "$p" "$p" "$size" "$h"
+}
+
+# _ss_batch_sort: plan lines in the batch order. The full bundle, the incremental bundle, the
+# transcript parts of each file in offset order, then the other files in their order.
+_ss_batch_sort() {
+  awk -F'\t' -v OFS='\t' '{
+    k = 3; t = ""
+    if ($1 == "bundle") { b = $3; sub(/.*\//, "", b); k = (b ~ /^full-/) ? 0 : 1 }
+    else if ($1 == "transcript") { k = 2; t = $2 }
+    print k, t, $4 + 0, NR, $0 }' | LC_ALL=C sort -t "$SS_TAB" -k1,1n -k2,2 -k3,3n -k4,4n | cut -f5-
+}
+
+# ss_plan_uploads <project-id> <job> <sid> <sync-list-file>: TSV "<kind>\t<abs-path>\t
+# <manifest-path>\t<offset>\t<len>\t<hash>\t<mount-path>" for each new or changed item, in the
+# batch order. The change check reads only the up lines of <sid>.
+ss_plan_uploads() {
+  local pid="$1" job="$2" sid="$3" list="$4" m ups raw line kind p n rc=0
+  m=$(ss_manifest "$pid" "$job")
+  ups=$(mktemp "${TMPDIR:-/tmp}/ss-ups.XXXXXX") || return 1
+  raw=$(mktemp "${TMPDIR:-/tmp}/ss-plan.XXXXXX") || { rm -f "$ups"; return 1; }
+  [ ! -f "$m" ] || SS_SID="$sid" awk -F'\t' '$1 == "up" && ($8 "") == (ENVIRON["SS_SID"] "")' "$m" > "$ups"
+  # fd 3 keeps the loop input away from each command in the loop.
+  while IFS= read -r line <&3; do
+    kind=$(printf '%s\n' "$line" | cut -f1)
+    p=$(printf '%s\n' "$line" | cut -f2)
+    case "$kind" in
+      bundle) _ss_plan_bundle "$pid" "$job" "$p" "$ups" ;;
+      transcript) _ss_plan_transcript "$pid" "$job" "$p" "$ups" ;;
+      file) _ss_plan_file "$pid" "$job" "$p" "$ups" ;;
+    esac
+  done 3< "$list" > "$raw" || rc=1
+  n=$(wc -l < "$ups" | tr -d ' ')
+  _ss_batch_sort < "$raw" | awk -F'\t' -v OFS='\t' -v n="$n" -v h="$HOME/" '{
+    r = $3
+    if (index(r, h) == 1) r = substr(r, length(h) + 1); else sub(/^\/+/, "", r)
+    print $0, "/s" (n + NR) "/" $1 "/" r }'
+  rm -f "$ups" "$raw"
+  return "$rc"
+}
+
+# ss_batch <plan-file> <free-slots>: the first items that fit, in the batch order. Exit 3 when
+# items stay.
+ss_batch() {
+  local free="$2" total
+  case "$free" in '' | *[!0-9]*) free=0 ;; esac
+  total=$(wc -l < "$1" | tr -d ' ')
+  _ss_batch_sort < "$1" | awk -v n="$free" 'NR <= n'
+  [ "$total" -le "$free" ] || return 3
+}
