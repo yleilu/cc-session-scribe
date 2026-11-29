@@ -46,5 +46,6 @@ The four list outputs keep only the objects whose name starts with `cc-session-s
 | `credential-create.json` | synthetic. The `environment_variable` credential of the API docs. The response holds no secret value |
 | `apply-dry-run-new.txt` | synthetic. A real `ant apply --dry-run -v` against a lock file that does not exist, with the organization, the workspace and the paths replaced |
 | `apply-yes.txt` | synthetic. The rows of `ant apply --yes` of the spike note, with fixture IDs |
+| `files-scope-journal.jsonl` | synthetic. The shape of `files-scope-s2.jsonl`: one `downloadable: false` input copy and one `downloadable: true` output `journal--2026-11-29.md` of 6 bytes |
 
 `tests/test_repo.sh` checks that no real cloud ID is in the tree, that each fixture exists and that this file marks each synthetic fixture.

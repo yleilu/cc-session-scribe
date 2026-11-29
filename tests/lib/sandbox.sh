@@ -151,3 +151,31 @@ hold_lock() {
   ( ss_lock_take "$1" 5 && sleep "$2" ) >/dev/null 2>&1 &
   wait_for_path "$SS_LOCKS_DIR/$1/pid"
 }
+
+# setup_collect [<project-root>]: the shared state of the collect tests.
+# Repo <root> (default $HOME/r) with the job daily-journal and the copy entry
+# {from: journal, to: "<project-root>/daily-journal"}, a jobs row
+# state=applied session-id=sesn_01TEST2 last-cost=1, and the stub replies:
+# retrieve session-idle.json, files list files-scope-journal.jsonl, events events-s2.jsonl,
+# download "entry". Sets CR (the root) and CP (the project ID).
+setup_collect() {
+  CR="${1:-$HOME/r}"
+  load_lib
+  mk_job "$CR" daily-journal 'write-back:' \
+    '  - {from: journal, to: "<project-root>/daily-journal", method: copy}'
+  CP=$(ss_encode "$CR")
+  ss_jobs_set "$CP" daily-journal state=applied session-id=sesn_01TEST2 last-cost=1
+  stub_ant_default beta:sessions.retrieve "$(fixture session-idle.json)"
+  stub_ant_default beta:files.list "$(fixture files-scope-journal.jsonl)"
+  stub_ant_default beta:sessions:events.list "$(fixture events-s2.jsonl)"
+  stub_ant_default files.download - <<< 'entry'
+}
+
+# mk_bundle_repo: repo $HOME/src on the branch scribe/insight-observer with one commit,
+# bundled to $HOME/b.bundle.
+mk_bundle_repo() {
+  mk_repo "$HOME/src"
+  git -C "$HOME/src" branch -q -m scribe/insight-observer
+  rm -f "$HOME/b.bundle"
+  git -C "$HOME/src" bundle create -q "$HOME/b.bundle" scribe/insight-observer
+}
