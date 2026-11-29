@@ -347,7 +347,9 @@ _ss_lead_dir() {
 ss_collect() {
   local pid="$1" job="$2" root="$3" sid="$4" rc=0 dir fm wb roots s list line id size fname
   local tmpd dl reason freed m
-  _ss_collect_cost "$pid" "$job" "$sid" || { ss_log "$pid" "$job" collect-cost-failed "session=$sid"; rc=1; }
+  # SS_COLLECT_ANT_ERR is 1 after an ant error. A write-back error does not set it.
+  SS_COLLECT_ANT_ERR=0
+  _ss_collect_cost "$pid" "$job" "$sid" || { ss_log "$pid" "$job" collect-cost-failed "session=$sid"; rc=1; SS_COLLECT_ANT_ERR=1; }
 
   dir=$(_ss_lead_dir "$root" "$job")
   if [ -z "$dir" ] || ! fm=$(ss_fm_json "$dir/agent.md" 2>/dev/null); then
@@ -356,6 +358,7 @@ ss_collect() {
   elif ! list=$(_ss_collect_list "$sid"); then
     ss_log "$pid" "$job" collect-list-failed "session=$sid"
     rc=1
+    SS_COLLECT_ANT_ERR=1
   elif [ -n "$list" ]; then
     wb=$(printf '%s' "$fm" | jq -c '."write-back" // []')
     roots="$root"
@@ -378,6 +381,7 @@ ss_collect() {
       if ! ss_ant files download --file-id "$id" --output "$dl" >/dev/null 2>&1; then
         ss_wb_error "$pid" "$job" "download of $fname ($id) failed"
         rc=1
+        SS_COLLECT_ANT_ERR=1
       elif ! reason=$(_ss_write_back "$dl" "$fname" "$wb" "$root" "$pid" "$roots"); then
         ss_wb_error "$pid" "$job" "write-back of $fname ($id) failed: $reason"
         rc=1
@@ -389,7 +393,7 @@ ss_collect() {
     [ -z "$tmpd" ] || rm -rf "$tmpd"
   fi
 
-  freed=$(ss_release_turn "$pid" "$job" "$sid") || rc=1
+  freed=$(ss_release_turn "$pid" "$job" "$sid") || { rc=1; SS_COLLECT_ANT_ERR=1; }
   printf 'freed=%s\n' "${freed:-0}"
   return "$rc"
 }
@@ -421,9 +425,11 @@ _ss_rotate_check() {
 # ss_rotate <project-id> <job> <project-root> <old-sid>: the caller holds the sender lock.
 # Waits for the turn of the old session (up to SS_WAIT_BOUND_SECS), collects one time,
 # deletes each remaining resource, then clears session-id and last-cost.
-# Exit 1 when a step had an error. The clear runs anyway, so that a failed step cannot wedge the pair.
+# After an ant error in the collect or the release, nothing is cleared: the log gets
+# rotate-deferred and the exit is 1, so that the next send runs the rotation again.
+# A write-back error (notice) does not block the clear.
 ss_rotate() {
-  local pid="$1" job="$2" root="$3" sid="$4" start reason waited rc=0
+  local pid="$1" job="$2" root="$3" sid="$4" start reason waited rc=0 deferred=''
   start=$(ss_now)
   while :; do
     reason=$(_ss_rotate_check "$sid")
@@ -436,7 +442,12 @@ ss_rotate() {
   done
   waited=$(($(ss_now) - start))
   ss_collect "$pid" "$job" "$root" "$sid" >/dev/null || rc=1
-  ss_release_all "$pid" "$job" "$sid" >/dev/null || rc=1
+  [ "${SS_COLLECT_ANT_ERR:-0}" = 0 ] || deferred=collect
+  ss_release_all "$pid" "$job" "$sid" >/dev/null || { rc=1; deferred="${deferred:-release}"; }
+  if [ -n "$deferred" ]; then
+    ss_log "$pid" "$job" rotate-deferred "reason=$deferred-failed waited=$waited"
+    return 1
+  fi
   ss_jobs_set "$pid" "$job" session-id= last-cost= || rc=1
   ss_log "$pid" "$job" rotate "waited=$waited reason=$reason"
   if [ "$reason" = bound ]; then

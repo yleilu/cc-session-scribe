@@ -102,3 +102,38 @@ test_rotate_locked_gives_up_at_bound() {
   assert_contains "$(log_text)" 'rotate-skip reason=sender-lock'
   assert_eq sesn_01TEST2 "$(sid_now)"
 }
+
+test_rotate_defers_on_collect_ant_error() {
+  setup_collect
+  echo 1 > "$STUB_ANT_DIR/beta:files.list.default.exit"
+  local rc=0
+  ss_rotate "$CP" "$J" "$CR" sesn_01TEST2 || rc=$?
+  assert_eq 1 "$rc"
+  assert_contains "$(log_text)" 'rotate-deferred reason=collect-failed'
+  assert_eq sesn_01TEST2 "$(sid_now)"
+}
+
+test_rotate_defers_on_release_ant_error() {
+  setup_collect
+  stub_ant_default beta:sessions.retrieve "$(fixture session-s2.json)"
+  add_up sesrsc_01A
+  echo '{}' | stub_ant_default beta:sessions:resources.delete -
+  echo 1 > "$STUB_ANT_DIR/beta:sessions:resources.delete.default.exit"
+  local rc=0
+  ss_rotate "$CP" "$J" "$CR" sesn_01TEST2 || rc=$?
+  assert_eq 1 "$rc"
+  assert_contains "$(log_text)" 'rotate-deferred reason=release-failed'
+  assert_eq sesn_01TEST2 "$(sid_now)"
+}
+
+test_rotate_clears_after_write_back_error() {
+  setup_collect
+  mkdir -p "$CR"
+  printf 'x' > "$CR/daily-journal"   # a file where the copy needs a directory
+  local rc=0
+  ss_rotate "$CP" "$J" "$CR" sesn_01TEST2 || rc=$?
+  assert_not_contains "$(log_text)" 'rotate-deferred'
+  assert_contains "$(log_text)" ' rotate waited='
+  assert_eq '' "$(sid_now)"
+  assert_file "$SS_STATE_DIR/$CP/$J/notice"
+}
