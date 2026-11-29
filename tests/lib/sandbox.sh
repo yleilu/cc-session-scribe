@@ -275,3 +275,49 @@ setup_cred() {
   ss_jobs_set "$PID" j state=needs-credential
   stub_ant_default beta:vaults:credentials.create "$(fixture credential-create.json)"
 }
+
+# dispatch_file <project-id> <job> <cc-session-id>: the path of the dispatch file.
+dispatch_file() {
+  printf '%s/%s/%s/dispatch/%s\n' "$SS_STATE_DIR" "$1" "$2" "$3"
+}
+
+# stub_create_resources: a wrapper first on PATH calls the stub ant. For a session create that
+# succeeds, it sets the resources of the reply from the request body: one file resource for
+# each "- {type: file, ...}" line, with the ID sesrsc_01TESTc<n>, the session copy ID
+# file_01TESTc<n> and the mount path /mnt/session/uploads<mount-path>, in body order.
+stub_create_resources() {
+  local w="$HOME/.stub/bin/ant"
+  mkdir -p "$HOME/.stub/bin"
+  cat > "$w" <<'EOS'
+#!/usr/bin/env bash
+case " $* " in *" beta:sessions create "*) ;; *) exec "$REPO/tests/stub/ant" "$@" ;; esac
+body=$(cat)
+rc=0
+out=$(printf '%s\n' "$body" | "$REPO/tests/stub/ant" "$@") || rc=$?
+if [ "$rc" != 0 ]; then printf '%s\n' "$out"; exit "$rc"; fi
+res=$(printf '%s\n' "$body" | sed -n 's/^ *- {type: file, file_id: [^,]*, mount_path: \(.*\)}$/\1/p' | jq -sc '
+  to_entries | map({type: "file", id: ("sesrsc_01TESTc" + (.key + 1 | tostring)),
+    file_id: ("file_01TESTc" + (.key + 1 | tostring)), mount_path: ("/mnt/session/uploads" + .value)})')
+printf '%s\n' "$out" | jq -c --argjson r "$res" '.resources = $r'
+EOS
+  chmod +x "$w"
+  PATH="$HOME/.stub/bin:$PATH"
+  export PATH
+}
+
+# setup_send: setup_apply, "apply j --yes", the stub waiter, a 10-line transcript s1.jsonl in
+# the Claude Code dir of $PID (CCD), and the default replies of a send. The cwd is $HOME/r.
+setup_send() {
+  setup_apply
+  "$REPO/scripts/apply" j --yes >/dev/null
+  SS_WAIT_CMD="$REPO/tests/stub/record-wait"
+  export SS_WAIT_CMD
+  CCD="$HOME/.claude/projects/$PID"
+  mk_transcript "$CCD/s1.jsonl" 10
+  stub_ant_default beta:sessions.create "$(fixture session-create.json)"
+  stub_ant_default files.upload "$(fixture file-upload.json)"
+  stub_ant_default beta:sessions:resources.add "$(fixture resource-add.json)"
+  stub_ant_default beta:sessions.retrieve "$(fixture session-idle.json)"
+  stub_ant_default beta:sessions:events.list "$(fixture events-s2.jsonl)"
+  stub_create_resources
+}

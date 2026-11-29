@@ -1,0 +1,397 @@
+#!/usr/bin/env bash
+# send: the sender. Serves docs/specs/scribe.md -> The sender, The dispatch files, Sync in,
+# Resource lifecycle, A failed turn, docs/specs/dream.md -> The dream turn, Session lifecycle and
+# rotation, and docs/specs/overview.md -> Send and collect, Budgets and the ledger, Locks.
+#   send <project-root> <job> <scribe|dream> [--cc-session <id> --lines <n>]
+#        [--trigger on-demand] [--note <text>] [--continue]
+# Exit: 0 sent or skipped (each skip writes "skip reason=<r>" to the log). 2 a usage error.
+# --continue sends the next scribe batch: no collect, and never a dream message.
+set -uo pipefail
+SS_SELF_DIR="$(cd "$(dirname "$0")" && pwd)"
+. "$SS_SELF_DIR/lib.sh"
+
+usage() {
+  echo 'usage: send <project-root> <job> <scribe|dream> [--cc-session <id> --lines <n>] [--trigger on-demand] [--note <text>] [--continue]' >&2
+  exit 2
+}
+
+[ "$#" -ge 3 ] || usage
+S_ROOT=$1 S_JOB=$2 S_PHASE=$3
+shift 3
+case "$S_PHASE" in scribe | dream) ;; *) usage ;; esac
+S_CC='' S_LINES='' S_TRIGGER='' S_NOTE='' S_NOTE_SET=0 S_CONT=0
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --cc-session) [ "$#" -ge 2 ] && _ss_name_ok "$2" || usage; S_CC=$2; shift 2 ;;
+    --lines) [[ "${2:-}" =~ ^[0-9]+$ ]] || usage; S_LINES=$2; shift 2 ;;
+    --trigger) [ "${2:-}" = on-demand ] || usage; S_TRIGGER=on-demand; shift 2 ;;
+    --note) [ "$#" -ge 2 ] || usage; S_NOTE=$(printf '%s' "$2" | tr '\r\n' '  '); S_NOTE_SET=1; shift 2 ;;
+    --continue) S_CONT=1; shift ;;
+    *) usage ;;
+  esac
+done
+{ [ -z "$S_CC" ] && [ -z "$S_LINES" ]; } || { [ -n "$S_CC" ] && [ -n "$S_LINES" ]; } || usage
+# A --continue send is the next scribe batch, whatever the phase argument.
+[ "$S_CONT" = 0 ] || S_PHASE=scribe
+
+PID=- S_LOCK='' S_TMP='' SID='' STATUS='' STORE='' VAULT='' FP=- MORE=0 N=0
+U_KIND=() U_ABS=() U_PATH=() U_OFF=() U_LEN=() U_HASH=() U_MOUNT=() U_FID=() U_COPY=() U_RID=() U_DEL=()
+
+cleanup() {
+  local f
+  if [ -n "$S_TMP" ]; then
+    # Each bundle file of the plan goes: an uploaded one is no longer necessary, and a later
+    # plan makes a new one for an item that this send did not upload.
+    if [ -f "$S_TMP/plan" ]; then
+      while IFS= read -r f <&3; do rm -f "$f"; done 3< <(awk -F'\t' '$1 == "bundle" { print $2 }' "$S_TMP/plan")
+    fi
+    rm -rf "$S_TMP"
+  fi
+  [ -z "$S_LOCK" ] || ss_lock_drop "$S_LOCK"
+}
+trap cleanup EXIT
+
+# skip <reason> [k=v ...]: one log line, then exit 0.
+skip() {
+  local r=$1
+  shift
+  ss_log "$PID" "$S_JOB" skip "reason=$r" "$@"
+  exit 0
+}
+
+# --- Step 1: the job and the sender lock ---
+line=$(ss_job_set "$S_ROOT" | awk -F'\t' -v j="$S_JOB" '($1 "") == (j "") { print; exit }')
+[ -n "$line" ] || skip no-job "root=$S_ROOT"
+PID=$(printf '%s\n' "$line" | cut -f2)
+ROOT=$(printf '%s\n' "$line" | cut -f3)
+JD=$(printf '%s\n' "$line" | cut -f4)
+ss_lock_take "send.$PID.$S_JOB" "$SS_LOCK_WAIT" || skip sender-lock
+S_LOCK="send.$PID.$S_JOB"
+S_TMP=$(mktemp -d "${TMPDIR:-/tmp}/ss-send.XXXXXX") || skip tmp-failed
+KEYS=$(ss_fm_json "$JD/agent.md" 2>/dev/null) || skip lead-unreadable
+BUDGET=$(printf '%s' "$KEYS" | jq -r --arg d "$SS_SESSION_BUDGET_USD" '."session-budget-usd" // $d')
+BUDGET=$(ss_usd_to_cents "$BUDGET") || skip bad-session-budget
+SID=$(ss_jobs_get "$PID" "$S_JOB" | cut -f5)
+
+# --- Step 2: the housekeeping ---
+# _uploaded <manifest> <transcript>: the offset plus the size of the last part of the transcript.
+_uploaded() {
+  [ -f "$1" ] || { echo 0; return 0; }
+  SS_P="$2." awk -F'\t' '
+    BEGIN { p = ENVIRON["SS_P"]; u = 0 }
+    $1 == "up" && index($2, p) == 1 && substr($2, length(p) + 1) ~ /^(r[0-9]+\.)?part-[0-9]+$/ {
+      o = $2; sub(/.*\.part-/, "", o); u = o + $3 }
+    END { printf "%d\n", u }' "$1"
+}
+
+# _dispatch_cleanup: remove the dispatch file of each ended session (D8) whose transcript the
+# manifest covers up to its last complete line. Keep each other dispatch file.
+_dispatch_cleanup() {
+  local d="$SS_STATE_DIR/$PID/$S_JOB/dispatch" m f t end
+  [ -d "$d" ] || return 0
+  m=$(ss_manifest "$PID" "$S_JOB")
+  for f in "$d"/*; do
+    [ -f "$f" ] || continue
+    for t in "$HOME/.claude/projects"/*/"${f##*/}.jsonl"; do
+      [ -f "$t" ] || continue
+      [ -n "$(find "$t" -mmin +$((SS_DISPATCH_IDLE_SECS / 60)) 2>/dev/null)" ] || break
+      end=$(ss_part_end "$t" 0 "$PID" "$S_JOB") || break
+      if [ "$(_uploaded "$m" "$t")" -ge "$end" ]; then
+        rm -f "$f"
+        ss_log "$PID" "$S_JOB" dispatch-removed "cc-session=${f##*/}"
+      fi
+      break
+    done
+  done
+}
+
+# _monthly_reset: the first send of the month raises the budget of a session at its budget to
+# the current cost plus session-budget-usd. It runs before the collect, which can add the first
+# ledger row of the month (C11).
+_monthly_reset() {
+  local json cost
+  [ -n "$SID" ] || return 0
+  ! ss_ledger_has "$(ss_month)" "$PID" "$S_JOB" || return 0
+  json=$(ss_session_json "$SID" 2>/dev/null) || return 0
+  ss_at_budget "$json" || return 0
+  cost=$(ss_cost_cents "$json") || return 0
+  if ss_ant beta:sessions update --session-id "$SID" --format json \
+    --budget "{type: limit, max_list_cost: {amount: $(ss_cents_amount $((cost + BUDGET))), currency: USD}}" >/dev/null; then
+    ss_log "$PID" "$S_JOB" monthly-reset "session=$SID" "budget=$((cost + BUDGET))"
+  fi
+}
+
+_dispatch_cleanup
+_monthly_reset
+
+# --- Step 3: the collect of a schedule entry or a dream ---
+if [ "$S_CONT" = 0 ] && [ -n "$SID" ] && { [ "$S_PHASE" = dream ] || { [ -z "$S_CC" ] && [ -z "$S_TRIGGER" ]; }; }; then
+  ss_collect "$PID" "$S_JOB" "$ROOT" "$SID" >/dev/null || true
+fi
+
+# --- Step 4: the apply lock ---
+tries=0
+max=$(awk -v w="$SS_LOCK_WAIT" -v s="$SS_LOCK_STEP" 'BEGIN { printf "%d", (w / s) + 0.5 }')
+while ss_lock_held "apply.$PID.$S_JOB"; do
+  if [ "$tries" -ge "$max" ]; then
+    ss_lock_drop "$S_LOCK"
+    S_LOCK=''
+    skip apply-lock
+  fi
+  tries=$((tries + 1))
+  sleep "$SS_LOCK_STEP"
+done
+
+# --- Step 5: the checks ---
+row=$(ss_jobs_get "$PID" "$S_JOB") || row=''
+[ "$(printf '%s\n' "$row" | cut -f4)" = applied ] || skip state
+SID=$(printf '%s\n' "$row" | cut -f5)
+if [ -n "$SID" ]; then
+  if json=$(ss_session_json "$SID" 2>"$S_TMP/err"); then
+    STATUS=$(ss_session_status "$json")
+    rc=0
+    ss_at_budget "$json" || rc=$?
+    case $rc in
+      0) skip session-budget "session=$SID" ;;
+      1) ;;
+      *) skip session-read "session=$SID" ;;
+    esac
+  elif grep -q not_found "$S_TMP/err"; then
+    STATUS=terminated
+  else
+    skip retrieve-failed "session=$SID"
+  fi
+fi
+month=$(ss_month)
+mb=$(printf '%s' "$KEYS" | jq -r '."monthly-budget-usd" // empty')
+if [ -n "$mb" ]; then
+  mb=$(ss_usd_to_cents "$mb") || skip bad-monthly-budget
+  [ "$(ss_ledger_sum "$month" "$PID" "$S_JOB")" -lt "$mb" ] || skip monthly-budget
+fi
+cap=$(ss_usd_to_cents "$(ss_config_get monthly-cap-usd "$SS_MONTHLY_CAP_USD")") || skip bad-monthly-cap
+[ "$(ss_ledger_sum "$month")" -lt "$cap" ] || skip monthly-cap
+
+# --- Step 6: the rotation ---
+if [ -n "$SID" ]; then
+  rot=''
+  if [ "$STATUS" = terminated ]; then
+    rot=terminated
+  else
+    n=$(ss_child_threads "$SID") || skip threads-failed "session=$SID"
+    [ "$n" -lt "$SS_THREAD_ROTATE_AT" ] || rot=threads
+  fi
+  if [ -n "$rot" ]; then
+    rc=0
+    ss_rotate "$PID" "$S_JOB" "$ROOT" "$SID" || rc=$?
+    case $rc in
+      0 | 3) SID='' STATUS='' ;;
+      *) skip rotate-deferred "session=$SID" "cause=$rot" ;;
+    esac
+  fi
+fi
+
+# --- The cloud IDs of a create and of the fingerprint ---
+IDS=$(ss_lock_ids "$PID" "$S_JOB") || skip lock-file
+
+# _store_id: the memory store of the job pair, from the lock file, else by name (D15).
+_store_id() {
+  local s rows
+  s=$(printf '%s' "$IDS" | jq -r '.memory_store // empty')
+  if [ -z "$s" ]; then
+    rows=$(ss_ant_list beta:memory-stores list) || return 1
+    s=$(printf '%s\n' "$rows" | jq -sr --arg n "cc-session-scribe/$PID/$S_JOB" --arg p "$PID" --arg j "$S_JOB" '
+      map(select(type == "object" and .archived_at == null
+        and (.name == $n or (.metadata.project == $p and .metadata.job == $j)))) | first | .id // empty')
+  fi
+  [ -n "$s" ] || return 1
+  printf '%s\n' "$s"
+}
+
+# --- Step 7: the plan and the batch ---
+ss_sync_list "$PID" "$S_JOB" "$ROOT" "$KEYS" > "$S_TMP/list" || skip sync-list
+ss_plan_uploads "$PID" "$S_JOB" "$SID" "$S_TMP/list" > "$S_TMP/plan" || ss_log "$PID" "$S_JOB" plan-error
+att=0
+[ -z "$SID" ] || att=$(_ss_attached "$PID" "$S_JOB" "$SID" | grep -c .)
+free=$((SS_FILE_RESOURCE_LIMIT - att - SS_RESOURCE_MARGIN))
+[ "$free" -ge 0 ] || free=0
+ss_batch "$S_TMP/plan" "$free" > "$S_TMP/batch" || MORE=1
+while IFS= read -r line <&3; do
+  U_KIND[N]=$(printf '%s\n' "$line" | cut -f1)
+  U_ABS[N]=$(printf '%s\n' "$line" | cut -f2)
+  U_PATH[N]=$(printf '%s\n' "$line" | cut -f3)
+  U_OFF[N]=$(printf '%s\n' "$line" | cut -f4)
+  U_LEN[N]=$(printf '%s\n' "$line" | cut -f5)
+  U_HASH[N]=$(printf '%s\n' "$line" | cut -f6)
+  U_MOUNT[N]=$(printf '%s\n' "$line" | cut -f7)
+  U_DEL[N]=0
+  N=$((N + 1))
+done 3< "$S_TMP/batch"
+
+if [ "$N" = 0 ]; then
+  [ "$MORE" = 0 ] || skip no-slots "attached=$att"
+  [ "$S_CONT" = 0 ] || skip no-change
+  if [ "$S_PHASE" = scribe ]; then
+    [ -n "$SID" ] && ss_events "$SID" > "$S_TMP/events" 2>/dev/null \
+      && ss_last_turn_failed "$S_TMP/events" "$STATUS" || skip no-change
+  fi
+fi
+
+if [ -z "$SID" ]; then
+  LEAD=$(printf '%s' "$IDS" | jq -r '.lead // empty')
+  ENVID=$(printf '%s' "$IDS" | jq -r '.environment // empty')
+  { [ -n "$LEAD" ] && [ -n "$ENVID" ]; } || skip no-lead-id
+  STORE=$(_store_id) || skip no-store
+  if [ "$(printf '%s' "$KEYS" | jq '(.services // []) | length')" -gt 0 ]; then
+    VAULT=$(printf '%s' "$IDS" | jq -r '.vault // empty')
+    [ -n "$VAULT" ] || skip no-vault
+  fi
+fi
+
+# --- Step 8: the store fingerprint of a scribe send with uploads ---
+if [ "$S_PHASE" = scribe ] && [ "$N" -gt 0 ]; then
+  [ -n "$STORE" ] || STORE=$(_store_id) || STORE=''
+  if [ -n "$STORE" ] && f=$(ss_store_fingerprint "$STORE"); then FP=$f
+  else ss_log "$PID" "$S_JOB" fingerprint-failed; fi
+fi
+
+# --- Step 9: upload, then create or attach ---
+_delete_file() {
+  [ "${U_DEL[$1]}" = 0 ] && [ -n "${U_FID[$1]:-}" ] || return 0
+  U_DEL[$1]=1
+  ss_ant files delete --file-id "${U_FID[$1]}" --format json >/dev/null \
+    || ss_log "$PID" "$S_JOB" file-delete-failed "file=${U_FID[$1]}"
+}
+
+# _fail <step>: delete each resource that this send attached and each workspace file, write no
+# manifest line, send no message, exit 0.
+_fail() {
+  local j=0
+  ss_log "$PID" "$S_JOB" send-failed "step=$1" "session=${SID:--}"
+  while [ "$j" -lt "$N" ]; do
+    if [ -n "${U_RID[$j]:-}" ] && [ "${U_RID[$j]}" != - ]; then
+      ss_resource_delete "$SID" "${U_RID[$j]}" "${U_COPY[$j]:-}" \
+        || ss_log "$PID" "$S_JOB" resource-delete-failed "resource=${U_RID[$j]}"
+    fi
+    _delete_file "$j"
+    j=$((j + 1))
+  done
+  exit 0
+}
+
+# _upload <i>: the item to the Files API. A transcript part and a text file are redacted first.
+_upload() {
+  local i=$1 src="${U_ABS[$1]}" out
+  case "${U_KIND[$i]}" in
+    transcript | text)
+      mkdir -p "$S_TMP/u/$i" || return 1
+      src="$S_TMP/u/$i/${U_PATH[$i]##*/}"
+      if [ "${U_KIND[$i]}" = transcript ]; then
+        tail -c +$((U_OFF[i] + 1)) "${U_ABS[$i]}" | head -c "${U_LEN[$i]}" | ss_redact > "$src" || return 1
+      else
+        ss_redact < "${U_ABS[$i]}" > "$src" || return 1
+      fi
+      ;;
+  esac
+  out=$(ss_ant files upload --file "$src" --expires-in-seconds "$SS_UPLOAD_EXPIRY_SECS" --format json) || return 1
+  U_FID[i]=$(printf '%s' "$out" | jq -er '.id') || return 1
+  rm -rf "$S_TMP/u/$i"
+}
+
+# _create_body: the session create body (dream -> Session lifecycle and rotation, step 1).
+_create_body() {
+  local j=0
+  printf 'agent: %s\nenvironment_id: %s\ntitle: %s/%s\n' "$LEAD" "$ENVID" "$PID" "$S_JOB"
+  printf 'metadata: {project: %s, job: %s}\n' "$PID" "$S_JOB"
+  printf 'budget: {type: limit, max_list_cost: {amount: %s, currency: USD}}\n' "$(ss_cents_amount "$BUDGET")"
+  [ -z "$VAULT" ] || printf 'vault_ids: [%s]\n' "$VAULT"
+  printf 'resources:\n  - {type: memory_store, memory_store_id: %s, access: read_write}\n' "$STORE"
+  while [ "$j" -lt "$N" ]; do
+    printf '  - {type: file, file_id: %s, mount_path: %s}\n' "${U_FID[$j]}" "$(jq -n --arg m "${U_MOUNT[$j]}" '$m')"
+    j=$((j + 1))
+  done
+}
+
+# _create: create the session, read the ID of each file resource by its mount path.
+_create() {
+  local out j=0 ids line miss=0
+  out=$(_create_body | ss_ant_body beta:sessions create --format json) || _fail create
+  SID=$(printf '%s' "$out" | jq -er '.id // empty') || { SID=''; _fail create; }
+  ss_jobs_set "$PID" "$S_JOB" "session-id=$SID" last-cost= || ss_log "$PID" "$S_JOB" ERROR "write of session-id $SID failed"
+  ss_log "$PID" "$S_JOB" session-create "session=$SID"
+  printf '%s' "$out" | jq -r '.resources[]? | select(.type == "file") | [.mount_path, .id, .file_id] | @tsv' > "$S_TMP/res"
+  printf '%s\n' "${U_MOUNT[@]+"${U_MOUNT[@]}"}" | awk -F'\t' -v OFS='\t' -v pre=/mnt/session/uploads '
+    NR == FNR { r[$1] = $2 OFS $3; next }
+    $0 == "" { next }
+    { k = pre $0; if (!(k in r)) k = $0; print ((k in r) ? r[k] : "-" OFS "-") }' "$S_TMP/res" - > "$S_TMP/ids"
+  while IFS= read -r line <&3; do
+    U_RID[j]=$(printf '%s\n' "$line" | cut -f1)
+    U_COPY[j]=$(printf '%s\n' "$line" | cut -f2)
+    [ "${U_RID[$j]}" != - ] || miss=1
+    j=$((j + 1))
+  done 3< "$S_TMP/ids"
+  j=0
+  while [ "$j" -lt "$N" ]; do _delete_file "$j"; j=$((j + 1)); done
+  [ "$miss" = 0 ] || _fail create-resources
+}
+
+# _attach: add each upload to the session, then delete its workspace file.
+_attach() {
+  local j=0 out
+  while [ "$j" -lt "$N" ]; do
+    out=$(ss_ant beta:sessions:resources add --session-id "$SID" --type file --file-id "${U_FID[$j]}" \
+      --mount-path "${U_MOUNT[$j]}" --format json) || _fail attach
+    out=$(printf '%s' "$out" | jq -r '[.id // "", .file_id // ""] | @tsv') || _fail attach
+    U_RID[j]=$(printf '%s\n' "$out" | cut -f1)
+    U_COPY[j]=$(printf '%s\n' "$out" | cut -f2)
+    [ -n "${U_RID[$j]}" ] || _fail attach
+    _delete_file "$j"
+    j=$((j + 1))
+  done
+}
+
+i=0
+while [ "$i" -lt "$N" ]; do
+  _upload "$i" || _fail upload
+  i=$((i + 1))
+done
+if [ -z "$SID" ]; then _create; else _attach; fi
+
+# --- Step 10: the message ---
+_message() {
+  local j=0
+  printf 'phase: %s\n' "$S_PHASE"
+  if [ "$S_PHASE" = dream ] && [ "$S_TRIGGER" = on-demand ]; then printf 'trigger: on-demand\n'; fi
+  if [ "$S_NOTE_SET" = 1 ]; then printf 'note: %s\n' "$S_NOTE"; fi
+  printf 'date: %s\ntime: %s\n' "$(ss_date)" "$(ss_hhmm)"
+  if [ "$N" = 0 ]; then printf 'uploads: []\n'; else printf 'uploads:\n'; fi
+  while [ "$j" -lt "$N" ]; do
+    printf '  - /mnt/session/uploads%s\n' "${U_MOUNT[$j]}"
+    j=$((j + 1))
+  done
+  printf '\n'
+  if [ "$S_PHASE" = dream ]; then echo 'Run the dream of this job.'
+  elif [ "$N" -gt 0 ]; then echo 'New files are synced.'
+  else echo 'No new files are synced.'; fi
+}
+ev=$(_message | jq -Rsc '{type: "user.message", content: [{type: "text", text: .}]}') || _fail message
+ss_ant beta:sessions:events send --session-id "$SID" --event "$ev" --format json >/dev/null || _fail message
+
+# --- Step 11: the manifest ---
+i=0
+while [ "$i" -lt "$N" ]; do
+  ss_manifest_add "$PID" "$S_JOB" up "${U_PATH[$i]}" "${U_LEN[$i]}" "${U_HASH[$i]}" "${U_FID[$i]}" \
+    "${U_COPY[$i]}" "${U_RID[$i]}" "$SID" attached || ss_log "$PID" "$S_JOB" ERROR "manifest line of ${U_PATH[$i]} failed"
+  i=$((i + 1))
+done
+
+# --- Step 12: the dispatch file of the triggering session ---
+if [ -n "$S_CC" ]; then
+  printf '%s\n' "$S_LINES" | ss_atomic_write "$SS_STATE_DIR/$PID/$S_JOB/dispatch/$S_CC" \
+    || ss_log "$PID" "$S_JOB" dispatch-write-failed "cc-session=$S_CC"
+fi
+
+# --- Step 13: the waiter ---
+ss_log "$PID" "$S_JOB" sent "phase=$S_PHASE" "uploads=$N" "session=$SID" "more=$MORE"
+"${SS_WAIT_CMD:-$SS_PLUGIN_ROOT/scripts/wait}" "$PID" "$ROOT" "$S_JOB" "$SID" "$S_PHASE" "$FP" "$MORE" \
+  </dev/null >/dev/null 2>&1 &
+exit 0

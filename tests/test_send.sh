@@ -1,0 +1,457 @@
+# Tests of scripts/send: the housekeeping, the checks, the rotation, the uploads, the session
+# create, the message, --continue and the fork of the waiter.
+
+send_r() { "$REPO/scripts/send" "$HOME/r" j "$@"; }
+log_text() { cat "$SS_LOG" 2>/dev/null || true; }
+msg_count() { stub_ant_count beta:sessions:events.send; }
+# msg_text <n>: the text of message n.
+msg_text() {
+  stub_ant_argv beta:sessions:events.send "$1" |
+    jq -r 'index("--event") as $i | .[$i + 1]' | jq -r '.content[0].text'
+}
+create_body() { stub_ant_stdin beta:sessions.create "${1:-1}"; }
+man() { ss_manifest "$PID" j; }
+# up_count [<state>]: the up lines of the manifest, with the state when given.
+up_count() {
+  [ -f "$(man)" ] || { echo 0; return 0; }
+  awk -F'\t' -v s="${1:-}" '$1 == "up" && (s == "" || $9 == s)' "$(man)" | wc -l | tr -d ' '
+}
+sid_now() { ss_jobs_get "$PID" j | cut -f5; }
+# with_lead <line>...: rewrite the lead of j with the extra frontmatter lines, and commit.
+with_lead() {
+  mk_job_files "$JD" "$@"
+  git -C "$HOME/r" add .claude
+  git -C "$HOME/r" commit -q -m "lead change"
+}
+# mk_files <dir> <n>: n small files in the dir.
+mk_files() {
+  local i=0
+  mkdir -p "$1"
+  while [ "$i" -lt "$2" ]; do
+    i=$((i + 1))
+    printf 'f%s\n' "$i" > "$1/f$i.txt"
+  done
+}
+# old_mtime <file>...: the file time two days ago.
+old_mtime() {
+  touch -t "$(ss_epoch_fmt $(($(ss_now) - 172800)) %Y%m%d%H%M)" "$@"
+}
+# key_line <key>: the line of the first ant call with the key in the stub log.
+key_line() {
+  jq -r '.key' "$STUB_ANT_LOG" | grep -nFx -- "$1" | head -n 1 | cut -d: -f1
+}
+wait_log() {
+  wait_for_path "$HOME/.stub/wait.log"
+  cat "$HOME/.stub/wait.log"
+}
+
+test_send_creates_session() {
+  local b
+  setup_send
+  send_r scribe
+  b=$(create_body)
+  assert_contains "$b" 'amount: "2000"'
+  assert_contains "$b" 'type: memory_store'
+  assert_contains "$b" 'memory_store_id: memstore_01TEST1'
+  assert_contains "$b" "title: $PID/j"
+  assert_contains "$b" 'type: file'
+  assert_not_contains "$b" vault_ids
+  case "$(sid_now)" in sesn_01TEST*) ;; *) fail "session-id is [$(sid_now)]" ;; esac
+}
+
+test_send_scribe_header() {
+  local t
+  setup_send
+  send_r scribe
+  t=$(msg_text 1)
+  assert_contains "$t" 'phase: scribe'
+  assert_contains "$t" "date: $(ss_date)"
+  assert_contains "$t" 'uploads:'
+  assert_contains "$t" '  - /mnt/session/uploads/s1/'
+  assert_contains "$t" 'New files are synced.'
+  assert_not_contains "$t" cursor
+  assert_not_contains "$t" 'trigger:'
+  assert_not_contains "$t" 'note:'
+}
+
+test_send_dream_on_demand_note() {
+  local t
+  setup_send
+  send_r dream --trigger on-demand --note "test
+note"
+  t=$(msg_text 1)
+  assert_contains "$t" 'phase: dream'
+  assert_contains "$t" 'trigger: on-demand'
+  assert_contains "$t" 'note: test note'
+  assert_contains "$t" 'Run the dream of this job.'
+}
+
+test_send_no_change_no_message() {
+  local n
+  setup_send
+  send_r scribe
+  n=$(up_count)
+  [ "$n" -ge 1 ] || fail "no up line after the first send"
+  send_r scribe
+  assert_eq 1 "$(msg_count)"
+  assert_eq "$n" "$(up_count)"
+  assert_contains "$(log_text)" 'reason=no-change'
+}
+
+test_send_dream_no_change_still_sends() {
+  local t
+  setup_send
+  send_r scribe
+  send_r dream
+  assert_eq 2 "$(msg_count)"
+  t=$(msg_text 2)
+  assert_contains "$t" 'uploads: []'
+  assert_contains "$t" 'Run the dream of this job.'
+  assert_not_contains "$t" 'synced'
+}
+
+test_send_resend_after_failed_turn() {
+  local t
+  setup_send
+  send_r scribe
+  stub_ant_default beta:sessions:events.list "$(fixture events-s6.jsonl)"
+  send_r scribe
+  assert_eq 2 "$(msg_count)"
+  t=$(msg_text 2)
+  assert_contains "$t" 'No new files are synced.'
+  assert_contains "$t" 'uploads: []'
+}
+
+test_send_skips_not_applied() {
+  setup_send
+  ss_jobs_set "$PID" j state=asked
+  send_r scribe
+  assert_eq 0 "$(stub_ant_count files.upload)"
+  assert_eq 0 "$(msg_count)"
+  assert_contains "$(log_text)" 'reason=state'
+}
+
+test_send_session_at_budget_skips() {
+  setup_send
+  ss_jobs_set "$PID" j session-id=sesn_01TEST1
+  stub_ant_default beta:sessions.retrieve "$(fixture session-budget-reached.json)"
+  ss_ledger_add "$(ss_month)" "$PID" j 1
+  send_r scribe
+  assert_eq 0 "$(stub_ant_count files.upload)"
+  assert_eq 0 "$(msg_count)"
+  assert_eq 0 "$(stub_ant_count beta:sessions.update)"
+  assert_contains "$(log_text)" 'reason=session-budget'
+}
+
+test_send_job_monthly_budget_skips() {
+  setup_send
+  with_lead 'monthly-budget-usd: 1'
+  # positive: under the budget, the send goes out
+  ss_ledger_add "$(ss_month)" "$PID" j 50
+  send_r scribe
+  assert_eq 1 "$(msg_count)"
+  assert_not_contains "$(log_text)" 'reason=monthly-budget'
+  # negative: at the budget, nothing goes out
+  ss_ledger_add "$(ss_month)" "$PID" j 100
+  echo more >> "$CCD/s1.jsonl"
+  send_r dream
+  assert_eq 1 "$(msg_count)"
+  assert_contains "$(log_text)" 'reason=monthly-budget'
+}
+
+test_send_total_cap_skips() {
+  local ups
+  setup_send
+  printf 'monthly-cap-usd: 1\n' > "$SS_CONFIG"
+  # positive: under the cap, a dream goes out
+  send_r dream
+  assert_eq 1 "$(msg_count)"
+  ups=$(stub_ant_count files.upload)
+  ss_ledger_add "$(ss_month)" X y 200
+  send_r dream
+  assert_eq 1 "$(msg_count)"
+  assert_eq "$ups" "$(stub_ant_count files.upload)"
+  assert_contains "$(log_text)" 'reason=monthly-cap'
+}
+
+test_send_monthly_reset_raises_budget() {
+  setup_send
+  ss_jobs_set "$PID" j session-id=sesn_01TEST1
+  stub_ant_default beta:sessions.retrieve "$(fixture session-budget-reached.json)"
+  send_r scribe
+  assert_eq 1 "$(stub_ant_count beta:sessions.update)"
+  assert_contains "$(stub_ant_argv beta:sessions.update 1)" 'amount: \"2004\"'
+  assert_contains "$(stub_ant_argv beta:sessions.update 1)" '"--session-id","sesn_01TEST1"'
+}
+
+test_send_reset_runs_before_collect() {
+  local u l
+  setup_send
+  ss_jobs_set "$PID" j session-id=sesn_01TEST1
+  stub_ant_default beta:sessions.retrieve "$(fixture session-budget-reached.json)"
+  send_r dream
+  # the collect added the cost growth of 4 cents to the ledger
+  assert_eq 4 "$(ss_ledger_sum "$(ss_month)" "$PID" j)"
+  u=$(key_line beta:sessions.update)
+  l=$(key_line beta:files.list)
+  [ -n "$u" ] && [ -n "$l" ] || fail "update [$u] or files list [$l] missing"
+  [ "$u" -lt "$l" ] || fail "the update (call $u) comes after the files list (call $l)"
+}
+
+test_send_lock_held_keeps_dispatch() {
+  setup_send
+  printf '0\n' | ss_atomic_write "$(dispatch_file "$PID" j s1)"
+  hold_lock "send.$PID.j" 3
+  SS_LOCK_WAIT=1 send_r scribe --cc-session s1 --lines 10
+  assert_eq 0 "$(cat "$(dispatch_file "$PID" j s1)")"
+  assert_eq 0 "$(msg_count)"
+  assert_contains "$(log_text)" 'reason=sender-lock'
+}
+
+test_send_apply_lock_releases() {
+  setup_send
+  hold_lock "apply.$PID.j" 3
+  SS_LOCK_WAIT=1 send_r scribe
+  assert_contains "$(log_text)" 'reason=apply-lock'
+  assert_eq 0 "$(msg_count)"
+  if ss_lock_held "send.$PID.j"; then fail "the sender lock is still held"; fi
+}
+
+test_send_rotates_terminated() {
+  setup_send
+  ss_jobs_set "$PID" j session-id=sesn_01TESTold
+  stub_ant_default beta:sessions.retrieve "$(fixture session-s2.json)"
+  send_r scribe
+  assert_contains "$(log_text)" 'reason=terminated'
+  assert_eq 1 "$(stub_ant_count beta:sessions.create)"
+  assert_eq 1 "$(msg_count)"
+  assert_ne sesn_01TESTold "$(sid_now)"
+}
+
+# threads_with <n>: a threads list with the primary thread and n child threads.
+threads_with() {
+  local i=0
+  echo '{"type":"session_thread","id":"sthr_01TEST0","parent_thread_id":null}'
+  while [ "$i" -lt "$1" ]; do
+    i=$((i + 1))
+    printf '{"type":"session_thread","id":"sthr_01TEST%s","parent_thread_id":"sthr_01TEST0"}\n' "$i"
+  done
+}
+
+test_send_rotates_at_thread_limit() {
+  setup_send
+  ss_jobs_set "$PID" j session-id=sesn_01TESTold
+  # positive: 21 child threads keep the session
+  threads_with 21 | stub_ant_default beta:sessions:threads.list -
+  send_r scribe --cc-session s1 --lines 10
+  assert_not_contains "$(log_text)" " j rotate "
+  assert_eq 0 "$(stub_ant_count beta:sessions.create)"
+  threads_with 22 | stub_ant_default beta:sessions:threads.list -
+  echo more >> "$CCD/s1.jsonl"
+  send_r scribe --cc-session s1 --lines 11
+  assert_contains "$(log_text)" " j rotate "
+  assert_eq 1 "$(stub_ant_count beta:sessions.create)"
+}
+
+test_send_no_rotation_at_400_attached() {
+  local i=0 m
+  setup_send
+  ss_jobs_set "$PID" j session-id=sesn_01TEST1
+  m=$(man)
+  mkdir -p "$(dirname "$m")"
+  while [ "$i" -lt 400 ]; do
+    i=$((i + 1))
+    printf 'up\t%s/x%s\t1\th\tfile_01TESTa%s\tfile_01TESTb%s\tsesrsc_01TESTa%s\tsesn_01TEST1\tattached\n' \
+      "$HOME" "$i" "$i" "$i" "$i" >> "$m"
+  done
+  send_r scribe --cc-session s1 --lines 10
+  assert_not_contains "$(log_text)" " j rotate"
+  assert_eq 1 "$(msg_count)"
+  assert_eq 402 "$(up_count attached)"
+}
+
+# send_600: a sync path with 600 new files, then one scribe send.
+send_600() {
+  setup_send
+  with_lead 'sync: ["~/data"]'
+  mk_files "$HOME/data" 600
+  send_r scribe
+}
+
+test_send_batches_600_files() {
+  send_600
+  # 500 slots minus the margin of 20
+  assert_eq 480 "$(up_count attached)"
+  assert_eq 480 "$(stub_ant_count files.upload)"
+  case "$(wait_log)" in *" 1") ;; *) fail "the waiter argv does not end with 1: $(wait_log)" ;; esac
+}
+
+test_send_continue_sends_scribe_batch() {
+  local lists t m
+  send_600
+  m=$(man)
+  awk -F'\t' -v OFS='\t' '$1 == "up" { $9 = "released" } { print }' "$m" > "$m.new" && mv "$m.new" "$m"
+  lists=$(stub_ant_count beta:files.list)
+  send_r dream --continue
+  assert_eq 2 "$(msg_count)"
+  t=$(msg_text 2)
+  assert_contains "$t" 'phase: scribe'
+  assert_contains "$t" 'New files are synced.'
+  assert_not_contains "$t" 'Run the dream of this job.'
+  # 600 files, the bundle and the transcript make 602 items. The first batch took 480.
+  assert_eq 122 "$(printf '%s\n' "$t" | grep -c '^  - /mnt/session/uploads/')"
+  assert_eq "$lists" "$(stub_ant_count beta:files.list)"
+  assert_eq 122 "$(up_count attached)"
+}
+
+test_send_continue_no_item_no_message() {
+  setup_send
+  send_r scribe
+  send_r scribe --continue
+  assert_eq 1 "$(msg_count)"
+  assert_eq 0 "$(stub_ant_count beta:files.list)"
+}
+
+test_send_attach_failure_cleans_up() {
+  setup_send
+  ss_jobs_set "$PID" j session-id=sesn_01TEST1
+  stub_ant_reply beta:sessions:resources.add "$(fixture resource-add.json)"
+  stub_ant_reply beta:sessions:resources.add "$(fixture resource-add.json)" 1
+  send_r scribe
+  assert_eq 2 "$(stub_ant_count beta:sessions:resources.add)"
+  assert_eq 0 "$(msg_count)"
+  assert_eq 1 "$(stub_ant_count beta:sessions:resources.delete)"
+  assert_eq "$(stub_ant_count files.upload)" "$(stub_ant_count files.delete)"
+  assert_eq 0 "$(up_count)"
+  assert_contains "$(log_text)" 'step=attach'
+}
+
+test_send_message_failure_cleans_up() {
+  setup_send
+  ss_jobs_set "$PID" j session-id=sesn_01TEST1
+  printf '0\n' | ss_atomic_write "$(dispatch_file "$PID" j s1)"
+  stub_ant_reply beta:sessions:events.send - 1 <<< '{}'
+  send_r scribe --cc-session s1 --lines 10
+  assert_eq 2 "$(stub_ant_count beta:sessions:resources.add)"
+  assert_eq 2 "$(stub_ant_count beta:sessions:resources.delete)"
+  assert_eq "$(stub_ant_count files.upload)" "$(stub_ant_count files.delete)"
+  assert_eq 0 "$(up_count)"
+  assert_eq 0 "$(cat "$(dispatch_file "$PID" j s1)")"
+  assert_no_file "$HOME/.stub/wait.log"
+}
+
+test_send_deletes_workspace_file_and_sets_expiry() {
+  setup_send
+  send_r scribe
+  assert_contains "$(stub_ant_argv files.upload 1)" '"--expires-in-seconds","86400"'
+  assert_eq "$(stub_ant_count files.upload)" "$(stub_ant_count files.delete)"
+  printf '{"type":"user","message":{"role":"user","content":"line 11"}}\n' >> "$CCD/s1.jsonl"
+  send_r scribe
+  assert_eq 1 "$(stub_ant_count beta:sessions:resources.add)"
+  assert_eq "$(stub_ant_count files.upload)" "$(stub_ant_count files.delete)"
+  assert_eq 2 "$(msg_count)"
+}
+
+test_send_ids_from_responses() {
+  local line n
+  setup_send
+  send_r scribe
+  line=$(awk -F'\t' '$1 == "up" && $2 ~ /s1\.jsonl\.part-0$/' "$(man)")
+  [ -n "$line" ] || fail "no up line of the transcript"
+  assert_eq file_01TEST1 "$(printf '%s\n' "$line" | cut -f5)"
+  n=$(printf '%s\n' "$line" | cut -f7)
+  n=${n#sesrsc_01TESTc}
+  assert_eq "file_01TESTc$n" "$(printf '%s\n' "$line" | cut -f6)"
+  assert_eq "sesrsc_01TESTc$n" "$(printf '%s\n' "$line" | cut -f7)"
+  assert_eq "$(sid_now)" "$(printf '%s\n' "$line" | cut -f8)"
+  assert_eq attached "$(printf '%s\n' "$line" | cut -f9)"
+}
+
+test_send_writes_dispatch_after_message() {
+  setup_send
+  printf '0\n' | ss_atomic_write "$(dispatch_file "$PID" j s1)"
+  send_r scribe --cc-session s1 --lines 10
+  assert_eq 1 "$(msg_count)"
+  assert_eq 10 "$(cat "$(dispatch_file "$PID" j s1)")"
+}
+
+test_send_dispatch_cleanup() {
+  local s2 s3
+  setup_send
+  mk_transcript "$CCD/s2.jsonl" 3
+  mk_transcript "$CCD/s3.jsonl" 4
+  s2=$(wc -c < "$CCD/s2.jsonl" | tr -d ' ')
+  s3=$(head -n 3 "$CCD/s3.jsonl" | wc -c | tr -d ' ')
+  ss_manifest_add "$PID" j up "$CCD/s2.jsonl.part-0" "$s2" h file_01TESTx - sesrsc_01TESTx sesn_01TESTold released
+  ss_manifest_add "$PID" j up "$CCD/s3.jsonl.part-0" "$s3" h file_01TESTy - sesrsc_01TESTy sesn_01TESTold released
+  old_mtime "$CCD/s2.jsonl" "$CCD/s3.jsonl"
+  for s in s1 s2 s3; do printf '0\n' | ss_atomic_write "$(dispatch_file "$PID" j "$s")"; done
+  send_r scribe
+  assert_no_file "$(dispatch_file "$PID" j s2)"
+  assert_file "$(dispatch_file "$PID" j s3)"
+  send_r scribe
+  assert_no_file "$(dispatch_file "$PID" j s3)"
+  # positive: s1 is covered but not ended, so its file stays
+  assert_file "$(dispatch_file "$PID" j s1)"
+}
+
+test_send_dispatch_cleanup_partial_last_line() {
+  local s4
+  setup_send
+  mk_transcript "$CCD/s4.jsonl" 3
+  s4=$(wc -c < "$CCD/s4.jsonl" | tr -d ' ')
+  printf '{"type":"us' >> "$CCD/s4.jsonl"
+  ss_manifest_add "$PID" j up "$CCD/s4.jsonl.part-0" "$s4" h file_01TESTx - sesrsc_01TESTx sesn_01TESTold released
+  old_mtime "$CCD/s4.jsonl"
+  printf '0\n' | ss_atomic_write "$(dispatch_file "$PID" j s4)"
+  send_r scribe
+  assert_no_file "$(dispatch_file "$PID" j s4)"
+}
+
+test_send_dream_collects_first() {
+  setup_send
+  ss_jobs_set "$PID" j session-id=sesn_01TEST1
+  # positive: a hook send collects nothing
+  send_r scribe --cc-session s1 --lines 10
+  assert_eq 0 "$(stub_ant_count beta:files.list)"
+  send_r dream
+  [ "$(stub_ant_count beta:files.list)" -ge 1 ] || fail "the dream send listed no files"
+  # the dream message is the last call of its key
+  [ "$(key_line beta:files.list)" -lt "$(jq -r '.key' "$STUB_ANT_LOG" | grep -nFx beta:sessions:events.send | tail -n 1 | cut -d: -f1)" ] \
+    || fail "the collect does not come before the dream message"
+}
+
+test_send_forks_waiter_with_args() {
+  setup_send
+  send_r scribe
+  assert_contains "$(wait_log)" "$PID $(_ss_canon "$HOME/r") j sesn_01TEST"
+  assert_contains "$(wait_log)" " scribe "
+}
+
+test_send_loop_stdin_safe() {
+  setup_send
+  with_lead 'sync: ["~/data"]'
+  mk_files "$HOME/data" 30
+  send_r scribe
+  assert_eq 30 "$(awk -F'\t' -v p="$HOME/data/" '$1 == "up" && index($2, p) == 1' "$(man)" | wc -l | tr -d ' ')"
+}
+
+test_send_never_runs_ant_apply() {
+  local n
+  setup_send
+  n=$(stub_ant_count apply)
+  [ "$n" -ge 1 ] || fail "the setup ran no apply"
+  send_r scribe
+  send_r dream
+  assert_eq 2 "$(msg_count)"
+  assert_eq "$n" "$(stub_ant_count apply)"
+}
+
+test_send_vault_ids_with_service() {
+  setup_send
+  with_lead 'services:' '  - name: linear' '    credential: "env:LINEAR_API_KEY"' '    hosts: [api.linear.app]'
+  mk_lockfile_for "$PID" j 1 vlt_01TEST1
+  ss_jobs_set "$PID" j state=applied
+  send_r scribe
+  assert_contains "$(create_body)" 'vault_ids: [vlt_01TEST1'
+}

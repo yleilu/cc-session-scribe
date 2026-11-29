@@ -1,0 +1,4 @@
+#!/usr/bin/env bash
+# Stub of scripts/wait: appends its argv to $HOME/.stub/wait.log, one line for each call.
+mkdir -p "$HOME/.stub"
+printf '%s\n' "$*" >> "$HOME/.stub/wait.log"
