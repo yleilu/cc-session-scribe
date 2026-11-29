@@ -10,9 +10,9 @@ cpid() { ss_claude_id; }
 recommit() {
   local jd="$1" root
   shift
-  root=$(cd "$jd/../../.." && pwd -P)
+  root=$(jd_root "$jd")
   mk_job_files "$jd" "$@"
-  git -C "$root" add .claude
+  git -C "$root" add -A
   git -C "$root" commit -q -m "change job"
 }
 
@@ -21,7 +21,7 @@ mk_global() {
   local job="$1"
   shift
   mk_job "$HOME/.claude" "$job" "$@"
-  mk_applied_row "$(cpid)" "$job" "$(ss_claude_root)/.claude/agents/$job"
+  mk_applied_row "$(cpid)" "$job" "$(ss_claude_root)/agents/$job"
 }
 
 test_hook_exit0_bad_json() {

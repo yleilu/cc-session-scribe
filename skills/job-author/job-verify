@@ -88,19 +88,35 @@ _jv_enabled() {
     END { if (!done && inb) print "no" }'
 }
 
-# _jv_webtools: each web tool that is on, one name for each line, from the agent frontmatter on stdin.
+# _jv_webtools: each web tool that is on, one name for each line, from the agent frontmatter on
+# stdin. A bare agent toolset turns on both web tools, so a tool is off only when a configs
+# entry sets it to enabled: false.
 _jv_webtools() {
   awk '
+    function set(tool, line,   v) {
+      v = substr(line, RSTART, RLENGTH); sub(/enabled:[ \t]*/, "", v); st[tool] = v
+    }
+    /agent_toolset_/ { ts = 1 }
     /name:[ \t]*["]?web_(search|fetch)/ {
       match($0, /web_(search|fetch)/); tool = substr($0, RSTART, RLENGTH); pend = ""
-      if ($0 ~ /enabled:[ \t]*true/) print tool
+      if (match($0, /enabled:[ \t]*(true|false)/)) set(tool, $0)
       else if ($0 !~ /enabled:/) pend = tool
       next
     }
     pend != "" {
-      if ($0 ~ /enabled:[ \t]*true/) { print pend; pend = "" }
+      if (match($0, /enabled:[ \t]*(true|false)/)) { set(pend, $0); pend = "" }
       else if ($0 ~ /^[ \t]*-/ || $0 ~ /enabled:/) pend = ""
+    }
+    END {
+      if (!ts) exit
+      if (st["web_search"] != "false") print "web_search"
+      if (st["web_fetch"] != "false") print "web_fetch"
     }'
+}
+
+# _jv_uncomment: stdin without comment lines and without a trailing "# ..." comment.
+_jv_uncomment() {
+  awk '/^[ \t]*#/ { next } { sub(/[ \t]+#.*$/, ""); print }'
 }
 
 # _jv_hosts: each allowed_hosts entry of a cloud file on stdin, "ERR" for a form that it cannot read.
@@ -248,7 +264,7 @@ if [ "$lead_ok" = 1 ]; then
               (if ($e.from | type) != "string" or $e.from == "" then "E entry \($i) has no from" else empty end),
               (if ($e.to | type) != "string" or $e.to == "" then "E entry \($i) has no to" else empty end),
               (if $m != "copy" and $m != "git" then "E entry \($i) has no method of copy or git" else empty end),
-              (if $m == "git" and (($e.ref // "") | type) == "string" and ($e.ref // "") == "" then "E entry \($i) is git and has no ref" else empty end),
+              (if $m == "git" and (($e.ref | type) != "string" or $e.ref == "") then "E entry \($i) is git and has no ref text" else empty end),
               (if ($e | has("allow")) and $m != "git" then "E entry \($i) has allow, and only a git entry can" else empty end),
               (if $m == "git" and ($e | has("allow")) and $e.allow != ["merge"] then "E entry \($i) has an allow value other than merge" else empty end)
           end
@@ -331,13 +347,14 @@ for f in "${agents[@]}"; do
   fi
   tools=$(printf '%s\n' "$blk" | _jv_webtools | sort -u)
   while IFS= read -r line; do
-    [ -z "$line" ] || _jv_say FLAG web-tools "$rel turns $line on"
+    [ -z "$line" ] || _jv_say FLAG web-tools "$rel leaves $line on (set enabled: false in the toolset configs to turn it off)"
   done <<< "$tools"
 done
 
 env="$jd/environment.yaml"
 if [ -f "$env" ]; then
-  hosts=$(_jv_hosts < "$env")
+  clean=$(_jv_uncomment < "$env")
+  hosts=$(printf '%s\n' "$clean" | _jv_hosts)
   while IFS= read -r line; do
     case $line in
       '') ;;
@@ -345,9 +362,10 @@ if [ -f "$env" ]; then
       *) _jv_say FLAG allowed_hosts "the host $line is open to the sandbox" ;;
     esac
   done <<< "$hosts"
-  net=$(_jv_networking < "$env")
+  net=$(printf '%s\n' "$clean" | _jv_networking)
   case $net in
-    '' | limited) ;;
+    limited) ;;
+    '') _jv_say FLAG networking "environment.yaml sets no networking mode, so the cloud default applies" ;;
     ERR) _jv_say ERROR frontmatter "environment.yaml: cannot read the networking type" ;;
     *) _jv_say FLAG networking "the networking mode is $net, not limited" ;;
   esac

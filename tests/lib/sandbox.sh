@@ -26,6 +26,9 @@ mk_job_files() {
     echo 'tools:'
     echo '  - type: agent_toolset_20260401'
     echo '    default_config: {permission_policy: {type: always_allow}}'
+    echo '    configs:'
+    echo '      - {name: web_search, enabled: false}'
+    echo '      - {name: web_fetch, enabled: false}'
     echo 'metadata: {cc-session-scribe: <project-id>}'
     echo 'multiagent:'
     echo '  type: multiagent_20261001'
@@ -46,6 +49,9 @@ mk_job_files() {
     echo 'tools:'
     echo '  - type: agent_toolset_20260401'
     echo '    default_config: {permission_policy: {type: always_allow}}'
+    echo '    configs:'
+    echo '      - {name: web_search, enabled: false}'
+    echo '      - {name: web_fetch, enabled: false}'
     echo 'metadata: {cc-session-scribe: <project-id>}'
     echo '---'
     echo "Write notes."
@@ -62,13 +68,15 @@ mk_job_files() {
 }
 
 # mk_job <root> <job> [<extra lead frontmatter line>...]
-# Creates a valid job dir under <root>/.claude/agents/<job>/ and commits it.
+# Creates a valid job dir under <root>/.claude/agents/<job>/ and commits it. The ~/.claude
+# root holds its jobs in <root>/agents/<job>/.
 mk_job() {
-  local root="$1" job="$2"
+  local root="$1" job="$2" rel=.claude/agents
   shift 2
+  [ "$root" != "$HOME/.claude" ] || rel=agents
   [ -d "$root/.git" ] || mk_repo "$root"
-  mk_job_files "$root/.claude/agents/$job" "$@"
-  git -C "$root" add .claude
+  mk_job_files "$root/$rel/$job" "$@"
+  git -C "$root" add "${rel%%/*}"
   git -C "$root" commit -q -m "add job $job"
 }
 
@@ -358,13 +366,21 @@ date_epoch_next_month() {
   printf '%s\n' $((e - 10#$h * 3600 - 10#$m * 60 - 10#$s + 10))
 }
 
+# jd_root <job-dir>: the project root of a job dir. A job dir of the ~/.claude root is
+# ~/.claude/agents/<job>. Each other job dir is <root>/.claude/agents/<job>.
+jd_root() {
+  local up
+  up=$(cd "$1/../.." && pwd -P)
+  if [ "$up" = "$(ss_claude_root)" ]; then printf '%s\n' "$up"; else (cd "$up/.." && pwd -P); fi
+}
+
 # mk_applied_row <project-id> <job> <job-dir> [<state>]: a jobs row with the current job-hash
 # and skill-hash and the state (default applied), and the entries of the job pair in the lock
 # file of the project (mk_lockfile_for, version 1, no vault). The entries of the other job
 # pairs in the lock file stay.
 mk_applied_row() {
   local pid="$1" job="$2" jd="$3" state="${4:-applied}" root src jh sh lock
-  root=$(cd "$jd/../../.." && pwd -P)
+  root=$(jd_root "$jd")
   src=$(ss_job_source "$jd")
   jh=$(ss_job_hash "$jd" "$src")
   sh=$(ss_skill_hash "$root" "$(ss_fm_json "$jd/agent.md")")
@@ -440,10 +456,7 @@ job_with_only_opt_in() {
   case "$1" in
     allowed_hosts) _jo_sub "$d/environment.yaml" 'type: limited' 'type: limited, allowed_hosts: ["api.example.com"]' ;;
     networking) _jo_sub "$d/environment.yaml" 'type: limited' 'type: unrestricted' ;;
-    web-tools)
-      awk '{ print } /default_config:/ { print "    configs:"; print "      - {name: web_search, enabled: true}" }' \
-        "$d/scribe/agent.md" > "$d/scribe/agent.md.tmp" && mv "$d/scribe/agent.md.tmp" "$d/scribe/agent.md"
-      ;;
+    web-tools) _jo_sub "$d/scribe/agent.md" '{name: web_search, enabled: false}' '{name: web_search, enabled: true}' ;;
     workflows) _jo_sub "$d/agent.md" 'workflows: {type: disabled}' 'workflows: {type: enabled}' ;;
     inline_agents) _jo_sub "$d/agent.md" 'inline_agents: {type: disabled}' 'inline_agents: {type: enabled}' ;;
   esac

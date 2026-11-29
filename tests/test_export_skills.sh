@@ -257,6 +257,9 @@ test_services_toolset_is_the_last_tools_item() {
   assert_eq 'tools:
   - type: agent_toolset_20260401
     default_config: {permission_policy: {type: always_allow}}
+    configs:
+      - {name: web_search, enabled: false}
+      - {name: web_fetch, enabled: false}
   - {type: mcp_toolset, mcp_server_name: linear, default_config: {permission_policy: {type: always_allow}}}
 metadata: {cc-session-scribe: '"$PID"'}' "$(sed -n '/^tools:/,/^metadata:/p' "$ED/src/scribe/agent.md")"
 }

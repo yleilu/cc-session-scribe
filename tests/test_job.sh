@@ -89,7 +89,7 @@ test_job_set_cwd_claude_root() {
   assert_eq g "$(field "$rows" 1)"
   assert_eq "$(ss_claude_id)" "$(field "$rows" 2)"
   assert_eq "$(ss_claude_root)" "$(field "$rows" 3)"
-  assert_eq "$(ss_claude_root)/.claude/agents/g" "$(field "$rows" 4)"
+  assert_eq "$(ss_claude_root)/agents/g" "$(field "$rows" 4)"
   assert_eq project "$(field "$rows" 5)"
 }
 
@@ -243,7 +243,7 @@ test_job_set_emits_frontmatter_json() {
   rows=$(ss_job_set "$HOME/r")
   assert_eq "$(ss_fm_json "$HOME/r/.claude/agents/daily-journal/agent.md")" "$(row_of "$rows" daily-journal | cut -f6)"
   assert_eq 2h "$(row_of "$rows" daily-journal | cut -f6 | jq -r '."scribe-cadence"')"
-  assert_eq "$(ss_fm_json "$HOME/.claude/.claude/agents/insight-observer/agent.md")" "$(row_of "$rows" insight-observer | cut -f6)"
+  assert_eq "$(ss_fm_json "$HOME/.claude/agents/insight-observer/agent.md")" "$(row_of "$rows" insight-observer | cut -f6)"
 }
 
 # The worktree copy of a separate job gives its own frontmatter.

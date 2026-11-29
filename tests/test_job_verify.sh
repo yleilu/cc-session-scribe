@@ -182,15 +182,21 @@ test_frontmatter_unreadable_error() {
   assert_eq 1 "$(jv_n 'ERROR frontmatter')" "$JV_OUT"
 }
 
+# crlf <file>: the file with CRLF line endings, built with printf.
+crlf() {
+  local l
+  while IFS= read -r l || [ -n "$l" ]; do printf '%s\r\n' "$l"; done < "$1" > "$1.tmp" && mv "$1.tmp" "$1"
+}
+
 test_frontmatter_crlf_error() {
   jv_repo
   local d
   d=$(jv_job)
-  sed 's/$/\r/' "$d/agent.md" > "$d/t" && mv "$d/t" "$d/agent.md"
+  crlf "$d/agent.md"
   jv "$d"
   assert_eq 1 "$JV_RC"
   assert_contains "$JV_OUT" 'ERROR frontmatter'
-  sed 's/$/\r/' "$d/scribe/agent.md" > "$d/t" && mv "$d/t" "$d/scribe/agent.md"
+  crlf "$d/scribe/agent.md"
   jv "$d"
   assert_eq 2 "$(jv_n 'ERROR frontmatter')" "$JV_OUT"
 }
@@ -321,7 +327,7 @@ test_name_clash_warning() {
   local d
   d=$(jv_job)
   jv_clean "$d"
-  mk_job_files "$HOME/.claude/.claude/agents/j"
+  mk_job_files "$HOME/.claude/agents/j"
   jv "$d"
   assert_eq 0 "$JV_RC"
   assert_eq 1 "$(jv_n 'WARN name-clash')" "$JV_OUT"
@@ -344,7 +350,6 @@ test_template_drift_reminder_copy_unchanged() {
   mk_skill_dirs
   local d t before after
   d=$(copy_tpl daily-journal)
-  _jo_sub "$d/agent.md" 'template: daily-journal@v1' 'template: daily-journal@v1'
   t=$(plugin_tree 2)
   before=$(cd "$d" && find . -type f | LC_ALL=C sort | xargs shasum -a 256)
   SS_JOB_AUTHOR_DIR="$t" jv "$d"
@@ -383,4 +388,54 @@ test_cwd_is_project_root() {
   jv "$d"
   assert_eq 1 "$JV_RC"
   assert_contains "$JV_OUT" 'ERROR skills: ps'
+}
+
+test_environment_comments_ignored() {
+  jv_repo
+  local d
+  d=$(jv_job)
+  printf 'config:\n  type: cloud\n  networking:\n    # type: unrestricted\n    type: limited  # not unrestricted\n    # allowed_hosts: [x.example.com]\n' > "$d/environment.yaml"
+  jv_clean "$d"
+  # positive control: the same lines without the comment mark are read
+  printf 'config:\n  type: cloud\n  networking:\n    type: unrestricted\n    allowed_hosts: [x.example.com]\n' > "$d/environment.yaml"
+  jv "$d"
+  assert_eq 1 "$(jv_n 'FLAG networking')" "$JV_OUT"
+  assert_eq 1 "$(jv_n 'FLAG allowed_hosts')" "$JV_OUT"
+  printf 'config: {type: cloud, networking: {type: limited}}  # networking: {type: unrestricted}\n# allowed_hosts: [x]\n' > "$d/environment.yaml"
+  jv_clean "$d"
+}
+
+test_missing_networking_flag() {
+  jv_repo
+  local d
+  d=$(jv_job)
+  printf 'name: x\nconfig: {type: cloud}\n' > "$d/environment.yaml"
+  jv "$d"
+  assert_eq 0 "$JV_RC" "$JV_OUT"
+  assert_eq 1 "$(jv_n 'FLAG networking')" "$JV_OUT"
+}
+
+test_web_tools_default_on_flag() {
+  jv_repo
+  local d
+  d=$(jv_job)
+  jv_clean "$d"
+  # a bare toolset turns both web tools on
+  printf -- '---\nname: cc-session-scribe/<project-id>/j/scribe\nmodel: m\ntools:\n  - type: agent_toolset_20260401\n---\nbody\n' > "$d/scribe/agent.md"
+  jv "$d"
+  assert_eq 0 "$JV_RC" "$JV_OUT"
+  assert_eq 2 "$(jv_n 'FLAG web-tools')" "$JV_OUT"
+  # one tool set off: the other one stays flagged
+  printf -- '---\nname: n\nmodel: m\ntools:\n  - type: agent_toolset_20260401\n    configs:\n      - name: web_search\n        enabled: false\n---\nbody\n' > "$d/scribe/agent.md"
+  jv "$d"
+  assert_eq 1 "$(jv_n 'FLAG web-tools')" "$JV_OUT"
+  assert_contains "$JV_OUT" 'web_fetch'
+}
+
+test_git_ref_must_be_text() {
+  jv_repo
+  jv "$(jv_job 'write-back:' '  - {from: b, to: "~/y", method: git, ref: [a, b]}')"
+  assert_eq 1 "$(jv_n 'ERROR write-back')" "$JV_OUT"
+  jv "$(jv_job 'write-back:' '  - {from: b, to: "~/y", method: git, ref: r/b}')"
+  assert_eq 0 "$(jv_n 'ERROR write-back')" "$JV_OUT"
 }

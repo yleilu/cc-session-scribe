@@ -8,6 +8,17 @@ _ss_canon() {
   (cd "$1" 2>/dev/null && pwd -P) || printf '%s\n' "$1"
 }
 
+# ss_agents_rel <root>: sets SS_AGENTS_REL, the job dir parent below <root>. It is "agents" for the
+# ~/.claude project root (global jobs live at ~/.claude/agents/<job>/) and ".claude/agents" for
+# each other root. It forks only when HOME changes.
+ss_agents_rel() {
+  if [ "${_SS_CROOT_HOME:-}" != "$HOME" ]; then
+    _SS_CROOT=$(ss_claude_root)
+    _SS_CROOT_HOME=$HOME
+  fi
+  if [ "$1" = "$_SS_CROOT" ]; then SS_AGENTS_REL=agents; else SS_AGENTS_REL=.claude/agents; fi
+}
+
 # ss_roots <cwd>: "<main-root>\t<worktree-root>". Both are the cwd outside a repository.
 ss_roots() {
   local cwd common top out
@@ -42,7 +53,8 @@ ss_claude_id() {
 # job name and the worktrees key of all leads.
 _ss_job_leads_fm() {
   local hits f line i=0 dirs=() fms=()
-  set -- "$1"/.claude/agents/*/agent.md
+  ss_agents_rel "$1"
+  set -- "$1/$SS_AGENTS_REL"/*/agent.md
   [ -e "$1" ] || return 0
   # One grep over the glob finds the candidates. The frontmatter reader confirms each.
   hits=$(grep -l 'cc-session-scribe:' "$@" 2>/dev/null) || true
@@ -69,7 +81,8 @@ ss_job_leads() {
 
 # ss_disabled_jobs <root>: the job names of <root>/.claude/agents/disabled-jobs.
 ss_disabled_jobs() {
-  local f="$1/.claude/agents/disabled-jobs"
+  ss_agents_rel "$1"
+  local f="$1/$SS_AGENTS_REL/disabled-jobs"
   [ -f "$f" ] || return 0
   awk '{ sub(/^[ \t]+/, ""); sub(/[ \t\r]+$/, ""); if ($0 != "" && $0 !~ /^#/) print }' "$f"
 }
@@ -84,6 +97,7 @@ ss_job_set() {
   main=${roots%%"$SS_TAB"*}
   wt=${roots#*"$SS_TAB"}
   croot=$(ss_claude_root)
+  _SS_CROOT=$croot _SS_CROOT_HOME=$HOME   # the job-reading subshells below reuse it
   mid=$(ss_encode "$main")
   wid=$mid
   [ "$wt" = "$main" ] || wid=$(ss_encode "$wt")
@@ -97,7 +111,8 @@ ss_job_set() {
     wkey=${line%%"$SS_TAB"*} fm=${line#*"$SS_TAB"}
     names="$names$job$SS_NL"
     if [ "$wt" != "$main" ] && [ "$wkey" = separate ]; then
-      wdir="$wt/.claude/agents/$(basename "$dir")"
+      ss_agents_rel "$wt"
+      wdir="$wt/$SS_AGENTS_REL/$(basename "$dir")"
       [ -f "$wdir/agent.md" ] || continue
       if ! _ss_fm_parse "$wdir/agent.md" 2>/dev/null; then
         ss_log - - job-lead-unreadable "file=$wdir/agent.md"

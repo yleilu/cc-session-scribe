@@ -47,7 +47,8 @@ H_TROOT=() H_TOK=() H_TREE=() H_DIFF=() H_NAMES=()
 # _lead_names <root>: "<job>\t<job-dir>" for each lead under the root with a key line. Cheap:
 # one grep, no frontmatter reader. A lead that the reader cannot read still shows here.
 _lead_names() {
-  set -- "$1"/.claude/agents/*/agent.md
+  ss_agents_rel "$1"
+  set -- "$1/$SS_AGENTS_REL"/*/agent.md
   [ -e "$1" ] || return 0
   grep -H '^cc-session-scribe:' "$@" 2>/dev/null | sed -e "s|/agent\\.md:cc-session-scribe:[[:space:]]*|$SS_TAB|" \
     -e 's/[[:space:]]#.*$//' -e 's/[[:space:]]*$//' -e "s/$SS_TAB[\"']/$SS_TAB/" -e "s/[\"']\$//" |
@@ -60,16 +61,18 @@ _root_idx() {
   local i=0 t ok=1
   while [ "$i" -lt "${#H_TROOT[@]}" ] && [ "${H_TROOT[$i]}" != "$1" ]; do i=$((i + 1)); done
   _ri=$i
+  ss_agents_rel "$1"
   if [ "$i" = "${#H_TROOT[@]}" ]; then
     H_TROOT[$i]=$1 H_TOK[$i]='' H_TREE[$i]='' H_DIFF[$i]='' H_NAMES[$i]=-
   fi
   [ "${2:-}" != names ] || [ "${H_NAMES[$i]}" != - ] || H_NAMES[$i]=$(_lead_names "$1")
   [ "${2:-}" = git ] && [ -z "${H_TOK[$i]}" ] || return 0
-  t=$(git -C "$1" ls-tree -r HEAD -- .claude/agents 2>/dev/null) || ok=0
+  ss_agents_rel "$1"
+  t=$(git -C "$1" ls-tree -r HEAD -- "$SS_AGENTS_REL" 2>/dev/null) || ok=0
   # A quoted path: the lib functions decide for this root.
   case $t in *"$SS_TAB\""*) ok=2 ;; esac
   H_TOK[$i]=$ok H_TREE[$i]=$t
-  [ "$ok" != 1 ] || H_DIFF[$i]=$(git -C "$1" diff --name-only --relative -z HEAD -- .claude/agents 2>/dev/null | tr '\0' '\n')
+  [ "$ok" != 1 ] || H_DIFF[$i]=$(git -C "$1" diff --name-only --relative -z HEAD -- "$SS_AGENTS_REL" 2>/dev/null | tr '\0' '\n')
 }
 
 # Project p: H_PPID, H_PBASE (the canonical state dir of the project), H_PLEADS (the export
@@ -116,12 +119,13 @@ _jobs_row() {
 _source() {
   local i="$1" root="${J_ROOT[$1]}" jd="${J_DIR[$1]}" rel name rc=0
   J_SRC[$i]=disk J_LDIFF[$i]=0 J_JH[$i]=''
-  name=${jd#"$root"/.claude/agents/}
-  rel=.claude/agents/$name/
+  ss_agents_rel "$root"
+  name=${jd#"$root/$SS_AGENTS_REL"/}
+  rel=$SS_AGENTS_REL/$name/
   _root_idx "$root" git
   case $name in "$jd" | */* | '') rc=2 ;; esac
   # The root is canonical, so the job dir is canonical when no part below the root is a link.
-  [ ! -L "$root/.claude" ] && [ ! -L "$root/.claude/agents" ] && [ ! -L "$jd" ] || rc=2
+  [ ! -L "$root/${SS_AGENTS_REL%%/*}" ] && [ ! -L "$root/$SS_AGENTS_REL" ] && [ ! -L "$jd" ] || rc=2
   [ "${H_TOK[$_ri]}" != 2 ] || rc=2
   # A job dir that is its own repository, or a root that is not one: only the lib knows the
   # repository of the job dir.
@@ -221,7 +225,8 @@ _removal() {
 # frontmatter reader cannot read it. Only a lead outside the job set costs a fork.
 _unreadable() {
   local f line job dir out=0
-  for f in "$1"/.claude/agents/*/agent.md; do
+  ss_agents_rel "$1"
+  for f in "$1/$SS_AGENTS_REL"/*/agent.md; do
     [ -f "$f" ] || continue
     case "$H_JSET$SS_NL" in *"$SS_TAB${f%/agent.md}$SS_TAB"*) ;; *) out=1; break ;; esac
   done
