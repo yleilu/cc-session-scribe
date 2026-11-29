@@ -1,0 +1,33 @@
+#!/usr/bin/env bash
+# run: the on-demand command. Serves docs/specs/overview.md -> Plugin command.
+#   run <job> scribe|dream [note...]
+# Runs one scribe or one dream at once. It skips only the time gate: the sender applies each
+# other check, the three budget layers included. The note is one argument of the sender.
+# Exit: 2 on a usage error or an unknown job, else the exit of the sender.
+set -uo pipefail
+SS_SELF_DIR="$(cd "$(dirname "$0")" && pwd)"
+. "$SS_SELF_DIR/lib.sh"
+
+SS_SEND_CMD="${SS_SEND_CMD:-$SS_PLUGIN_ROOT/scripts/send}"
+
+usage() {
+  echo 'usage: /cc-session-scribe:run <job> scribe|dream [note]' >&2
+  exit 2
+}
+
+[ "$#" -ge 2 ] || usage
+R_JOB=$1 R_PHASE=$2
+shift 2
+case "$R_PHASE" in scribe | dream) ;; *) usage ;; esac
+
+R_ROOT=$PWD
+ss_job_set "$R_ROOT" | awk -F'\t' -v j="$R_JOB" '($1 "") == (j "") { f = 1 } END { exit !f }' || {
+  echo "run: no job named '$R_JOB' in this project" >&2
+  exit 2
+}
+
+args=("$R_ROOT" "$R_JOB" "$R_PHASE")
+[ "$R_PHASE" != dream ] || args+=(--trigger on-demand)
+# The words of the note join into one argument. The sender turns a line break into a space.
+[ "$#" -eq 0 ] || args+=(--note "$*")
+exec "$SS_SEND_CMD" "${args[@]}"

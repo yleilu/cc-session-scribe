@@ -396,3 +396,9 @@ setup_hook() {
 ev() {
   stop_event "$HOME/r" s1 "$T" "${1:-false}"
 }
+
+# setup_run: setup_send, and the cwd $HOME/r (the project root of the command).
+setup_run() {
+  setup_send
+  cd "$HOME/r" || return 1
+}
