@@ -262,3 +262,16 @@ setup_apply() {
   stub_ant_default apply "$(fixture apply-yes.txt)"
   cd "$HOME/r"
 }
+
+# setup_cred: setup_apply, then a committed lead with the service linear (credential
+# "env:LINEAR_API_KEY", host api.linear.app), the lock file with the vault vlt_01TEST1 and the
+# state needs-credential. The create reply is credential-create.json. The cwd is $HOME/r.
+setup_cred() {
+  setup_apply
+  mk_job_files "$JD" 'services:' '  - name: linear' '    credential: "env:LINEAR_API_KEY"' '    hosts: [api.linear.app]'
+  git -C "$HOME/r" add .claude
+  git -C "$HOME/r" commit -q -m "add services"
+  mk_lockfile_for "$PID" j 1 vlt_01TEST1
+  ss_jobs_set "$PID" j state=needs-credential
+  stub_ant_default beta:vaults:credentials.create "$(fixture credential-create.json)"
+}
