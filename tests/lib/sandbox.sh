@@ -402,3 +402,50 @@ setup_run() {
   setup_send
   cd "$HOME/r" || return 1
 }
+
+# copy_tpl <name>: copy the template into $HOME/r/.claude/agents/<name>. Prints the dir.
+copy_tpl() {
+  local d="$HOME/r/.claude/agents/$1"
+  mkdir -p "$HOME/r/.claude/agents"
+  cp -R "$REPO/skills/job-author/examples/$1" "$d"
+  printf '%s\n' "$d"
+}
+
+# mk_skill_dirs: the two skills that the templates declare, in ~/.claude/skills.
+mk_skill_dirs() {
+  local s
+  for s in asd-ste100-skill asd-ste100-patches; do
+    mkdir -p "$HOME/.claude/skills/$s"
+    printf -- '---\nname: %s\n---\nbody\n' "$s" > "$HOME/.claude/skills/$s/SKILL.md"
+  done
+}
+
+# _jo_sub <file> <from> <to>: replace the first fixed text of each line (no sed -i).
+_jo_sub() {
+  sed "s|$2|$3|" "$1" > "$1.tmp" && mv "$1.tmp" "$1"
+}
+
+# job_with_only_opt_in <opt>: $HOME/r/.claude/agents/j with the one opt-in <opt>. Prints the dir.
+# opt: allowed_hosts networking web-tools workflows inline_agents sync merge services.
+job_with_only_opt_in() {
+  local d="$HOME/r/.claude/agents/j"
+  case "$1" in
+    sync) mk_job_files "$d" 'sync: ["~/data"]' ;;
+    merge) mk_job_files "$d" 'write-back:' \
+      '  - {from: x, to: "~/r", method: git, ref: scribe/x, allow: [merge]}' ;;
+    services) mk_job_files "$d" 'services:' '  - name: linear' '    credential: "env:LINEAR_API_KEY"' \
+      '    hosts: [api.linear.app]' ;;
+    *) mk_job_files "$d" ;;
+  esac
+  case "$1" in
+    allowed_hosts) _jo_sub "$d/environment.yaml" 'type: limited' 'type: limited, allowed_hosts: ["api.example.com"]' ;;
+    networking) _jo_sub "$d/environment.yaml" 'type: limited' 'type: unrestricted' ;;
+    web-tools)
+      awk '{ print } /default_config:/ { print "    configs:"; print "      - {name: web_search, enabled: true}" }' \
+        "$d/scribe/agent.md" > "$d/scribe/agent.md.tmp" && mv "$d/scribe/agent.md.tmp" "$d/scribe/agent.md"
+      ;;
+    workflows) _jo_sub "$d/agent.md" 'workflows: {type: disabled}' 'workflows: {type: enabled}' ;;
+    inline_agents) _jo_sub "$d/agent.md" 'inline_agents: {type: disabled}' 'inline_agents: {type: enabled}' ;;
+  esac
+  printf '%s\n' "$d"
+}
