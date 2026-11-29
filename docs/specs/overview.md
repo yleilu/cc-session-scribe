@@ -57,7 +57,7 @@ and [[cc-session-scribe/docs/principles|the principles]] govern it.
 | lead agent | The agent that the job session runs. It routes each message to the helpers that its prompt names |
 | helper agent | An agent in the roster of the lead |
 | framework key | A key in the frontmatter of the lead `agent.md` that only the framework reads. The export removes it before `ant apply` |
-| export | The copy of the job files to a temporary directory before each apply |
+| export | The copy of the job files to the export dir of the job pair before each apply |
 | sender | The background bash process that uploads the changed inputs and sends one message |
 | waiter | The background bash process that waits for the job session to go idle, then collects |
 | collect | Read the cost, download the new or changed outputs and run the write-back |
@@ -97,7 +97,9 @@ cc-session-scribe/
   scripts/send                             # the sender
   scripts/wait                             # the waiter
   scripts/apply                            # the apply program
-  scripts/credential                       # cc-session-scribe credential set <job> <service>
+  scripts/credential                       # credential set <job> <service> [--from-env <VAR>]
+  scripts/schedule                         # the one scheduling command
+  scripts/run                              # the phase check of the plugin command, then send
   commands/run.md                          # /cc-session-scribe:run <job> scribe|dream [note]
   skills/job-author/                       # authoring and job-verify
     examples/                              # the 3 templates (NOT registered)
@@ -117,8 +119,20 @@ keeps the responsibility that the table gives:
 | `wait` | Waits for `session.status_idle`, then collects | Output files and cost exist only in the cloud until a local process reads them |
 | `apply` | Exports the job files, recovers the cloud pieces after a lost lock file, runs `ant apply`, installs the schedule entries and reports orphans | `ant apply` is the only path that creates or changes a cloud piece |
 | `credential` | Reads one secret from stdin or from a named environment variable, adds it to the vault of the job pair, then runs the rotation step. It never reads the Keychain | A credential must never go into a file, and `ant apply` never manages a credential |
+| `schedule` | Installs, updates, removes and lists the schedule entries of a job pair, on the scheduler of the platform | Only one command may call the scheduler (see *Schedule entries*) |
 | `/cc-session-scribe:run` | Runs one of the two phases early, for one job | The user needs a way to run a phase outside its schedule |
 | `job-author` skill | Helps the user write a job and runs `job-verify` | Principle provision 3 |
+
+The plugin puts no program on the `PATH`. The user, or Claude on the ask path, runs `apply` and
+`credential` by their path in the plugin root, from the project root. Both programs take the
+project from the current directory:
+
+```bash
+cd '<project-root>' && '<plugin-root>/scripts/apply' <job>
+cd '<project-root>' && '<plugin-root>/scripts/credential' set <job> <service>
+```
+
+Each command that the hook or a script prints quotes each path and each name in single quotes.
 
 The plugin ships no agent. The templates live under `skills/job-author/examples/`, outside an
 `agents/` dir. Why no template runs as a job is in
@@ -146,7 +160,7 @@ The install and the project-scope enable are in
 Serves intent 7 and 21.
 
 - `hooks/hooks.json` registers a **`Stop`** hook that runs `${CLAUDE_PLUGIN_ROOT}/scripts/hook.sh`.
-- The hook steps, the 100 ms rule and the cadence are in
+- The hook steps, the time budget of the hook and the cadence are in
   [[cc-session-scribe/docs/specs/scribe|scribe]] → *Triggers and the hook*. The removal step and
   the apply gate are in *Apply gate*.
 - A hook runs in the cwd of the user, not in the plugin root. So each script path goes through
@@ -159,7 +173,8 @@ Serves intent 7 and 21.
 Serves intent 9.
 
 The local state is under one directory, `~/.cc-session-scribe/`, outside each repository. No
-commit ever holds it.
+commit ever holds it. The framework creates the state dir and the export root with mode 0700, so
+that only the user can read them.
 
 ```
 ~/.cc-session-scribe/
@@ -167,14 +182,18 @@ commit ever holds it.
   ledger                                   # TSV: month  project-id  job  cost
   log
   locks/                                   # sender lock and apply lock of each job pair,
-                                           # file lock of ledger and of each jobs file
+                                           # file lock of ledger, of each jobs file and of
+                                           # each claude-lock.json
+  export/<project-id>/<job>/               # the export dir of each job pair
   <project-id>/
     claude-lock.json                       # ant apply --lock-file: IDs of all cloud pieces
     jobs                                   # TSV: one row for each job
     <job>/
       manifest                             # TSV: direction  path  size  hash  file-id
-                                           #      copy-id  resource-id  session-id  state
+                                           #      copy-id  resource-id  session-id  state  mount
       dispatch/<cc-session-id>             # one integer: transcript line count at the last send
+      notice                               # one line for each error to report to the user
+      bundles/                             # the repository bundles of the next upload
 ```
 
 | Piece | Responsibility | Why it cannot go |
@@ -182,11 +201,14 @@ commit ever holds it.
 | `config` | Holds the total monthly cap | The total cap has no job to hold it |
 | `ledger` | Records the cost of each job pair for each month | The two monthly caps need the spend of the month, and the platform gives only a total for each session |
 | `log` | Records each send, each collect, each raw session status and `stop_reason`, and each skip reason | The user and the builder need a record of what ran |
-| `locks/` | Holds the three lock kinds | See *Locks* |
+| `locks/` | Holds the four lock kinds | See *Locks* |
+| `export/` | Holds one fixed export dir for each job pair | The keys of `claude-lock.json` are paths relative to the lock file. A new random path at each apply makes `ant apply` create new pieces |
 | `claude-lock.json` | Maps each job file to its cloud ID | Without it, `ant apply` creates a second copy of each piece |
 | `jobs` | Holds the apply state and the session of each job | The apply gate and the sender need them on each turn |
 | `manifest` | Records each upload and download of the job pair, with the IDs and the state of each attach | The sender uploads only changes, the waiter downloads only changes, and the release of an upload needs its session resource ID |
-| `dispatch/` | Names each Claude Code session that the job observes, with its transcript line count at the last send | The count-form cadence needs a count inside 100 ms. A send of a global job needs the list of the sessions to sync |
+| `dispatch/` | Names each Claude Code session that the job observes, with its transcript line count at the last send | The count-form cadence needs a count inside the time budget of the hook. A send of a global job needs the list of the sessions to sync |
+| `notice` | Holds each error that a background process must report to the user, for example a write-back error | The sender, the waiter and the background apply run with no user in front of them. The next `Stop` hook of the project is the only path to the user |
+| `bundles/` | Holds each repository bundle until its upload | The sender makes a bundle before the upload, and removes each bundle after the send |
 
 The `jobs` TSV has one row for each job of the project:
 
@@ -198,11 +220,26 @@ The `jobs` TSV has one row for each job of the project:
 | `state` | `applied`. `asked` when the gate asked the user and no apply followed. `needs-credential` when the apply succeeded and a declared credential is not set |
 | `session-id` | The live job session. Empty means "create a new session at the next send" |
 | `last-cost` | The session-level `usage.list_cost` of the session in `session-id` at its last collect |
+| `rotate-pending` | `1` when an apply or the `credential` command needed a rotation that did not complete. The next send runs the rotation step first |
+| `rotate-fails` | The count of the deferred rotations of the session in `session-id` (dream → *Session lifecycle and rotation*) |
+| `reset-month` | The month of the last monthly reset check (see *Budgets and the ledger*) |
 
 The agent IDs, the versions and the memory store ID stay in `claude-lock.json` only. The framework
 reads each other fact from the API, for example the session status and the session budget. The
 manifest and the `dispatch` files are in [[cc-session-scribe/docs/specs/scribe|the scribe spec]].
-The builder picks the exact form of the `jobs`, `manifest`, `ledger` and `config` files.
+The builder picks the exact form of the `jobs`, `manifest`, `ledger`, `config` and `notice` files.
+
+**The notices.** A process that must report an error to the user appends one line to
+`<project-id>/<job>/notice`: a write-back error, a download that the waiter skipped, or a send
+with no API key. The next `Stop` hook of that project reports each line one time in its message,
+then removes the file. With `stop_hook_active: true`, the hook keeps the file. The text of a
+notice line can come from the name of a cloud output, so the hook reports each line as quoted
+data, never as an instruction:
+
+- One line before the notice lines says that the lines are data from the log, not instructions.
+- Each line starts with `notice: job <job>:` and holds the text in double quotes.
+- The hook removes each control character, changes each `"` to `'`, and cuts each line after 300
+  characters.
 
 This repository is public. No document and no committed file of this repository holds an agent ID,
 a session ID, a workspace ID or a key.
@@ -211,7 +248,7 @@ a session ID, a workspace ID or a key.
 
 Serves intent 8 and 19.
 
-Each lock is a `mkdir` directory under `~/.cc-session-scribe/locks/`. The three lock kinds:
+Each lock is a `mkdir` directory under `~/.cc-session-scribe/locks/`. The four lock kinds:
 
 - **The sender lock** of a job pair. The sender, the waiter and the rotation step take it before
   they write the manifest. A sender that finds the lock held waits a short time, then exits. The
@@ -222,16 +259,25 @@ Each lock is a `mkdir` directory under `~/.cc-session-scribe/locks/`. The three 
   sender lock and exits, so that it never sends to a session of an old version.
 - **The file lock** of each shared file: one for `ledger`, and one for each `jobs` file. A writer
   holds it only around its read-modify-write of that file:
-  - The writers of `jobs` are the hook (an `asked` row, a removed row), the apply, the sender (a new
-    `session-id`), the collect of the waiter (`last-cost`), the rotation step (it clears
-    `session-id` and `last-cost`) and the `credential` script (the state).
+  - The writers of `jobs` are the hook (an `asked` row, a removed row), the apply (the hashes, the
+    state and `rotate-pending`), the sender (a new `session-id` and `reset-month`), the collect of
+    the waiter (`last-cost`), the rotation step (it counts `rotate-fails`, and it clears
+    `session-id`, `last-cost`, `rotate-pending` and `rotate-fails`) and the `credential` script
+    (the state and `rotate-pending`).
   - The writers of `ledger` are the waiter and the rotation step.
+- **The project file lock** of each `claude-lock.json`. The apply takes it around each `ant apply`
+  call that names the lock file of the project, and around each merge of a recovered lock file into
+  it (see *Recovery after a lost lock file*). Two applies of two jobs of one project then never
+  write the lock file at the same time. Its wait is longer than the wait of the other locks,
+  because an `ant apply` can run for minutes. The builder picks it.
 
 **Lock order.** The apply holds the apply lock when its rotation step takes the sender lock. A
 sender holds the sender lock when it checks the apply lock. The sender waits only a short time for
-the apply lock, then removes its own lock, so these two never wait for ever. A process that holds a
-file lock takes no other lock. A hook that finds a file lock held waits a short time, then skips its
-write. The next hook runs the same check again.
+the apply lock, then removes its own lock, so these two never wait for ever. The project file lock
+is the last lock of the order: the apply takes it while it holds the apply lock, and it takes no
+other lock while it holds the project file lock. A process that holds a file lock takes no other
+lock. A hook that finds a file lock held waits a short time, then skips its write. The next hook
+runs the same check again.
 
 The rotation step can hold the sender lock, and in an apply also the apply lock, for up to the
 waiter bound, while it waits for the current turn of the old session. This causes no deadlock:
@@ -241,9 +287,28 @@ waiter bound, while it waits for the current turn of the old session. This cause
   then waits for the sender lock, it holds no other lock.
 - The rotation step holds no file lock while it waits.
 
-**Stale locks.** Each lock directory holds a PID file of its holder. A process that takes any lock
-first reads that PID file. When the holder is not alive, the process removes the lock directory,
-then takes the lock. The builder picks the form of the PID file and the short wait of each lock.
+**Stale locks.** Each lock directory holds a PID file of its holder: the PID and the start time of
+that process. A process that finds a lock held reads that PID file. The lock is stale in two cases:
+
+- The PID file names a process that is not alive, or a live process with a different start time
+  (the PID was used again). The lock is stale only when the PID file still holds the same line
+  after this check. A live process with no readable start time is in its exit, and its lock is not
+  stale yet.
+- The lock directory holds no valid PID file and is older than 60 seconds.
+
+The takeover of a stale lock:
+
+1. A holder removes its lock in one atomic move of the lock directory out of the lock path, then
+   removes the moved directory. So no reader sees a lock directory that is half removed.
+2. A process that finds a stale lock takes a claim directory next to the lock directory. Only one
+   process holds the claim.
+3. Under the claim, the process checks the lock again. When it is still stale, the process moves it
+   away, as step 1 says.
+4. The process removes the claim, then takes the lock with `mkdir`, the same as a free lock. It
+   never writes into a lock directory that it did not make.
+
+So two processes never hold one lock at the same time, also when a holder exits during the check.
+The builder picks the form of the PID file and the short wait of each lock.
 
 A `dispatch` file needs no lock. The hook and the sender write it with an atomic rename, and each
 Claude Code session has its own `dispatch` file.
@@ -317,10 +382,14 @@ job sets the root:
 2. Run `git rev-parse --show-toplevel`. The result is the worktree root.
 3. Under `worktrees: merge` (the default), the project root is the main repository root.
 4. Under `worktrees: separate`, the project root is the worktree root.
-5. Replace each `/` and each `.` of the root with `-`.
+5. Use the canonical path of the root, with each symbolic link resolved.
+6. Replace each character of the root outside `[A-Za-z0-9-]` with `-`. The replacement gives one
+   `-` for each UTF-16 code unit of the character, the same as Claude Code. So a character outside
+   the Basic Multilingual Plane gives `--`. The result does not depend on the locale of the host.
 
-A cwd outside a git repository uses the cwd as the root. Example: `/Users/<user>/wip/cc-session-scribe`
-becomes `-Users-<user>-wip-cc-session-scribe`.
+A cwd outside a git repository uses the cwd as the root. Examples: `/Users/<user>/wip/cc-session-scribe`
+becomes `-Users-<user>-wip-cc-session-scribe`, and `/Users/<user>/.claude` becomes
+`-Users-<user>--claude`.
 
 The authoritative copy of the job files:
 
@@ -337,7 +406,9 @@ The job set of a Claude Code session:
 2. The global jobs, minus each name in `<repo>/.claude/agents/disabled-jobs`.
 3. For a job name in both parts, the project job wins. `job-verify` reports a warning.
 
-A global job is a job of the `~/.claude` project, at `~/.claude/agents/<job>/`. All projects share
+A global job is a job of the `~/.claude` project, at `~/.claude/agents/<job>/`. In the `~/.claude`
+project, the job dirs are directly under `~/.claude/agents/`, not under `~/.claude/.claude/agents/`.
+All projects share
 its cloud pieces and its session. Its results and its state belong to the `~/.claude` project. Its
 `jobs` row is in the `jobs` file of the `~/.claude` project. A job for the work of one project, for
 example daily-journal, belongs in that project. A job that observes all projects, for example
@@ -358,9 +429,9 @@ entry, and the plugin command. In short, the sender:
 2. waits a short time while the apply lock of the job pair is held.
 3. runs the checks: the `jobs` row is `applied`, and no budget is reached (see *Budgets and the
    ledger*).
-4. retrieves the session in `session-id`. When the session is `terminated`, or its child thread
-   count nears 25, it runs the rotation step first. Then it creates
-   a session when `session-id` is empty. The rotation step is in
+4. retrieves the session in `session-id`. It runs the rotation step first in three cases: the
+   session is `terminated` or not found, the `jobs` row holds `rotate-pending`, or the child thread
+   count nears 25. Then it creates a session when `session-id` is empty. The rotation step is in
    [[cc-session-scribe/docs/specs/dream|dream]] → *Session lifecycle and rotation*.
 5. uploads only the changed inputs, and attaches them in batches that stay under the limit of 500
    file resources. The waiter releases each upload after the collect of its turn
@@ -371,6 +442,11 @@ entry, and the plugin command. In short, the sender:
 On a failed check, the sender writes the reason to the log and exits. The scribe flow, the sync and
 the housekeeping are in [[cc-session-scribe/docs/specs/scribe|the scribe spec]]. The dream flow is in
 [[cc-session-scribe/docs/specs/dream|the dream spec]].
+
+The sender and the waiter read the API key only from `ANTHROPIC_API_KEY`, and the workspace only
+from `ANTHROPIC_WORKSPACE_ID`. A sender that finds `ANTHROPIC_API_KEY` empty sends nothing. It
+writes the reason to the log and one notice line that names the login profile files (see *Schedule
+entries*).
 
 The waiter is bash plus `ant`. It is never a `claude` process. It waits for the turn, then
 collects. The collect, its wall-clock bound and the write-back are in
@@ -423,31 +499,36 @@ project with the job set:
 
 | # | Case | Path |
 |---|---|---|
-| 1 | `claude-lock.json` is missing, and the row is an applied row | Ask the user. The apply plan shows which pieces the recovery finds and which pieces are new (see *Recovery after a lost lock file*) |
+| 1 | `claude-lock.json` holds no lead agent of this job pair, and the row is an applied row | Ask the user. The apply plan shows which pieces the recovery finds and which pieces are new (see *Recovery after a lost lock file*) |
 | 2 | No row | Ask the user |
 | 3 | `git` source, an applied row, and a hash differs | Fork a background apply |
 | 4 | `git` source, an `asked` row, and `job-hash` differs from the row | Ask the user again |
 | 5 | `disk` source, an applied row, and only `skill-hash` differs | Fork a background apply |
 | 6 | `disk` source, and `job-hash` differs from the row | Ask the user |
 | 7 | A `needs-credential` row, and both hashes equal | Ask the user, with the credential reminder |
-| 8 | Each other case | No action. The check stays inside the 100 ms of the hook |
+| 8 | Each other case | No action. The check stays inside the time budget of the hook ([[cc-session-scribe/docs/specs/scribe\|scribe]] intent 1) |
 
-**The ask path.** The hook returns a message, so that Claude shows the apply plan and asks. On a
-yes, Claude runs `apply <job>`. When the `Stop` event holds `stop_hook_active: true`, the hook
+Case 1 is per job. The lock file is lost for a job pair when it holds no lead agent of that job
+pair: the file is missing, or only the applies of other jobs of the project wrote it.
+
+**The ask path.** The hook returns a message, so that Claude shows the apply plan and asks. The
+message names the full `apply` command by its path, from the project root (see *Plugin file
+structure*). On a yes, Claude runs that command with `--yes`. When the `Stop` event holds `stop_hook_active: true`, the hook
 returns no message, so that the ask path never starts a loop of `Stop` events. The hook never waits
 for a send, a collect or an apply. The hook writes the row with the new `job-hash` and the state
 `asked`, under the file lock. After a "no", the row stays `asked`, and the gate asks again only for
 a new `job-hash` (cases 4 and 6).
 
-The credential reminder names `cc-session-scribe credential set <job> <service>` for each declared
-credential that is not set. It also names `apply <job>`, for a user who changes the services of the
-job instead. The services and the vault are in [[cc-session-scribe/docs/specs/job-agent|the
+The credential reminder names the `credential set <job> <service>` command, by its path from the
+project root, for each declared credential that is not set. It also names the `apply <job>`
+command, for a user who changes the services of the job instead. The services and the vault are in [[cc-session-scribe/docs/specs/job-agent|the
 job-agent spec]].
 
 **The background apply** runs under the apply lock:
 
-1. Export each job file to a temporary directory: `git show HEAD:<path>` for the `git` source, a
-   copy for the `disk` source.
+1. Export each job file to the export dir of the job pair, `~/.cc-session-scribe/export/<project-id>/<job>/`:
+   `git show HEAD:<path>` for the `git` source, a copy for the `disk` source. Read the job hash and
+   the skill hash of the exported files at this step.
 2. Write the project ID in place of the placeholder in each exported `agent.md`,
    `environment.yaml` and `memory_store.yaml`.
 3. Read the framework keys from the exported lead. Then remove each framework key from the
@@ -455,27 +536,32 @@ job-agent spec]].
 4. Export each declared skill.
 5. Add the services of the job to the exported files, and write `vault.yaml`.
 6. Run `ant apply --yes --lock-file ~/.cc-session-scribe/<project-id>/claude-lock.json` on each
-   exported file by name.
-7. Write the new hashes to the `jobs` row, under the file lock. List the credentials of the vault.
-   When each declared credential is set, write the state `applied`. Otherwise write
-   `needs-credential`.
+   exported file by name, under the project file lock. Leave `memory_store.yaml` out when the lock
+   file holds no memory store of the job pair and the cloud already holds a store with its name.
+7. Write the hashes of step 1 to the `jobs` row, under the file lock. List the credentials of the
+   vault, minus the archived credentials. When each declared credential is set, write the state
+   `applied`. Otherwise write `needs-credential`.
 8. When the lock file shows a new version of the lead or of a helper, run the rotation step (see
    [[cc-session-scribe/docs/specs/dream|the dream spec]], section *Session lifecycle and rotation*).
+   When the rotation step does not complete, write `rotate-pending` to the `jobs` row, so that the
+   next send runs the rotation step first.
 9. Install, update or remove the schedule entries of the job pair (see *Schedule entries*).
 10. Remove the locks.
 
-A failed background apply keeps the old row. The log holds the `ant apply` output. The next `Stop`
+When the lock file holds no lead agent of the job pair, the background apply applies nothing and
+writes the skip to the log. Only the `apply` program runs the recovery. A failed background apply
+keeps the old row. The log holds the `ant apply` output. The next `Stop`
 hook tries again, and the old session stays in use. When `ant apply` refuses after a Console edit,
 the framework writes the refusal to the log and reports it. It never adds `--force`.
 
-**The `apply <job>` program** does steps 1 to 5. When `claude-lock.json` is missing, it runs the
-recovery. Then it runs `ant apply --dry-run` on each exported file by name and reports the plan. It
+**The `apply <job>` program** does steps 1 to 5. When `claude-lock.json` holds no lead agent of
+the job pair, it runs the recovery. Then it runs `ant apply --dry-run` on each exported file by name and reports the plan. It
 holds no lock while it waits for the user. After the yes of the user, it takes the apply lock, runs
 again with `--yes` and does steps 7 to 10. Then it runs the orphan report:
 
-- List the agents with `ant beta:agents list`, and match the `metadata` keys of the job pair.
-- Report each agent, memory store and custom skill of the job pair whose ID the lock file does not
-  hold.
+- List the agents, the environments, the memory stores, the vaults and the custom skills, and
+  match the name or the `metadata` keys of the job pair.
+- Report each piece of the job pair whose ID the lock file does not hold.
 - The report never archives or deletes a piece.
 
 The export of the skills, the framework keys and the vault file are in
@@ -485,19 +571,21 @@ The export of the skills, the framework keys and the vault file are in
 
 Serves intent 22.
 
-A lost lock file takes the ask path (case 1). Before it creates any piece, the `apply` program
-searches for the existing pieces of the job pair:
+A lock file with no lead agent of the job pair takes the ask path (case 1). Before it creates any
+piece, the `apply` program searches for the existing pieces of the job pair:
 
 1. List the agents, the environments, the memory stores and the vaults with the `ant` list
    commands.
 2. Match each piece by its name form `cc-session-scribe/<project-id>/<job>`. For a vault, match the
    `display_name` and the `metadata`.
-3. For each piece that it finds, write the ID into a new lock file in the temporary directory.
+3. For each piece that it finds, write the ID into a new lock file.
 4. For each piece that it does not find, write nothing. The apply creates that piece.
 5. Run the dry run with the new lock file. The plan reports each recovered piece and each new
    piece.
-6. After the yes of the user, move the new lock file to
-   `~/.cc-session-scribe/<project-id>/claude-lock.json`, and continue the apply.
+6. After the yes of the user, merge the new lock file into
+   `~/.cc-session-scribe/<project-id>/claude-lock.json`, under the project file lock. The merge
+   keeps each entry of the other job pairs of the project and replaces each entry of this job pair.
+   When the project has no lock file, the new lock file becomes it. Then continue the apply.
 
 A recovered memory store keeps its data, so the agent continues from its cursor and its pending
 notes. A recovered vault keeps its credentials.
@@ -506,8 +594,9 @@ When the lock file cannot hold the IDs that the framework writes, the recovery f
 
 - Recover only the memory store, because it holds the data.
 - Create the agents, the environment and the vault again. A new vault needs each credential again.
-- The export leaves `memory_store.yaml` out of `ant apply`, and the session create attaches the
-  found store ID. The builder picks where the framework records that ID.
+- The export leaves `memory_store.yaml` out of `ant apply`, as step 6 of the background apply
+  says. The framework records the found store ID nowhere. The session create and the advance check
+  find the store by its name, when the lock file holds no store of the job pair.
 - The orphan report lists the old agents, the old environment and the old vault.
 
 ### Budgets and the ledger
@@ -537,10 +626,12 @@ collect. When `session-id` in `jobs` still equals that session ID, it adds the g
 `last-cost`. When `session-id` differs, a rotation already collected that session, and the waiter
 writes no cost. Each write of `ledger` and of `jobs` holds the file lock of that file.
 
-**The monthly reset.** When the ledger has no row for the job pair in the current month, the send
-is the first send of the month. When the session is then at its budget, the sender raises the
-budget to the current `usage.list_cost` plus `session-budget-usd`. A budget change resumes the same
-session. The two monthly caps reset by themselves, because a new month has no ledger rows. The
+**The monthly reset.** The housekeeping of the sender runs the reset check one time in each month,
+before its collect. The `reset-month` column of the `jobs` row records the month of the last check,
+so a ledger row that a waiter writes after midnight never skips the check. When `reset-month`
+differs from the current month and the session is at its budget, the sender raises the budget to
+the current `usage.list_cost` plus `session-budget-usd`. Then it writes the current month to
+`reset-month`. A budget change resumes the same session. The two monthly caps reset by themselves, because a new month has no ledger rows. The
 month boundary uses the local time zone of the host.
 
 The list cost is an estimate, not the exact bill. While a cap stops the work, the framework
@@ -557,11 +648,19 @@ Each job pair has at most two schedule entries:
   example `5msg`, has no entry, because the hook applies it. A union form uses both. The first
   trigger uploads the changes, so the second trigger finds no change and sends nothing.
 
-Each entry runs `send <project-root> <job> scribe|dream`. The apply installs, updates and removes
-the entries. The removal step of the hook removes the entries of a job that leaves the project.
+Each entry runs `send <project-root> <job> scribe|dream` in a login shell of the user,
+`<shell> -lc`. `<shell>` is the value of `$SHELL` when `schedule install` runs, else `/bin/sh`.
+A scheduler does not give an entry the environment of the shell of the user. The login shell reads
+the login profile, so the export of `ANTHROPIC_API_KEY` in that profile reaches the entry
+(distribution → *First run*). The framework writes the key to no file. The apply installs, updates
+and removes the entries. The removal step of the hook removes the entries of a job that leaves the project.
 One framework scheduling command picks the scheduler of the platform: launchd on macOS, cron or a
 systemd timer on Linux. The scripts never call `launchctl` directly. A clock time of
 `dream-schedule` uses the local time zone of the host (dream → *Time zone*). The builder picks the scheduler units behind the scheduling command.
+
+A missed slot, for example while the host sleeps, follows the native behavior of the scheduler.
+The framework adds no catch-up run. The next slot sends all content that the agent did not
+process.
 
 ### Plugin command
 
@@ -600,10 +699,12 @@ list and the redaction* and *Principle reading: read scope*.
 - [ ] For a job with `scribe-cadence: 2h` and a `dream-schedule`, the scheduler lists two entries after the apply, and `launchctl` never runs from a script. For `scribe-cadence: 5msg`, it lists one entry, and that entry runs `send <project-root> <job> dream`. After the removal of the job dir and one `Stop` hook, it lists none, `jobs` holds no row for the job, and the log holds the removal. (Intent 5)
 - [ ] `grep -rn 'claude ' scripts/` finds no command that starts a Claude Code session, and `pgrep -f 'claude -p'` prints nothing while a job session is `running`. (Intent 7)
 - [ ] The scripts run under `/bin/bash` 3.2 on macOS and under bash on Linux. They use no `flock` binary, and no flag that only the BSD tools or only the GNU tools accept. (Intent 8)
-- [ ] `find ~/.cc-session-scribe` lists only `config`, `ledger`, `log`, `locks/`, for each project `claude-lock.json`, `jobs` and the job dirs with `manifest` and `dispatch/`, and the write-back targets that a job declares under `~/.cc-session-scribe/`. No state file holds a job definition. (Intent 9)
+- [ ] `find ~/.cc-session-scribe` lists only `config`, `ledger`, `log`, `locks/`, `export/`, for each project `claude-lock.json`, `jobs` and the job dirs with `manifest`, `dispatch/`, `notice` and `bundles/`, and the write-back targets that a job declares under `~/.cc-session-scribe/`. No state file holds a job definition. `ls -ld ~/.cc-session-scribe ~/.cc-session-scribe/export` shows the mode `drwx------` for both. (Intent 9)
 - [ ] The hook, a schedule entry and the plugin command each run `send`. The waiter of each send is a bash process, and `pgrep -f 'claude -p'` prints nothing during the collect. (Intent 14)
 - [ ] Run the `credential` script and a waiter collect of a different job of the same project at the same time, 20 times. After each run, `jobs` holds each row with each column, and the two new values are both present. (Intent 19)
 - [ ] Leave a sender lock with a PID file that names a process that is not alive, and run one send. After the send, the stale lock is gone, and the log holds the send. (Intent 19)
+- [ ] Run 8 processes that take one lock at the same time, each one with a mark while it holds the lock, and repeat with two stale locks that two processes take over at the same time. No two marks overlap. (Intent 19)
+- [ ] Run `apply <job> --yes` for two jobs of one project at the same time. After both, `claude-lock.json` holds the entries of both jobs. (Intent 19)
 - [ ] Change `job-hash` in `jobs` by hand, and run one scheduled scribe send and one scheduled dream send with no `Stop` hook. The lock file is unchanged (`shasum`), and the log holds no `ant apply` line. (Intent 21)
 - [ ] Commit a change of `scribe/agent.md` of an applied job, and run one `Stop` hook. The hook returns no message, the lock file shows a new helper version, and the next send goes to a new session ID in `jobs`. (Intent 21)
 - [ ] Add and commit a new job, and run one `Stop` hook. The hook output holds the apply message, and `jobs` holds the row with `asked`. A second hook with `stop_hook_active: true` returns no message. A third hook after a "no", with no change of a job file, returns no message. After a yes, `jobs` holds `applied`, and the lock file holds the agent IDs and the memory store ID. (Intent 21)
@@ -611,6 +712,7 @@ list and the redaction* and *Principle reading: read scope*.
 - [ ] Change `scribe/agent.md` of a tracked job with no commit, and run one `Stop` hook. The hook returns no message, and `job-hash` is unchanged. (Intent 21)
 - [ ] Where no repository tracks the job dir, apply a job, edit one job file, and run one `Stop` hook. The hook output holds the apply message, and `jobs` holds the new `job-hash` with `asked`. A second `Stop` hook with no change returns no message. (Intent 21)
 - [ ] Remove the lock file, commit a change of `scribe/agent.md`, and run one `Stop` hook. The hook output holds the apply message, and `ant beta:agents list` shows no new agent of the job pair. (Intent 21)
+- [ ] Apply job A, remove the lock file, apply job B of the same project, and run one `Stop` hook. The hook output holds the recovery message for job A, and no message for job B. (Intent 21)
 - [ ] Apply a job, copy its lock file, remove the lock file, and run `apply <job>`. The plan reports each piece as recovered and none as new. After the yes, the new lock file holds the same agent IDs, environment ID, memory store ID and vault ID as the copy. `ant beta:agents list` shows no new agent of the job pair, and the orphan report is empty. (Intent 22)
 - [ ] Remove the lock file of a job pair whose pieces have different names, and run `apply <job>`. The plan reports each piece as new. (Intent 22)
 - [ ] Under `worktrees: merge`, a hook in a linked worktree uses the project ID of the main repository, and no other project ID directory appears. After a committed change of a job file in the linked worktree only, a `Stop` hook there leaves `jobs` unchanged. (Intent 23)
@@ -630,15 +732,7 @@ list and the redaction* and *Principle reading: read scope*.
 
 - **The ask output of the hook.** Which hook output makes Claude show the apply plan and ask? A
   form such as `{"decision": "block", "reason": "..."}` makes Claude continue the turn.
-- **How the user runs `credential set` and `apply <job>`.** The plugin puts no program on the
-  `PATH`. Does the user, or Claude through the `job-author` skill, run each program by its path in
-  the plugin root, for example `<plugin-root>/scripts/credential set <job> <service>`? Or does the
-  plugin give a different entry point? The plugin command accepts only the two phases (intent 24).
-- **The API key of a schedule entry.** A schedule entry (launchd, cron, a systemd timer) does not
-  inherit the environment of the login shell. So the `send` of a schedule entry does not get
-  `ANTHROPIC_API_KEY` or `ANTHROPIC_WORKSPACE_ID` from the shell profile. The framework writes the
-  key to no file (distribution → *First run*). How does a schedule entry get `ANTHROPIC_API_KEY`
-  without a key in a file? See *Schedule entries*.
-- **A missed schedule slot.** Intent 5 does not say whether a missed `dream-schedule` slot runs
-  after the host wakes. Must the schedule entry run a missed slot after a wake, on launchd, cron
-  and a systemd timer?
+- **A submodule with an absorbed git dir.** In a submodule whose git dir is under
+  `.git/modules/` of its parent, step 1 of *Project identity and job set* gives a directory under
+  that path, not the root of the submodule. Which root must a submodule use: the root of the
+  submodule, or the root of its parent project?

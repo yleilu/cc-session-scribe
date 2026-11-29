@@ -96,7 +96,8 @@ that the sync uploads, and the write-back targets that the job declares.
 The job owns its own progress. The agent keeps its cursor, its pending notes and each other state
 file in the memory store of the job pair. The framework keeps no cursor, no watermark and no
 dirtiness ledger. Its own local records hold only the sync state of the uploads and downloads, the
-apply state and the cost.
+apply state, the session of each job pair with its rotation state, the cost, and the errors that
+wait for a report to the user.
 
 An on-demand command can run one of the two phases early, for one job. It is not a third
 pipeline: it runs the same sender, with the same checks, and skips only the time gate.

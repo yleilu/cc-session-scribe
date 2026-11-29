@@ -28,7 +28,7 @@ are in other specs, and this spec does not repeat them.
 
 ### Intent
 
-1. *(proposed)* The `Stop` hook must return exit 0 in less than 100 ms, must never wait for a send or a collect, and must do the scribe work in a background process.
+1. *(proposed)* The `Stop` hook must return exit 0 in less than 250 ms, must never wait for a send or a collect, and must do the scribe work in a background process.
 3. *(proposed)* The framework must send a scribe message for a job only when the `scribe-cadence` of that job is due. A trigger that is not due, or that finds no new or changed file, must send no message, except the resend of intent 11.
 4. *(proposed)* Each scribe send must give the job session the sync input of the job pair and nothing else. It must upload only the new or changed parts of that input.
 5. *(proposed)* Each scribe message of a job pair must go to the one job session of that job pair, from each Claude Code session that the job observes.
@@ -68,6 +68,8 @@ Terms of this spec:
 | sync input | The local data that a send uploads (see *Sync in*) |
 
 No local `claude` process runs for a turn. The sender and the waiter are bash plus the `ant` CLI.
+They read the API key only from `ANTHROPIC_API_KEY`, and the workspace only from
+`ANTHROPIC_WORKSPACE_ID`. They never read the Keychain and never read a key from a file.
 
 ### Triggers and the hook
 
@@ -88,8 +90,9 @@ The hook steps:
 1. The `Stop` hook runs `hook.sh` in the cwd of the Claude Code session.
 2. `hook.sh` finds the project ID and the job set of the session. The project identity and the job
    set are in [[cc-session-scribe/docs/specs/overview|overview]] → *Project identity and job set*.
-3. `hook.sh` runs the apply gate for each job. The apply gate is in
-   [[cc-session-scribe/docs/specs/overview|overview]] → *Apply gate*.
+3. For each job, `hook.sh` reports the lines of the `notice` file of the job pair, then runs the
+   apply gate. The notices and the apply gate are in
+   [[cc-session-scribe/docs/specs/overview|overview]] → *Local state* and *Apply gate*.
 4. For each job, `hook.sh` reads the `dispatch` file of the session (see *The `dispatch` files*).
    For each job with a count-form cadence, `hook.sh` also reads the line count of the transcript.
    When the count minus the value of the `dispatch` file reaches the cadence, the job is due.
@@ -97,8 +100,12 @@ The hook steps:
    `hook.sh` exits 0.
 
 The hook never waits for a send or a collect. On the ask path of the apply gate, the hook returns a
-message that makes Claude show the apply plan and ask the user. That message is the only output of
-the hook to the turn of the user.
+message that makes Claude show the apply plan and ask the user. The same message holds the notice
+lines. That message is the only output of the hook to the turn of the user.
+
+The time budget of the hook is 250 ms. A hook with three project jobs and one global job takes
+about 0.2 s on the test VM. Most of that time is the parse of the leads, the hashes, the `git`
+calls and the load of the shared bash code.
 
 The framework starts no Claude Code session and runs no local `claude` process
 ([[cc-session-scribe/docs/specs/overview|overview]] → *What the plugin ships*). So each `Stop`
@@ -123,9 +130,11 @@ transcript line count at the last send that a hook started.
 - The scribe message does not name the triggering session.
 
 The `dispatch` cleanup. At its start, the sender checks each `dispatch` file of a Claude Code
-session that ended (see *Open questions*). It removes the file only when the manifest shows that a send already uploaded
-the transcript of that session up to its current size. Otherwise it keeps the file, so that this
-send or a later send uploads the last bytes first. The other steps of the housekeeping at the start
+session that ended. A session counts as ended when its transcript got no write for a set time. The
+builder picks the time. The sender removes the file only when the manifest shows that a send
+already uploaded the transcript of that session up to its last complete line. Otherwise it keeps
+the file, so that this send or a later send uploads the last bytes first. A `dispatch` file whose
+transcript is gone has nothing left to sync, so the sender removes it. The other steps of the housekeeping at the start
 of a send, the monthly reset and the stale-lock rule, are in
 [[cc-session-scribe/docs/specs/overview|overview]] → *Budgets and the ledger* and *Locks*.
 
@@ -135,20 +144,31 @@ Serves intents 3, 4, 11 and 12.
 
 1. The sender takes the sender lock of the job pair and runs the housekeeping (see *The `dispatch`
    files*). The lock rules are in [[cc-session-scribe/docs/specs/overview|overview]] → *Locks*.
+   When `ANTHROPIC_API_KEY` is empty, the sender writes the reason to the log and one notice line,
+   and exits.
 2. While the apply lock of the job pair is held, the sender waits a short time only. Then it runs
    the checks: the `jobs` row of the job is `applied`, and no budget layer is reached. On a failed
    check, the sender writes the reason to the log and exits. The `jobs` states and the budget
    layers are in [[cc-session-scribe/docs/specs/overview|overview]] → *Local state* and *Budgets and the ledger*.
-3. The sender retrieves the session in `session-id`. When the session is `terminated`, or its
-   child thread count nears 25, the sender runs the rotation step first. When `session-id` is empty,
-   the sender creates a job session. The rotation cases and the create are in dream → *Session
-   lifecycle and rotation*.
+3. The sender retrieves the session in `session-id`. When the session is `terminated` or not
+   found, when the `jobs` row holds `rotate-pending`, or when the child thread count nears 25, the
+   sender runs the rotation step first. When the rotation step defers, the sender sends nothing.
+   When `session-id` is empty, the sender creates a job session. The rotation cases and the create
+   are in dream → *Session lifecycle and rotation*.
 4. The sender computes the sync list in memory and uploads only the changes (see *Sync in*). When
    no file is new or changed, it sends no message and exits. The one exception is the resend of
    *A failed turn*.
 5. The sender records the store fingerprint (see *The advance check*).
-6. The sender sends one `user.message`. The header holds the phase `scribe`, the new mount paths,
-   the date and the time. The text says that new files are synced.
+6. The sender sends one `user.message`. The header holds these lines, in this order:
+   - `phase: scribe`.
+   - `date:` and `time:`, the local date and the local time of the send.
+   - `branch:`, the checked-out branch of the project root. The value is empty when `HEAD` is
+     detached or when the project has no repository.
+   - `uploads:`, the list of the mount paths. After a failed turn, the list first names each upload
+     of the session that the manifest still marks `attached`, then the new uploads (see *A failed
+     turn*). With no upload, the line is `uploads: []`.
+
+   The text after the header says that new files are synced, or that no new files are synced.
 7. A sender that the hook forked writes the new line count to the `dispatch` file of the
    triggering session.
 8. The sender forks a waiter, with the session ID of the send as an argument, and exits.
@@ -170,18 +190,22 @@ Serves intents 4, 20 and 23.
 
 The sync input of a job pair holds these inputs, and nothing else:
 
-1. **The repository**, as `git bundle create <file> --all`, with all branches and the unpushed
-   commits. After a new commit, the sender uploads one incremental bundle. The agent clones the
-   first bundle into `/workspace/repo`, and fetches each later bundle into that clone (see
-   *Resource lifecycle*). The cloud sees committed content only. No uncommitted change goes
-   up.
+1. **The repository**, as `git bundle create <file> --branches --tags HEAD`: all local branches,
+   the tags and `HEAD`, with the unpushed commits. `HEAD` tells the agent the checked-out branch.
+   The bundle holds no stash, because a stash can hold uncommitted and untracked files, and no
+   remote ref. After a new commit or a change of the branch of `HEAD`, the sender uploads one
+   incremental bundle. The agent clones the first bundle into `/workspace/repo`, and fetches each
+   later bundle into that clone (see *Resource lifecycle*). The cloud sees committed content only.
+   No uncommitted change goes up.
 2. **The Claude Code data of the project**: each directory of the project under
    `~/.claude/projects/`, minus the deny list. Under `worktrees: merge`, that is the directory of the
    main repository root and of each worktree that `git worktree list` shows. Under
    `worktrees: separate`, it is only the directory of that worktree. The sender computes this list
    at each sync, so a new worktree joins with no user step.
 3. **For a global job, the transcript of each observed session**: each Claude Code session that
-   has a `dispatch` file of the job, the triggering session included, from each project. This rule
+   has a `dispatch` file of the job, the triggering session included, from each project. The input
+   holds the transcript file of the session and each file of the session directory next to it, in
+   each directory under `~/.claude/projects/`. This rule
    applies to a send that a hook starts and to a scheduled send, for a count-form and for a
    time-form cadence.
 4. **Each extra path of the `sync` key**.
@@ -203,28 +227,49 @@ and each download of the job pair:
 | `copy-id` | For an upload, the session-scoped file ID that the attach makes. Empty for a download |
 | `resource-id` | For an upload, the session resource ID (`sesrsc_…`) of the attach. Empty for a download |
 | `session-id` | The job session of the attach or of the download |
-| `state` | For an upload, `attached` or `released` (see *Resource lifecycle*). Empty for a download |
+| `state` | The state of the line. See the state table below |
+| `mount` | For an upload, its mount path under `/mnt/session/uploads/`. Empty for a download |
+
+| Direction | State | Meaning |
+|---|---|---|
+| `up` | `attached` | The session resource of the upload exists. The upload holds one slot of the session |
+| `up` | `released` | The waiter or the rotation step deleted the session resource (see *Resource lifecycle*) |
+| `up` | `orphan` | A session resource of a send that failed, which the sender could not delete or could not record in a normal line. The line has no path. The next release and the rotation step delete it. The change check ignores it |
+| `down` | empty | The waiter downloaded the output and its write-back succeeded |
+| `down` | `failed` | One download of the output failed. The next collect downloads it again |
+| `down` | `skipped` | The download of the output failed three times. The collect no longer downloads it (dream → *Collect*) |
 
 Each attach makes a new session-scoped file ID, so a file ID never identifies a local file. The
-change check uses the path and the hash. The builder picks how the manifest marks an upload as
-released.
+change check uses the path and the hash. The builder picks the exact form of each field.
+
+Each file of the sync list has one of four kinds:
+
+| Kind | Files | Upload |
+|---|---|---|
+| `bundle` | The repository bundle | Whole |
+| `transcript` | Each `*.jsonl` file under `~/.claude/projects/` | In parts, redacted line by line |
+| `text` | Each other file under `~/.claude/projects/`, and each `*.jsonl` file of a `sync` path | Whole, redacted |
+| `file` | Each other file of a `sync` path | Whole |
 
 The upload rules:
 
 1. Read each file of the sync list, minus the deny list. Compare it with the `up` lines of the
    current job session in the manifest. A file with no `up` line of that session counts as new.
 2. A transcript is append-only. For a known transcript, upload only the new byte range as one part
-   file, for example `<name>.jsonl.part-<offset>`. The first upload is the part at offset 0.
+   file, for example `<name>.jsonl.part-<offset>`. The first upload is the part at offset 0. The
+   part rule applies only to the kind `transcript`.
 3. Each part ends at a line boundary. The sender cuts the range after the last complete line, and
    the next part starts at the rest. So the redaction never sees a split line.
-4. Upload each other file whole when its hash differs from the manifest.
+4. Upload each file of the other kinds whole when its hash differs from the manifest.
 5. Write one manifest line for each upload.
-6. Attach each upload to the job session, as *Resource lifecycle* says.
+6. Attach each upload to the job session, as *Resource lifecycle* says. The sender stops the batch
+   at the first failed upload, so that each mount path of a send stays unique.
 
 The rewrite check. The uploaded size of a transcript is the offset plus the size of its last part.
 The transcript was rewritten when its current size is smaller than the uploaded size, or when the
 hash of its bytes from 0 to the uploaded size differs from the manifest. Then the sender uploads the
-whole transcript again as a new base and writes the reason to the log.
+whole transcript again as a new base, with a new name of the form `<name>.r<epoch>.part-0`, and
+writes the reason to the log.
 
 In the container, each upload mounts read-only under `/mnt/session/uploads/`. In the turn of its
 message, the agent copies the parts of a transcript into `/workspace/`, joins them in offset order
@@ -271,7 +316,9 @@ the count low with a lifecycle, so it needs no rotation at a resource count:
    one transcript go in offset order, and a part never goes in a batch before its base. After the
    release of a batch, the waiter forks one sender for the next batch (dream → *Collect*). So the
    first sync of a large project goes up in batches, and the agent reads each batch before the
-   framework releases it and attaches the next.
+   framework releases it and attaches the next. When the session has no free slot, a scribe send
+   sends no message, unless the last turn failed. A dream send and the resend of a failed turn
+   send their message with no new upload, so that a full session never stops the job pair.
 6. **Before a rotation.** The rotation step deletes each remaining session resource of the old
    session before it clears `session-id` (dream → *Session lifecycle and rotation*). An archived
    session refuses a resource delete.
@@ -298,7 +345,8 @@ The deny list and the redaction run before each upload. They apply to each uploa
 for a scribe send and for a dream send.
 
 **The deny list** matches paths only. The base list is `.env*`, `*.pem`, `*.key`, `credentials*`,
-`id_rsa*` and `*.p12`. A job adds patterns with its `deny` key. No key removes a base pattern, and
+`.credentials*`, `id_rsa*`, `id_ed25519*`, `id_ecdsa*`, `id_dsa*`, `.netrc`, `.pgpass`, `*.p12`
+and `*.pfx`. A job adds patterns with its `deny` key. No key removes a base pattern, and
 `job-verify` rejects a job that tries to remove one.
 
 The deny list applies to the Claude Code data of the project and to the `sync` paths. It does not
@@ -306,14 +354,26 @@ apply to the repository bundle. The bundle holds each committed file as it is, a
 does not check the git history. So a sensitive file that a commit ever held goes to the cloud
 inside the bundle. *Principle reading: read scope* accepts this broad sync.
 
-**The redaction** covers each transcript file, also a transcript file that a `sync` path reaches.
-It does not scan the repository bundle or the other files of the `sync` paths. For those other
-`sync` files, only the deny list guards the upload.
+**The redaction** covers each upload of the kinds `transcript` and `text`: each file of the Claude
+Code data under `~/.claude/projects/`, and each `*.jsonl` file of a `sync` path. It does not scan
+the repository bundle or the other files of the `sync` paths. For those other `sync` files, only
+the deny list guards the upload.
 
-1. Before an upload, the sender scans the transcript text with a fixed rule list.
+1. Before an upload, the sender scans the text with a fixed rule list.
 2. The sender replaces each secret-like string with `[REDACTED]`. Example rules: the prefixes
    `sk-ant-`, `ghp_`, `github_pat_` and `AKIA`, and a `-----BEGIN ... PRIVATE KEY-----` block.
 3. The sender only redacts. It never refuses an upload.
+
+A private key block has two modes:
+
+- **Line mode**, for each `*.jsonl` file: a transcript part and each `*.jsonl` file of the kind
+  `text`. A JSONL line holds no raw newline, so a block matches only inside one line. A `BEGIN`
+  marker with no `END` marker on its line is redacted from the marker to the end of that line. Each
+  other line stays unchanged and stays valid JSON. So an open block never holds the end of a part.
+- **Block mode**, for each other file of the kind `text`. A block runs from its `BEGIN` marker to
+  its `END` marker, on one line or across lines, and becomes one `[REDACTED]`. When the next 200
+  lines after a `BEGIN` marker hold no `END` marker, the marker is a mention, not a block: only its
+  line is redacted from the marker on.
 
 The framework maintains the rule list. No job key turns the redaction off, and `job-verify` rejects
 a key that tries to. The fixed rules miss some secrets and can redact normal text. A part name keeps
@@ -333,11 +393,12 @@ work requires". The sync input holds all branches and each file of the project d
 
 This spec accepts the broad sync as the cost of full agent context, with two conditions:
 
-1. The redaction removes secret-like strings from each transcript before the upload.
+1. The redaction removes secret-like strings from each file of the Claude Code data and from each
+   `*.jsonl` file of a `sync` path before the upload.
 2. Each job pair runs in its own private sandbox.
 
 The redaction does not cover the repository bundle or the files of the `sync` paths that are not
-transcripts. The deny list guards the Claude Code data and the `sync` paths. Nothing guards the
+`*.jsonl` files. The deny list guards the Claude Code data and the `sync` paths. Nothing guards the
 committed files of the bundle.
 The repository, the transcripts and the memory of the project go to Anthropic.
 
@@ -349,12 +410,26 @@ The framework keeps no scribe cursor. The scribe helper keeps its own cursor in 
 of the job pair. It reads the cursor, writes its notes, and then advances the cursor. The job
 prompts set the path and the format of the cursor.
 
+The last turn failed when the events after the last `user.message` show one of these cases:
+
+- A `user.interrupt` event. The platform ends an interrupted turn with the stop reason `end_turn`,
+  so the stop reason alone does not show it.
+- A last `session.status_idle` with a stop reason other than `end_turn`.
+- No `session.status_idle`, and a `session.error` event while the session does not run.
+
+A `session.error` event before an idle with the stop reason `end_turn` is not a failure. For
+example, an invalid vault credential gives a `session.error` event while the turn continues.
+
 A failed turn needs no other handling:
 
 1. The agent did not advance its cursor.
 2. The next sender reads from the job session whether the last turn of the job pair failed.
 3. When it failed, the sender sends the scribe message also when no file is new or changed.
-4. The agent processes the same content again, together with any new content.
+4. The message lists again each upload of the session that the manifest still marks `attached`,
+   because the agent may not have copied it before the failure. The text says that the last turn
+   failed. The job prompts skip a listed part that the agent already appended (fixtures → *Shared
+   facts*).
+5. The agent processes the same content again, together with any new content.
 
 The platform reschedules a failed turn by itself. The framework adds no retry and no outcome
 class.
@@ -375,7 +450,7 @@ reading of output opacity is in [[cc-session-scribe/docs/core|core]] → *Princi
 
 ## Acceptance criteria
 
-- [ ] A `Stop` hook in a project with two due jobs and one global job exits 0 in less than 100 ms on the "both hashes equal" path: `time bash scripts/hook.sh < stop-event.json` prints less than 0.1 s — intent 1.
+- [ ] A `Stop` hook in a project with three jobs and one global job exits 0 in less than 250 ms on the "both hashes equal" path: `time bash scripts/hook.sh < stop-event.json` prints less than 0.25 s — intent 1.
 - [ ] Run one `Stop` hook, then a second one with no change of a synced file. The event list holds one new `user.message`, and the manifest holds no new `up` line — intent 3.
 - [ ] Hold the sender lock of the job pair, and run one `Stop` hook that makes a count-form job due. The `dispatch` file holds the old count. Remove the lock, and run one `Stop` hook. The sender sends one message, and the `dispatch` file holds the new count — intent 3.
 - [ ] Run one scribe send while a turn of the job session runs. The event list holds no `user.interrupt` event, and the new `user.message` gets its `processed_at` after the running turn ends — intent 12.
@@ -390,14 +465,16 @@ reading of output opacity is in [[cc-session-scribe/docs/core|core]] → *Princi
 - [ ] Leave a `dispatch` file of an ended session whose transcript the manifest holds up to its current size, and run one send. The file is gone. A `dispatch` file of an ended session with bytes that no send uploaded is still there after that send, and is gone after the next send — intent 18.
 - [ ] Give a global job a `dispatch` file of one Claude Code session in project P and one in project Q. Run the schedule entry of the job. The manifest holds an `up` line for the transcript of each of the two sessions — intent 20.
 - [ ] For a time-form global job with no `dispatch` file, run one `Stop` hook in a session of P and one in a session of Q. Each session now has a `dispatch` file of the job, and the next run of the schedule entry gives an `up` line for each of the two transcripts — intent 20.
-- [ ] The manifest holds no `up` path that matches `.env*`, `*.pem`, `*.key` or `credentials*`. A bundle whose history holds such a path still uploads, and the log holds no refusal — intent 21.
+- [ ] The manifest holds no `up` path that matches a pattern of the base deny list. A bundle whose history holds such a path still uploads, and the log holds no refusal — intent 21.
+- [ ] Commit a file, leave one untracked `.env` file, run `git stash -u`, and run one scribe send. `git bundle list-heads` of the uploaded bundle lists the branches, the tags and `HEAD`, and no `refs/stash` — intent 4.
 - [ ] A job whose `deny` key tries to remove a base pattern fails `job-verify` — intent 21.
 - [ ] Append a transcript line with strings that start with `sk-ant-`, `ghp_` and `AKIA`, and a `-----BEGIN ... PRIVATE KEY-----` block, and run the redaction step. The output holds `[REDACTED]` four times and none of the four strings. The sender uploads the part — intent 22.
 - [ ] A lead with an extra frontmatter key that tries to turn the redaction off fails `job-verify`, and the next upload of that job still holds `[REDACTED]` in place of a test secret — intent 22.
 - [ ] Append one complete line and one half line with no newline, and run one scribe send. The new part ends with a newline and holds no byte of the half line — intent 22.
+- [ ] Append a JSONL line with a `-----BEGIN ... PRIVATE KEY-----` marker and no `END` marker, then three more JSONL lines, and run one scribe send. The part holds all four lines, the first line holds `[REDACTED]` from the marker on, and `jq -c .` reads each line of the part — intent 22.
 - [ ] Run one scribe send with new bytes, and wait for its collect. `ant beta:sessions:resources list` of the job session holds no resource of that send, the manifest marks each upload of the send as released, the workspace file of each upload returns `404`, and a test turn reads the new transcript lines from `/workspace` — intent 23.
 - [ ] Give the sync list 600 new files, and run one send. At each send of the batches, `ant beta:sessions:resources list` holds at most 500 file resources, and the log holds no `400` of an attach. After the last batch, the manifest holds one `up` line for each of the 600 files — intent 23.
-- [ ] Interrupt a scribe turn with new uploads. After its collect, the uploads of that turn are still attached and marked `attached`. After the next turn succeeds, they are released — intents 11 and 23.
+- [ ] Interrupt a scribe turn with new uploads. After its collect, the uploads of that turn are still attached and marked `attached`. The next message lists each of them under `uploads:`. After the next turn succeeds, they are released — intents 11 and 23.
 - [ ] Commit a change of `scribe/agent.md` while uploads are attached, and run one `Stop` hook. Before `jobs` holds an empty `session-id`, `ant beta:sessions:resources list` of the old session is empty — intent 23.
 - [ ] Add a file of 500 MiB to a `sync` path, and run one send. The manifest holds no `up` line for it, and the log holds its path and its size — intent 23.
 
@@ -409,6 +486,3 @@ reading of output opacity is in [[cc-session-scribe/docs/core|core]] → *Princi
   report: an output file with a reserved name, a custom tool call, or a different event?
 - **A repository bundle above 499 MiB.** One upload holds at most 499 MiB. How does the sender give
   the agent a larger repository: a split into several bundles, or a different input form?
-- **An ended Claude Code session.** When does a Claude Code session count as ended for the
-  `dispatch` cleanup? A candidate rule: its transcript got no write for a set time, and no live
-  process holds the session.

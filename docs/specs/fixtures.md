@@ -87,11 +87,40 @@ These facts apply to each trace, so the traces do not repeat them:
   the mount path of that bundle. The first bundle of a session clones into `/workspace/repo`. The
   lead does this also on a dream turn that calls no helper. The helpers read `/workspace`, never an
   earlier mount path ([[cc-session-scribe/docs/specs/scribe|scribe]] → *Resource lifecycle*).
+- **The parts that a resend lists again.** After a failed turn, the header lists again each upload
+  that is still attached (scribe → *A failed turn*). The lead records the mount path of each part
+  that it copied or appended in `/workspace/transcripts/.parts`, and skips a part that this file
+  already holds. So a part that the lead appended before the failure never goes into the transcript
+  two times.
+- **The checked-out branch.** When the `branch:` line of the header is not empty, the lead writes
+  its value to `/workspace/repo-head`. When the line is empty, the lead reads the branch of `HEAD`
+  from the bundle (`git bundle list-heads`) and writes that branch. A dream helper that needs a base
+  branch reads `/workspace/repo-head`.
 - **The task text.** The lead passes to a helper only the message header, the task and the paths.
   It adds no instruction of its own. The platform adds its own memory guidance to the system prompt
   of each agent that sees the store mount, and a lead can copy that guidance into a task. The
   helper then obeys it. So each lead prompt holds this rule, and each helper prompt names the files
-  that it writes in the store.
+  that it writes in the store. The lead prompt fixes the exact form of a task:
+  1. Each header line of the message, copied with no change.
+  2. One empty line.
+  3. The task line that the phase step names, for example `Task: record the new transcript lines.`
+  4. One path on each line, with no bullet and no label.
+
+  A task holds no other line: no label, no note, no explanation and no instruction. The
+  insight-observer lead also passes the text of a proposal and the reply of a helper with no change.
+- **The scribe end rule.** A header can list uploads with no transcript among them. Then the lead
+  ends the scribe turn with `no new transcript` and calls no helper.
+  Otherwise it sends one task to the scribe helper, with the path of each transcript under
+  `/workspace/transcripts/`.
+- **No questions.** No person reads a reply during a turn, and no person answers a question. A
+  helper never asks a question, never offers a choice and never waits for an answer. Its rules can
+  leave a case open. Then it keeps the pending notes of that case and writes no output for it. It
+  names the case in its reply. A lead never answers a question of a helper, never tells a helper to wait
+  and never asks the user. When a reply asks a question, the lead ends the turn with the line
+  `helper asked: <the question>`.
+- **The note line.** A dream header can hold a `note:` line. Each dream helper treats it as an
+  extra request of the user for this dream only, inside the rules of its prompt. It does not obey a note that its
+  rules do not allow, and it names that note in its reply.
 - **The agent state.** The pending notes and the cursor are the own files of the agent in the
   memory store. The fixture prompts set their paths, for example `pending/` and `cursor`. The
   framework never reads them. It reads only the paths and the `content_sha256` list of the store
@@ -182,11 +211,15 @@ advances its cursor.
 The dream helper (`model: claude-opus-5-5`) does these steps for each date of the pending notes:
 
 1. Read the current entry of the date from `journal/<date>.md` in the store, when it exists.
-2. Merge each pending bullet into the entry. Key each bullet by its timestamp and its session, so
-   that a bullet that is already in the entry does not repeat.
+2. Merge each pending bullet into the entry. Key each bullet by its timestamp, its session and its
+   text, so that a bullet that is already in the entry does not repeat. The helper copies each
+   bullet with no change, because its text is a part of its key.
 3. Write the full entry to `journal/<date>.md` in the store and to
    `/mnt/session/outputs/journal--<date>.md`.
-4. Remove the processed notes from `pending/`.
+4. Write `/mnt/session/outputs/journal--.gitignore` with the one line `*`. The write-back copies it
+   to `<project-root>/daily-journal/.gitignore`, so that git ignores the journal directory with no
+   edit of a file of the project.
+5. Remove the processed notes from `pending/`.
 
 **Scribe trace.** A Claude Code session stops → `hook.sh` finds the project ID and the job set →
 the apply gate finds both hashes equal → the transcript has 5 or more new lines since the
@@ -199,19 +232,20 @@ the two uploads.
 **Dream trace.** The 02:00 schedule entry runs the sender → the sender collects the earlier
 results, uploads the changes and sends one dream message → the lead reads `pending/` → with no
 pending note, the lead ends the turn → otherwise the dream helper merges the notes and writes
-`journal/<date>.md` in the store and `journal--<date>.md` in the outputs → the waiter collects and
-copies each `journal--<date>.md` to `<project-root>/daily-journal/<date>.md`.
+`journal/<date>.md` in the store, and `journal--<date>.md` and `journal--.gitignore` in the outputs
+→ the waiter collects and copies each `journal--<date>.md` to `<project-root>/daily-journal/<date>.md`,
+and `journal--.gitignore` to `<project-root>/daily-journal/.gitignore`.
 
 **Design checks.**
 
 - **The minimal job is minimal.** Past the identification, the template, the cadence and the
   schedule, its only keys are one write-back entry and two declared skills. It declares no `sync`,
   no `services` and no `worktrees`.
-- **Output in the project, outside git.** The target `<project-root>/daily-journal/` is
-  gitignored. So the copy write-back changes no tracked file, and the next bundle never holds the
-  journal.
+- **Output in the project, outside git.** The dream writes the `.gitignore` file of the target
+  `<project-root>/daily-journal/` with the line `*`, so the target ignores itself. So the copy
+  write-back changes no tracked file, and the next bundle never holds the journal.
 - **Date-keyed idempotency.** A failed dream leaves the notes pending. The next dream merges them
-  again, and the key of each bullet stops a duplicate. The entry in the store keeps the bullets of
+  again, and the key of each bullet (its timestamp, its session and its text) stops a duplicate. The entry in the store keeps the bullets of
   earlier dreams of the same date, so a late note does not replace them.
 - **An empty dream is cheap.** The lead checks `pending/` and calls no helper on a scheduled dream
   with no note.
@@ -238,7 +272,7 @@ template: doc-updater@v1
 scribe-cadence: 5msg
 dream-schedule: "6h"
 write-back:
-  - {from: docs, to: "~/.cc-session-scribe/<project-id>/doc-updater", method: copy}
+  - {from: docs, to: "~/.cc-session-scribe/<project-id>/doc-updater/patches", method: copy}
 ---
 ```
 
@@ -250,17 +284,25 @@ store: new commands, renamed files and changed behavior. Then it advances its cu
 The dream helper (`model: claude-opus-5-5`) does these steps:
 
 1. Use the clone in `/workspace/repo`, which the lead keeps current.
-2. Read the doc conventions of the project: its `CLAUDE.md`, its `docs/` and its README.
-3. Edit the docs in the clone from the pending notes.
-4. Write `git diff` of the clone to `/mnt/session/outputs/docs--<date>.patch`.
-5. Remove the processed notes from `pending/`.
+2. Select the base branch: `origin/<branch>` of `/workspace/repo-head` when it exists, else
+   `origin/main`, else `origin/master`, else the branch under `origin/` with the newest commit.
+3. Reset the clone to the base with a forced checkout and `git clean -fdx`.
+4. Read the doc conventions of the project: its `CLAUDE.md`, its `docs/` and its README.
+5. Edit only the docs in the clone, from the pending notes.
+6. Stage each change, also each new doc file, with `git add -A`. Write `git diff --cached --binary`
+   of the clone to `/mnt/session/outputs/docs--<date>.patch`. With an empty diff, write no output.
+7. Reset the clone to the base again.
+8. Remove the processed notes from `pending/`.
+
+Each dream starts from a clean clone of the base. So a dream that runs again with the same notes
+and the same base writes the same patch.
 
 **Scribe trace.** The same as daily-journal. The scribe helper writes doc-relevant notes.
 
 **Dream trace.** The `6h` schedule entry runs the sender → collect, upload, dream message → the
 lead reads `pending/` → the dream helper reads the conventions in `/workspace/repo`, edits the clone
 and writes the patch → the waiter copies `docs--<date>.patch` to
-`~/.cc-session-scribe/<project-id>/doc-updater/<date>.patch`. The user reviews the patch, then
+`~/.cc-session-scribe/<project-id>/doc-updater/patches/<date>.patch`. The user reviews the patch, then
 applies it.
 
 **Design checks.**
@@ -269,6 +311,9 @@ applies it.
   container is the boundary, so the job needs no key to lift a local clamp.
 - **The working tree stays unchanged.** The helper edits only its clone, and the write-back target
   is outside the project. So nothing changes the working tree of the user.
+- **The patch dir is a sub dir of the job dir.** The waiter refuses a target that is the job dir
+  `~/.cc-session-scribe/<project-id>/doc-updater/` itself, because that dir holds the framework
+  state of the job pair (dream → *Write-back*). So the template writes to `patches/` below it.
 - **Per-project location and format belong to the job.** The bundle gives the helper the committed
   docs of the project. The helper reads the conventions there. The framework knows nothing about
   where the docs live.
@@ -333,12 +378,18 @@ The scribe helper (`model: claude-sonnet-5-5`) writes friction and patterns of e
 The dream helper (`model: claude-opus-5-5`) runs in two calls of one dream:
 
 1. First call: read the pending notes of all projects. Use the clone of `~/.claude` in
-   `/workspace/repo`. Draft each
-   proposal with its rationale and its diff. Return the proposals to the lead. Stage nothing.
-2. Second call: get the kept proposals and the verdicts. Commit each kept proposal in the clone.
-   Write `git bundle` of the branch to `/mnt/session/outputs/insight--branch.bundle`. Write the
-   rationale of each kept proposal to `/mnt/session/outputs/proposals--<date>.md`. Remove the
-   processed notes. When the reviewer drops each proposal, write no output and remove the notes.
+   `/workspace/repo`, reset to a fixed base: `origin/scribe/insight-observer` when it exists, else
+   `origin/<branch>` of `/workspace/repo-head`, else `origin/main`, then `origin/master`, else the
+   branch under `origin/` with the newest commit. The reviewer reads the same tree. Draft each
+   proposal with its rationale, its pending files and its diff against the base. Return the
+   proposals to the lead. Stage nothing.
+2. Second call: get the kept proposals and the verdicts. Check out `scribe/insight-observer` on the
+   base, and commit each kept proposal on it. Write the bundle of the new commits,
+   `git bundle create ... scribe/insight-observer ^<base>`, to
+   `/mnt/session/outputs/insight--branch.bundle`. Write the rationale of each kept proposal to
+   `/mnt/session/outputs/proposals--<date>.md`. Remove the processed notes, but keep the notes of
+   each kept proposal whose diff did not apply, so that a later dream tries it again. When the
+   reviewer drops each proposal, write no output and remove the notes.
 
 The reviewer helper (`model: claude-sonnet-5-5`) gets one proposal at a time in one reviewer
 thread. It returns keep or drop for each.
@@ -392,7 +443,7 @@ Serves intents 1, 8 and 9.
 | **Observed sessions** | the sessions of the project | the sessions of the project | each session with a `dispatch` file of the job, in each project |
 | **Act** | create or merge a journal entry | reviewable patch | reviewed proposals on a branch |
 | **Write-back method** | `copy` | `copy` | `git` and `copy` |
-| **Write-back target** | `<project-root>/daily-journal/` (gitignored) | `~/.cc-session-scribe/<project-id>/doc-updater/` | ref `scribe/insight-observer` of `~/.claude`, and a proposals dir |
+| **Write-back target** | `<project-root>/daily-journal/` (gitignored) | `~/.cc-session-scribe/<project-id>/doc-updater/patches/` | ref `scribe/insight-observer` of `~/.claude`, and a proposals dir |
 | **Declared skills** | `asd-ste100-skill`, `asd-ste100-patches` (dream) | none | none |
 | **Opt-ins** | one write-back entry | one write-back entry | two write-back entries |
 | **Idempotency** | date-keyed merge | date-keyed convergent patch | convergent proposals, no forced ref |
@@ -405,13 +456,15 @@ Serves intents 1, 8 and 9.
 - [ ] The daily-journal job dir is in a project repository, and its lead declares one `write-back` entry with `method: copy` and `to: "<project-root>/daily-journal"` (intent 5).
 - [ ] After a daily-journal dream, `ls <project-root>/daily-journal/<date>.md` succeeds, `git -C <project-root> check-ignore -q daily-journal/<date>.md` exits 0, and `git -C <project-root> status --porcelain` prints no tracked change (intent 5).
 - [ ] Interrupt a daily-journal dream after its output write, and run the next dream with the same pending notes. `sort <project-root>/daily-journal/<date>.md | uniq -d` prints no bullet line (intent 5).
-- [ ] After a doc-updater dream on a clean working tree, `git -C <project-root> status --porcelain` prints nothing, and `git -C <project-root> apply --check ~/.cc-session-scribe/<project-id>/doc-updater/<date>.patch` exits 0 (intent 6).
+- [ ] After a doc-updater dream on a clean working tree, `git -C <project-root> status --porcelain` prints nothing, and `git -C <project-root> apply --check ~/.cc-session-scribe/<project-id>/doc-updater/patches/<date>.patch` exits 0 (intent 6).
 - [ ] insight-observer is the only fixture whose job dir is under `~/.claude/agents/`. `grep -nE '^(scope|dirs|allow-bash):'` on each fixture `agent.md` prints nothing (intent 7).
 - [ ] Seed an insight-observer dream with two proposals, and make the reviewer drop one. `git -C ~/.claude rev-parse HEAD` prints the same value before and after. `git -C ~/.claude branch --list scribe/insight-observer` prints the ref, and its new commit holds only the kept proposal. The proposals dir holds only the kept proposal. The thread list holds one reviewer thread (intent 7).
 - [ ] Each fixture `agent.md` has `permission_policy: {type: always_allow}` in the `default_config` of its agent toolset, and `enabled: false` for `web_search` and `web_fetch` in its `configs`. Each lead has `workflows: {type: disabled}` and `inline_agents: {type: disabled}`. Each `environment.yaml` has `networking: {type: limited}` and no `allowed_hosts`. `job-verify` on each fixture flags only its write-back entries (intent 8).
 - [ ] Each fixture lead has `model: claude-haiku-5-5`. The thread list (`GET /v1/sessions/{sid}/threads`) of each fixture session shows the scribe helper on `claude-sonnet-5-5`, the dream helper on `claude-opus-5-5`, and the insight-observer reviewer on `claude-sonnet-5-5` (intent 9).
 - [ ] With no pending note, a scheduled dream send of each fixture adds no `send_to_agent` call of the lead to the event list. `/cc-session-scribe:run <job> dream` with no pending note adds one `send_to_agent` call of the lead to the dream helper (intent 10).
 - [ ] Each fixture lead prompt holds the rule to pass only the header, the task and the paths. In one scribe turn and one dream turn of each fixture, the text of each task that the lead sends holds no instruction that the lead prompt does not hold (intent 11).
+- [ ] In one scribe turn and one dream turn of each fixture, each line of each task that the lead sends is a header line of the message, a task line of the lead prompt, an absolute path under `/workspace`, `/mnt/memory` or `/mnt/session/uploads`, or, for insight-observer only, a line of a helper reply (intent 11).
+- [ ] After a daily-journal dream, `cat <project-root>/daily-journal/.gitignore` prints `*`, and the project holds no other changed `.gitignore` file (intent 5).
 
 ## Open questions
 

@@ -27,7 +27,7 @@ for the dev and test work of the maintainer.
 1. *(proposed)* The `job-author` skill must guide a user to author a valid job: the job dir, the framework keys of the lead frontmatter, the roster and the routing prompt, the two entry points and the safety envelope.
 2. *(proposed)* The `job-author` skill must run `job-verify` on the job dir before the user commits the job, and must show each finding to the user.
 3. *(proposed)* The plugin must ship the three reference jobs of the fixture spec as templates. A template must never run as a job until a user copies it into a project.
-4. *(proposed)* The README must cover the install at project scope, the copy of a job from a template, the first apply, the API credential, the service credentials and the budgets.
+4. *(proposed)* The README must cover the requirements, the install at project scope, the copy of a job from a template, the first apply, the API credential, the service credentials and the budgets.
 5. *(proposed)* A user must install the plugin through the Claude Code plugin system and enable it at project scope, so that its `Stop` hook runs in the sessions of that project.
 6. *(proposed)* The maintainer reinstall script must apply the working tree to an install the same way each time, and must check that the cache equals the source.
 7. *(proposed)* An end user must never need the maintainer reinstall script.
@@ -116,11 +116,20 @@ Serves intents 4 and 5.
 
    A user with no Keychain sets the variable by any means. The framework supports both kinds of
    user. No key goes into a repository.
+
+   A schedule entry runs a login shell of the user (overview → *Schedule entries*). So the export
+   goes into a file that a login shell reads: `~/.zprofile` for zsh, and `~/.bash_profile` or
+   `~/.profile` for bash. A zsh login shell with no terminal does not read `~/.zshrc`, so an export
+   there does not reach a schedule entry. A send that finds no key sends nothing and writes a notice
+   line, and the next `Stop` hook reports it.
 3. Copy a template into the project, and commit it.
 4. Stop one turn. The apply gate finds a new job and asks. Claude shows the apply plan.
-5. Answer yes. Claude runs `apply <job>`. The apply creates the cloud pieces and installs the
-   schedule entries of the job pair.
-6. When the job declares a service, run `cc-session-scribe credential set <job> <service>` for each
+5. Answer yes. Claude runs the apply by its path, from the project root:
+   `cd '<project-root>' && '<plugin-root>/scripts/apply' <job> --yes`. The hook message names the
+   full command. The apply creates the cloud pieces and installs the schedule entries of the job
+   pair.
+6. When the job declares a service, run
+   `cd '<project-root>' && '<plugin-root>/scripts/credential' set <job> <service>` for each
    credential. Until then, the job row is `needs-credential`, and the sender skips the job.
 7. Optional: set `session-budget-usd` and `monthly-budget-usd` in the lead, and `monthly-cap-usd`
    in `~/.cc-session-scribe/config`.
@@ -136,13 +145,25 @@ message, and the safety envelope with its opt-ins. It starts each new job from a
 `job-verify` are in [[cc-session-scribe/docs/specs/job-agent|job-agent]] → *job-verify*. The
 plugin command that runs a phase early is in overview → *Plugin command*.
 
+The plugin has no `/verify-job` command and no framework agent that reads the skill. `job-verify`
+runs through the `job-author` skill only.
+
 ### User docs
 
 Serves intent 4.
 
-The README has one section for each of these topics: the install at project scope, the copy of a
-job from a template, the first apply, the API credential, the service credentials and the budgets.
-The README install steps name only the commands of *Install at project scope*.
+The README has one section for each of these topics: the requirements, the install at project
+scope, the copy of a job from a template, the first apply, the API credential, the service
+credentials and the budgets. The README install steps name only the commands of *Install at project
+scope*.
+
+- **The requirements** name macOS or Linux with bash 3.2 or later, git, jq, Claude Code, and the
+  `ant` CLI 2.14.0 or later with an Anthropic API key. The section says that the job sessions run
+  on the API and cost money.
+- **The copy of a job** tells the user to keep the `template:` key of the copy.
+- **The API credential** names the login profile files of *First run*, step 2.
+- **The first apply** and **the service credentials** name each command by its path, from the
+  project root, as *First run* does.
 
 ### Maintainer reinstall
 
@@ -188,7 +209,8 @@ reads, changes or removes them.
 - [ ] The `job-author` skill names the job dir, each framework key of the lead, the roster, the routing prompt, both entry points and each opt-in of the safety envelope (intent 1).
 - [ ] Ask the `job-author` skill to author a job from a template. Before the commit, the skill runs `job-verify` on the job dir and shows each finding. For an unchanged copy of each template, the findings hold no error (intent 2).
 - [ ] `ls skills/job-author/examples/` prints `daily-journal`, `doc-updater` and `insight-observer`, each a job dir. A `Stop` hook in the plugin repository adds no `jobs` row for a template. After an install, no template shows as a registered agent in `/agents` (intent 3).
-- [ ] The README has a section for the install at project scope, the copy of a job from a template, the first apply, the API credential, the service credentials and the budgets (intent 4).
+- [ ] The README has a section for the requirements, the install at project scope, the copy of a job from a template, the first apply, the API credential, the service credentials and the budgets (intent 4).
+- [ ] The README names `~/.zprofile`, `~/.bash_profile` and `~/.profile` for the export of `ANTHROPIC_API_KEY`, and names the `apply` and `credential` commands by their path from the project root (intent 4).
 - [ ] After the install commands and the project-scope enable, `<repo>/.claude/settings.json` enables the plugin, and the `Stop` hook runs on the next turn of a session of that project. A session of a different project with no enable runs no hook (intent 5).
 - [ ] After `tools/test-reinstall.sh --local --yes`, the script reports that the cache equals the source, and a change in the working tree shows in the cache (intent 6).
 - [ ] The README install steps do not name `tools/test-reinstall.sh` (intent 7).
@@ -206,8 +228,3 @@ reads, changes or removes them.
   and which `Stop` hook entry results in `.claude/settings.json`?
 - **Both scopes enabled.** When a user enables the plugin at user scope and at project scope,
   does Claude Code load its `Stop` hook one time or two times? The answer can change intent 11.
-- **The `/verify-job` command.** The plugin layout of the design has one command only,
-  `/cc-session-scribe:run`, so `job-verify` runs through the `job-author` skill. Does the plugin
-  also keep a `/verify-job` command?
-- **The `job-author` agent.** The layout has no `agents/job-author.md`. Does the plugin keep a
-  framework agent that reads the `job-author` skill?

@@ -30,7 +30,7 @@ This spec defines the job contract, which is the job-agent of the principles and
 21. *(proposed)* The framework keys must live only in the frontmatter of the lead `agent.md`. The export must remove each framework key from its copy of the lead before `ant apply`, and it must leave each job file unchanged.
 22. *(proposed)* A job must declare each skill by name in its `skills` key. The framework must resolve a name in `<project-root>/.claude/skills/` first, then in `~/.claude/skills/`. A name that resolves in no directory must stop the apply of that job.
 23. *(proposed)* A credential of a declared service must never go into a job file, an exported file, a prompt or a message. Each job pair must have its own vault for the credentials of its services.
-24. *(proposed)* `job-verify` must flag loudly each opt-in that widens the safety envelope: an `allowed_hosts` entry, a networking mode other than `limited`, web tools on, `workflows` or `inline_agents` on, a `sync` path, a `write-back` entry, a git write-back entry with `allow: [merge]` and a `services` entry.
+24. *(proposed)* `job-verify` must flag loudly each opt-in that widens the safety envelope: an `allowed_hosts` entry, a networking mode other than `limited`, an `environment.yaml` with no networking mode, `allow_package_managers` or `allow_mcp_servers` on, a web tool that the toolset does not turn off, `workflows` or `inline_agents` on, a `sync` path, a `write-back` entry, a git write-back entry with `allow: [merge]` and a `services` entry.
 25. *(proposed)* A roster must hold at most 20 helpers, and a helper `agent.md` must never hold a `multiagent` block. `job-verify` must reject a job that breaks either rule.
 26. *(proposed)* The framework must set no rule, no check and no warning about what a user writes in a job file, or about whether the user publishes it. The checks of this spec are the only exception.
 
@@ -46,7 +46,8 @@ copy of its files in the own account of the user. The core design reads the prin
 job-agent the user fully owns" in this way (core → *Principle readings*).
 
 - A project job lives at `<repo>/.claude/agents/<job>/`.
-- A global job lives at `~/.claude/agents/<job>/`, in the `~/.claude` project. The job set of a
+- A global job lives at `~/.claude/agents/<job>/`, in the `~/.claude` project. In that project,
+  the job dirs are directly under `~/.claude/agents/`, not under `~/.claude/.claude/agents/`. The job set of a
   session, `disabled-jobs` and the name-clash rule are in
   [[cc-session-scribe/docs/specs/overview|overview]] → *Project identity and job set*.
 - A user installs a job as a copy of a template (distribution → *Jobs from templates*).
@@ -88,20 +89,23 @@ Rules:
 
 1. A job is a job dir whose lead `agent.md` holds the `cc-session-scribe` key in its frontmatter.
    The value is the job name. The framework ignores each other directory in `.claude/agents/`.
-2. A helper `agent.md` never holds the `cc-session-scribe` key.
-3. No cloud `agent.md` holds a `description` field. Claude Code registers a file in
+2. A job name holds only letters, digits, `.`, `_` and `-` (`^[A-Za-z0-9._-]+$`), and it is not
+   `.` or `..`. The name becomes a part of local paths, lock names and cloud names. The framework
+   skips a lead with another name and writes the skip to the log.
+3. A helper `agent.md` never holds the `cc-session-scribe` key.
+4. No cloud `agent.md` holds a `description` field. Claude Code registers a file in
    `.claude/agents/` only when it has `name` and `description`. So Claude Code skips each job
    file, also a lead with framework keys. Claude Code also ignores `disabled-jobs`, because it is
    not a `.md` file.
-4. A job dir holds no skill. The `skills` key names each declared skill (see *Declared skills*).
-5. A job dir holds no `vault.yaml` and no credential. The export writes `vault.yaml` (see
+5. A job dir holds no skill. The `skills` key names each declared skill (see *Declared skills*).
+6. A job dir holds no `vault.yaml` and no credential. The export writes `vault.yaml` (see
    *Services and the vault*).
-6. Each `agent.md`, `environment.yaml` and `memory_store.yaml` holds a project-ID placeholder in
+7. Each `agent.md`, `environment.yaml` and `memory_store.yaml` holds a project-ID placeholder in
    its `name` and its `metadata`. The export writes the project ID of the job pair in place of the
    placeholder. So one set of job files gives a correct name in the main repository, in each
    worktree and in `~/.claude`. The name form and the export steps are in
    [[cc-session-scribe/docs/specs/overview|overview]] → *Cloud pieces* and *Apply gate*.
-7. The framework never passes a directory to `ant apply`, because `.claude/agents/` also holds
+8. The framework never passes a directory to `ant apply`, because `.claude/agents/` also holds
    the own agents of the user. It names each exported job file.
 
 ### The two entry points and the lead
@@ -161,7 +165,9 @@ multiagent:
   workflows: {type: disabled}       # cost: a workflow run starts many agents
 ```
 
-A roster holds at most 20 helpers. A helper `agent.md` never holds `multiagent`, because the create
+Each entry of `predefined_agents` has the form `./<helper>/agent.md`, with a helper name that
+follows the job name rule. So each roster agent is a helper dir of the job dir, and each check of a
+helper covers it. A roster holds at most 20 helpers. A helper `agent.md` never holds `multiagent`, because the create
 of a roster agent with its own `multiagent` block fails. A lead that enables `workflows` or
 `inline_agents` makes an opt-in that `job-verify` flags. The Managed Agents docs define the
 block: [Multi-agent](https://platform.claude.com/docs/en/managed-agents/multiagent-orchestration.md).
@@ -187,7 +193,8 @@ holds the agent config, and the Markdown body is the system prompt. The format i
 
 **Tools.** The `tools` field holds the agent toolset `agent_toolset_20260401`. A job sets its
 permission policy in `default_config`, and turns the web tools `web_search` and `web_fetch` on or
-off in `configs`. The templates use `always_allow` with both web tools off:
+off in `configs`. A web tool that `configs` does not turn off with `enabled: false` is on, because
+the platform turns it on by default. The templates use `always_allow` with both web tools off:
 
 ```yaml
 tools:
@@ -202,9 +209,18 @@ A job that turns a web tool on makes an opt-in that `job-verify` flags. The poli
 [permission policy docs](https://platform.claude.com/docs/en/managed-agents/permission-policies.md).
 
 **`environment.yaml`** sets the cloud container of the job pair. The templates use
-`config: {type: cloud, networking: {type: limited}}` with no `allowed_hosts`. An `allowed_hosts`
-entry in the job file, and a networking mode other than `limited`, are opt-ins that `job-verify`
-flags. The export adds the hosts of each service (see *Services and the vault*). The fields are in
+`config: {type: cloud, networking: {type: limited}}` with no `allowed_hosts`. `limited` networking
+also blocks the package managers and the MCP servers of the container, unless the `limited` block
+sets `allow_package_managers: true` or `allow_mcp_servers: true`. A job that installs packages in
+the cloud needs `allow_package_managers: true`. These opt-ins widen the envelope, and `job-verify`
+flags each one:
+
+- An `allowed_hosts` entry in the job file.
+- A networking mode other than `limited`.
+- An `environment.yaml` with no networking mode, because the cloud default then applies.
+- `allow_package_managers: true` or `allow_mcp_servers: true`.
+
+The export adds the hosts of each service (see *Services and the vault*). The fields are in
 the [environment docs](https://platform.claude.com/docs/en/managed-agents/environments.md).
 
 **`memory_store.yaml`** defines the memory store of the job pair (see *The memory store*).
@@ -260,7 +276,7 @@ The three budget layers are in overview → *Budgets and the ledger*.
 
 No key turns the redaction off. `job-verify` rejects a key that tries to.
 
-**The removal at export.** The apply exports each job file to a temporary directory before
+**The removal at export.** The apply exports each job file to the export dir of the job pair before
 `ant apply` (overview → *Apply gate*). The export reads the framework keys from its copy of the
 lead. Then it removes each framework key from that copy. The cloud fields and the prompt body of
 the copy stay the same as in the job file. The job file stays unchanged. So the API never sees a
@@ -297,7 +313,9 @@ send. A clock time uses the local time zone of the host (dream → *Time zone*).
 - `HH:MM`: daily at a clock time. For example `08:00`.
 - `HH:MM, HH:MM, …`: more than one daily time. For example `08:00, 20:00`.
 - `<interval> @ HH:MM`: every interval, anchored to a start time and wrapped across the day. For
-  example `6h @ 08:00` runs at 08:00, 14:00, 20:00 and 02:00.
+  example `6h @ 08:00` runs at 08:00, 14:00, 20:00 and 02:00. The interval is `<n>m` or `<n>h`, and
+  it must divide 24 hours. A different interval would change the gap at the wrap of the day, so
+  `5h @ 08:00` and `1d @ 08:00` are malformed.
 
 No other form exists. `<n>` is a positive integer. The whitespace around `,` and `@` is optional.
 `job-verify` rejects a malformed value. Bash never silently coerces a value. The two grammars
@@ -329,8 +347,9 @@ skills:
 
 The export of the skills:
 
-1. Copy each declared skill directory to `<src>/skills/<name>/` of the temporary directory, minus
-   the deny list. A plugin skill gets a directory name with no `:`.
+1. Copy each declared skill directory to `<src>/skills/<name>/` of the export dir, minus the deny
+   list. A plugin skill gets a directory name with no `:`. The copy follows no symbolic link below
+   the top directory of the skill. A symbolic link at the top directory itself is allowed.
 2. In each exported helper `agent.md` that gets the skill, write `skills: [../skills/<name>]`. The
    job file stays unchanged.
 3. `ant apply` applies each skill directory that an exported agent file references.
@@ -374,7 +393,10 @@ The export adds the services to its copies of the job files:
 1. Write `vault.yaml` with `type: vault`, a `display_name` and a `metadata` block that name the job
    pair. The file holds no secret. One vault serves one job pair.
 2. Add each `hosts` entry, and the host of each `mcp` URL, to the `allowed_hosts` of the exported
-   `environment.yaml`, under `limited` networking. Without the host, the session create fails.
+   `environment.yaml`, under `limited` networking. Without the host, the session create fails. The
+   export merges the hosts into an existing `allowed_hosts` list only in one form: a flow list on
+   one line, for example `allowed_hosts: [a, b]`. Each other form of the list stops the apply. The
+   user then moves those hosts into a `services` entry.
 3. For each service with `mcp`, add the server to `mcp_servers` of each exported helper, with one
    `mcp_toolset` whose `default_config` holds `permission_policy: {type: always_allow}`.
 
@@ -384,17 +406,26 @@ it. Each `services` entry is an opt-in that `job-verify` flags.
 
 **Credentials.** A credential never goes into a file. The `credential` command sets it:
 
-1. The user runs `cc-session-scribe credential set <job> <service>`.
-2. The command reads the secret from stdin, or from an environment variable that the user names.
-   It never reads the Keychain. A Keychain user pipes the secret into the command, for example
-   `security find-generic-password -s <service> -a <account> -w | cc-session-scribe credential set <job> <service>`.
-3. It runs `ant beta:vaults:credentials create` on the vault of the job pair. For an `env:` form,
-   the credential gets `hosts` as its own `allowed_hosts`.
+1. The user runs the command by its path, from the project root. The plugin puts no program on the
+   `PATH`. The command takes the project from the current directory:
+   `cd '<project-root>' && '<plugin-root>/scripts/credential' set <job> <service> [--from-env <VAR>]`.
+2. The command reads the secret from stdin, or from the environment variable `<VAR>`. For the
+   `mcp_oauth` form, stdin holds one JSON object with the OAuth fields. The command never reads the
+   Keychain. A Keychain user pipes the secret into the command, for example
+   `security find-generic-password -s <service> -a <account> -w | '<plugin-root>/scripts/credential' set <job> <service>`.
+   The secret goes only through pipes, never into an argument, a file, the log or the output.
+3. It runs `ant beta:vaults:credentials create` on the vault of the job pair, or
+   `ant beta:vaults:credentials update` when the vault already holds a credential of the service.
+   For an `env:` form, the credential gets `hosts` as its own `allowed_hosts`.
 4. When each declared credential of the job is set, it writes the state `applied` to the `jobs`
    row of the job, under the file lock.
 5. When `session-id` of the row is not empty, it runs the rotation step of the job pair. A new or
    changed credential may not reach a running session, so the next send creates a new
-   session that attaches the vault (dream → *Session lifecycle and rotation*).
+   session that attaches the vault (dream → *Session lifecycle and rotation*). When the rotation
+   step does not complete, the command writes `rotate-pending` to the row, and the next send runs
+   the rotation step first.
+
+The state check counts only the credentials of the vault that are not archived.
 
 `ant apply` manages the vault as a container only. It never reads or diffs a credential. A
 declared credential that is not set gives the state `needs-credential`, and the sender skips the
@@ -422,20 +453,22 @@ Errors:
 |---|---|
 | Pipelines | A lead with `scribe-cadence: off` also declares `dream-schedule` |
 | Grammar | `scribe-cadence` and `dream-schedule` follow their grammars |
-| Identification | The lead holds `cc-session-scribe`. No helper `agent.md` holds it |
+| Identification | The lead holds `cc-session-scribe`, and its value follows the job name rule of *The job dir*. No helper `agent.md` holds the key |
 | Registration | No cloud `agent.md` holds `description` |
-| Roster | The roster holds at most 20 helpers. No helper `agent.md` holds `multiagent` |
+| Roster | The roster holds at most 20 helpers. Each `predefined_agents` entry has the form `./<helper>/agent.md`. No helper `agent.md` holds `multiagent` |
 | Skills | Each declared skill resolves in the lookup order of *Declared skills* |
 | Deny list | No `deny` entry removes a base pattern |
 | Redaction | No key tries to turn the redaction off |
-| Services | Each `credential` has one of the three forms. A `mcp_oauth` or `static_bearer` form has an `mcp` URL. An `env:` form has at least one host |
-| Write-back | Each entry has `from`, `to` and a `method` of `copy` or `git`. A `git` entry has `ref`. Only a `git` entry holds `allow`, and its only value is `merge` |
+| Services | Each `credential` has one of the three forms. A `mcp_oauth` or `static_bearer` form has an `mcp` URL. An `env:` form has at least one host. No two entries have the same `name` |
+| Write-back | Each entry has `from`, `to` and a `method` of `copy` or `git`. A `git` entry has `ref`. Only a `git` entry holds `allow`, and its only value is `merge`. No `to` is in the framework state (dream → *Write-back*) |
 
 Flags, one for each opt-in that widens the safety envelope:
 
 - An `allowed_hosts` entry in `environment.yaml`.
 - A networking mode other than `limited`.
-- `web_search` or `web_fetch` on.
+- An `environment.yaml` with no networking mode.
+- `allow_package_managers: true` or `allow_mcp_servers: true` in `environment.yaml`.
+- `web_search` or `web_fetch` on: set to `enabled: true`, or not turned off in `configs`.
 - `workflows` or `inline_agents` on in the roster.
 - A `sync` path.
 - A `write-back` entry.
@@ -470,7 +503,8 @@ default models, its write-back and its trace through the two pipelines are in
 - [ ] A dir `.claude/agents/<name>/` with an `environment.yaml` and no `agent.md` is not a job. One `Stop` hook returns no message, and `jobs` holds no row for `<name>`. `job-verify` warns about the dir (intents 5 and 7).
 - [ ] `job-verify` rejects a job whose helper `agent.md` holds the `cc-session-scribe` key (intent 7).
 - [ ] An extra frontmatter key that a user adds to the lead changes no send, no schedule entry and no write-back (intent 8).
-- [ ] `job-verify` rejects `scribe-cadence: 0msg` and `dream-schedule: "25:00"` (intent 9).
+- [ ] `job-verify` rejects `scribe-cadence: 0msg`, `dream-schedule: "25:00"`, `dream-schedule: "5h @ 08:00"` and `dream-schedule: "1d @ 08:00"`, and accepts `dream-schedule: "6h @ 08:00"` (intent 9).
+- [ ] `job-verify` rejects a lead whose `cc-session-scribe` value is `a/b` or `..`. One `Stop` hook with that lead adds no `jobs` row, and the log holds the skip (intent 7).
 - [ ] A job whose helpers are named `observer` and `actor` runs both pipelines with no change of a framework file. The thread list of its job session shows one thread for each of the two helpers (intent 19).
 - [ ] `grep -rnE '(scribe|dream|reviewer)/agent\.md' scripts/` prints no line (intent 19).
 - [ ] `job-verify` rejects a cloud `agent.md` with a `description` field. With a job dir in place, `/agents` in Claude Code lists no agent from that job dir (intent 20).
@@ -481,7 +515,7 @@ default models, its write-back and its trace through the two pipelines are in
 - [ ] Two jobs of one project that declare the same service get two different vault IDs in the lock file. `ant beta:sessions retrieve` of each job session shows only the vault ID of its own job pair in `vault_ids` (intent 23).
 - [ ] The exported `environment.yaml` holds each `hosts` entry and the host of the `mcp` URL in `allowed_hosts`. Each exported helper holds the MCP server and an `mcp_toolset` whose `default_config` holds `permission_policy: {type: always_allow}` (intent 23).
 - [ ] For each opt-in of intent 24, a job that holds only that opt-in gets one flag in the `job-verify` output. An unchanged copy of each template gets a flag only for its write-back entries (intent 24).
-- [ ] `job-verify` rejects a lead whose roster holds 21 helpers, and a helper `agent.md` with a `multiagent` block (intent 25).
+- [ ] `job-verify` rejects a lead whose roster holds 21 helpers, a roster entry `../other/agent.md`, and a helper `agent.md` with a `multiagent` block (intent 25).
 - [ ] A lead with an extra key that tries to turn the redaction off fails `job-verify`. A `deny` entry that removes a base pattern fails `job-verify`. These checks serve the deny-list and redaction intents of [[cc-session-scribe/docs/specs/scribe|scribe]].
 - [ ] The `job-verify` output for a job whose prompt holds a private path and a personal name holds no finding about that text (intent 26).
 

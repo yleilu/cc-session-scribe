@@ -76,9 +76,10 @@ dream*). The schedule entries are in [[cc-session-scribe/docs/specs/overview|ove
 2. The sender collects the earlier results of the job pair (see *Collect*).
 3. The sender runs the checks of step 2 of scribe → *The sender*.
 4. The sender uploads the changes (scribe → *Sync in*).
-5. The sender sends one dream `user.message`. The header holds the phase `dream`, the new mount
-   paths, the date and the time, as the scribe header does. The header of an on-demand dream also holds the trigger
-   `on-demand` and the optional note.
+5. The sender sends one dream `user.message`. The header holds the phase `dream`, the date, the
+   time, the `branch:` line and the `uploads:` list, as the scribe header does (scribe → *The
+   sender*). The header of an on-demand dream also holds the line `trigger: on-demand` and the
+   optional `note:` line. A dream send always sends its message, also with no new upload.
 6. The sender forks a waiter, with the session ID of the send as an argument.
 7. The lead checks whether the pending notes in the memory store are empty, as its prompt says.
    What the lead of each template does with empty notes is in
@@ -143,11 +144,14 @@ The waiter is bash plus `ant`. It is never a `claude` process.
    helper is cross-posted to the primary thread, and the deny names only its `tool_use_id`. The
    templates use `always_allow`, so this step is a safety net.
 3. Wait for `session.status_idle`. Before the collect, read the event list. When a `user.message`
-   has no `processed_at`, wait again.
+   has no `processed_at`, wait again. When the retrieve of the session reports that the session is
+   not found, write `session-gone` to the log and exit with no collect.
 4. Write the raw session status, the `stop_reason` and each `session.error` event to the log. An
    invalid vault credential does not stop the session. It gives a `session.error` event.
-5. Collect, under the sender lock of the job pair. The waiter uses the session ID that the sender
-   passed to it, never the `session-id` of the `jobs` row.
+5. Collect, under the sender lock of the job pair. The waiter waits for the sender lock with no
+   bound, because no other process collects its turn. The stale-lock rule frees the lock of a dead
+   holder (overview → *Locks*). The waiter uses the session ID that the sender passed to it, never
+   the `session-id` of the `jobs` row.
    1. Read the session-level `usage.list_cost` of that session, and write the cost to the ledger
       as overview → *Budgets and the ledger* says.
    2. List the outputs with
@@ -155,7 +159,11 @@ The waiter is bash plus `ant`. It is never a `claude` process.
       two times, because the list can lag 1 to 3 seconds. The list also holds the session copy of
       each attached input, with `downloadable: false`. Keep only the files with
       `downloadable: true`.
-   3. Download each kept file that has no `down` line with the same path, file ID and size.
+   3. Download each kept file that has no written or skipped `down` line with the same path, file
+      ID and size. Process the files in the order of their creation, so that the newest output of
+      one name wins. A failed download writes a `down` line with the state `failed`. The third
+      failed download of one file writes a `down` line with the state `skipped`, a warning to the
+      log and one notice line. The collect then no longer downloads that file.
    4. Run the write-back of each downloaded file (see *Write-back*). When the write-back
       succeeds, write one `down` line for the file. On a write-back error, write no `down` line
       (see *Write-back errors*).
@@ -167,7 +175,10 @@ The waiter is bash plus `ant`. It is never a `claude` process.
       them.
    6. When a resource delete fails, keep the upload `attached`, and the next collect tries again.
       An archived session refuses each resource delete. For an archived session, delete the
-      session copy with `files delete` of its `copy-id`, then mark the upload `released`.
+      session copy with `files delete` of its `copy-id`, then mark the upload `released`. A
+      resource or a session copy that the API reports as not found is gone already, so the upload
+      counts as released. The release also deletes each `orphan` line of the session (scribe →
+      *Sync in*).
    7. When the release freed slots and the sync list still holds files that no batch sent, fork
       one sender for the next batch (scribe → *Resource lifecycle*).
 6. After a scribe send with new uploads, run the advance check (scribe → *The advance check*).
@@ -184,7 +195,8 @@ only on the manifest and the session ID of that waiter.
 
 When a waiter dies, the next waiter of the job pair or the next scheduled trigger collects the
 results of the session in `session-id`, because the collect depends only on the manifest and the
-session ID. A failed download writes no `down` line, so the next collect downloads the file again.
+session ID. A failed download writes only a `failed` line, so the next collect downloads the file
+again, up to the third failure.
 The platform reschedules a failed turn by itself. The session then shows
 `session.status_rescheduled`, and the waiter keeps its wait.
 
@@ -211,10 +223,15 @@ name before the first `--`. The waiter never reads a subdirectory from the list.
   works for a gitignored target.
 - **Git** (`method: git`). The agent commits in its clone and writes a bundle to
   `/mnt/session/outputs/<from>--<name>.bundle`. The entry declares the target repository in `to` and
-  the target ref in `ref`. The framework fixes no ref name. The waiter fetches the branch of the
+  the target ref in `ref`. The framework fixes no ref name. `to` must be the root of a repository.
+  The branch of the bundle is its branch named `ref`, else its one branch. A bundle with more than
+  one branch and no branch named `ref` is a write-back error. The waiter fetches the branch of the
   bundle into `ref`:
   - When `ref` does not exist, the fetch creates it as a new branch.
   - When the fetch is a fast-forward, `ref` gets the new commits of the agent.
+  - When `ref` already holds each commit of the bundle, the write-back changes nothing and
+    succeeds. It is not an error, so an old bundle that the collect downloads again never gives an
+    error.
   - When the fetch is not a fast-forward and the entry grants `allow: [merge]`, the waiter merges
     the branch of the bundle into `ref` in a temporary worktree of the target repository. The merge
     never uses the working tree of the user.
@@ -237,6 +254,20 @@ rules prevent most errors. The framework catches each error that still occurs.
 
 The target of a git entry must also be in the sync input. The waiter never forces a ref.
 
+**The framework state is no target.** A write-back never writes into the state of the framework
+under `~/.cc-session-scribe/`. The waiter refuses a target in these cases. Each case is a write-back
+error:
+
+- The target is the state dir, a project dir `<project-id>/` or a job dir `<project-id>/<job>/`
+  of it. These dirs hold the manifest, the notice and the `dispatch` files.
+- A part of the target path below the state dir is a reserved name: `manifest`, `notice`,
+  `dispatch`, `claude-lock.json`, `jobs`, `ledger`, `log`, `locks`, `config`, `export` or
+  `bundles`.
+- The name of the written file below the state dir is `manifest`, `notice` or `dispatch`.
+
+A target in a sub dir of a job dir, for example `<project-id>/<job>/patches/`, is allowed.
+`job-verify` rejects an entry whose `to` breaks this rule (job-agent → *job-verify*).
+
 ```yaml
 write-back:
   - {from: journal, to: "<project-root>/daily-journal", method: copy}
@@ -249,7 +280,7 @@ framework rule:
 | Template | Dream write-back |
 |---|---|
 | daily-journal | copy `journal` → `<project-root>/daily-journal/` (gitignored) |
-| doc-updater | copy `docs` → a declared patch dir, for example `~/.cc-session-scribe/<project-id>/doc-updater/` (a git entry is the alternative) |
+| doc-updater | copy `docs` → a declared patch dir, for example `~/.cc-session-scribe/<project-id>/doc-updater/patches/` (a git entry is the alternative) |
 | insight-observer | git `insight`, `ref: scribe/insight-observer` in `~/.claude`, plus copy `proposals` → a declared dir |
 
 ### Write-back errors
@@ -263,13 +294,15 @@ The waiter catches each error of each method. Examples:
 - A target branch that is checked out. Git refuses a fetch into a checked-out branch.
 - A failed fetch.
 - A missing path, for example a target repository that does not exist.
+- A target in the framework state (see *Write-back*).
 
 On an error, the waiter does these steps:
 
 1. Undo its partial action. On a merge conflict, it aborts the merge and removes the temporary
    worktree. The target stays as it was before the write-back.
 2. Write nothing partial.
-3. Write the error to the log, and report it to the user.
+3. Write the error to the log, and append one line to the `notice` file of the job pair. The next
+   `Stop` hook of the project reports it to the user (overview → *Local state*).
 4. Write no `down` line for the file. So the next collect downloads the file again and tries the
    write-back again.
 
@@ -302,13 +335,26 @@ Each job pair has one always-on job session. Its scribe messages and its dream m
    3. Delete each remaining session resource of the old session (scribe → *Resource lifecycle*).
       When the old session refuses a delete, delete the session copy with `files delete` of its
       `copy-id`. Mark each upload of the old session `released`.
-   4. Only then clear `session-id` and `last-cost`, under the file lock of `jobs`.
+   4. Only then clear `session-id`, `last-cost`, `rotate-pending` and `rotate-fails`, under the
+      file lock of `jobs`.
 4. **Keep.** A rotated session stays in the Console, with no session resource. The keep rule is in
    overview → *Cloud pieces*.
 
 The wait of step 3 ends early when the old session has no running turn and can get none: the
-session is `terminated` or archived, or it shows a `session.error` event and no running turn. The
-rotation step then collects at once.
+session is `terminated` or archived, or its last turn failed (scribe → *A failed turn*). The
+rotation step then collects at once. The platform refuses to archive a session while a turn runs,
+so an archived session never has a running turn.
+
+A session that the API reports as not found counts as terminated. The rotation step writes
+`rotate-session-gone` to the log, skips the collect and the release, and clears `session-id`.
+
+**A deferred rotation.** An `ant` error or a network error can stop the rotation step. Examples
+are a failed retrieve of the old session, an `ant` error of the collect, and a failed resource
+delete. Then the rotation step clears nothing, counts the deferral in `rotate-fails` and writes it
+to the log. The next send runs the rotation step again. So a short outage loses no output. The
+third deferral of one session clears `session-id` anyway. The log then holds a warning: outputs,
+cost and uploads of the old session may be missed. So one error that always repeats never stops
+the job pair.
 
 When the wait reaches the bound, the rotation step collects the outputs and the cost that exist,
 then clears `session-id` and `last-cost`. It writes to the log that outputs and cost that the old
@@ -330,6 +376,10 @@ rotation: the resource lifecycle keeps the count low (scribe → *Resource lifec
 - The `credential` command adds or changes a credential of the vault. A credential change may not
   reach a running session, so the next send creates a new session that attaches the vault
   (job-agent → *Services and the vault*).
+
+The apply and the `credential` command take the sender lock for their rotation step, with the wait
+of the waiter bound. When their rotation step does not complete, they write `rotate-pending` to the
+`jobs` row. The next send then runs the rotation step before it sends.
 
 A rotation clears `session-id`, so no later waiter or trigger lists the old session. For this
 reason the rotation step collects the old session one time before it clears `session-id`. After a
@@ -401,12 +451,15 @@ host that runs the schedule entry. The `dream-schedule` grammar is in [[cc-sessi
 - [ ] Run one dream turn that writes one output, and kill its waiter before the collect. Commit a change of `dream/agent.md`, and run one `Stop` hook. The manifest holds a `down` line for the output of the old session, the ledger row of the month grew by the `usage.list_cost` of the old session within one cent, and `jobs` holds an empty `session-id` and an empty `last-cost` — intent 21.
 - [ ] Send a long dream task that writes one output at its end. While the turn runs, commit a change of `dream/agent.md` and run one `Stop` hook. The log shows that the rotation step waited for `session.status_idle` of the old session before the collect, and the manifest holds a `down` line for the output of that turn — intent 21.
 - [ ] Set the bound to one minute, and repeat the running-turn check with a turn that runs longer than one minute. The rotation step clears `session-id` and `last-cost` after one minute, and the log holds the warning that outputs and cost written after the clear may be missed — intent 21.
-- [ ] Send a long dream task, archive the test session while the turn runs, then commit a change of `dream/agent.md` and run one `Stop` hook. The log shows that the rotation step ended its wait within one minute. `jobs` holds an empty `session-id` and an empty `last-cost` — intent 21.
+- [ ] Run one dream turn, wait for `session.status_idle`, archive the test session, then commit a change of `dream/agent.md` and run one `Stop` hook. The log shows that the rotation step ended its wait at once. `jobs` holds an empty `session-id` and an empty `last-cost` — intent 21.
+- [ ] Make the resource delete of a rotation fail two times with a network error, and run two sends. `jobs` still holds the old `session-id`, and `rotate-fails` holds 2. Make it fail a third time. `jobs` holds an empty `session-id`, and the log holds the warning — intent 21.
 - [ ] Commit a change of `scribe/agent.md`, and run one `Stop` hook. The next send goes to a new session ID in `jobs`. Between rotations, each scribe message and each dream message of the job pair goes to the same session ID — intent 22.
 - [ ] Bring a test job session to the status `terminated`, and run one send. The log shows the rotation step before the send, and the `user.message` goes to a new session ID in `jobs` — intents 21 and 22.
 - [ ] Give a test job session 400 attached uploads that its turns processed, and run one send. The log shows no rotation step, and the `user.message` goes to the same session ID in `jobs` — intent 22.
 - [ ] Run one turn with attached uploads, then rotate the session. Before `jobs` holds an empty `session-id`, `ant beta:sessions:resources list` of the old session is empty, and the manifest marks each upload of the old session as released — intent 21.
 - [ ] Run one dream turn that writes one output. The collect downloads no file with `downloadable: false`, and the manifest holds no `down` line for the session copy of an input — intent 12.
+- [ ] Run one git write-back, then make the next collect download the same bundle again. The log holds no error, and the manifest holds a `down` line for the bundle — intent 24.
+- [ ] Declare a copy entry with `to: "~/.cc-session-scribe/<project-id>/<job>"`, and run one dream turn that writes an output of that entry. The job dir holds no new file, the log holds the error, the `notice` file holds one line, and the manifest holds no `down` line for the output — intent 24.
 - [ ] Run one daily-journal dream that writes `/mnt/session/outputs/journal--<date>.md`. The waiter writes `<project-root>/daily-journal/<date>.md` — intent 20.
 - [ ] Run `credential set` for a job pair with a live session. After the command, `jobs` holds an empty `session-id`, and the log holds the rotation step. The next send creates a session whose `vault_ids` holds the vault of the job pair — intent 22.
 - [ ] With `compact-after-dream: true` and no native trigger, run two dream sends. No header holds a compaction field, and the thread list holds one dream thread — intent 23.
@@ -414,9 +467,4 @@ host that runs the schedule entry. The `dream-schedule` grammar is in [[cc-sessi
 ## Open questions
 
 - **Flat output names.** The collect relies on the full file name of each output in the file list.
-  Does the list keep each name of the form `<from>--<name>` in full? How does it list an output that
-  the agent writes two times in one session?
-
-- **The report of an error to the user.** The waiter and the background apply run with no user in
-  front of them. Apart from the log, how does a write-back error reach the user? A candidate: the
-  next `Stop` hook returns a message that names the error.
+  Does the list keep each name of the form `<from>--<name>` in full?
