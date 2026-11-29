@@ -214,7 +214,7 @@ test_services_hosts_and_mcp() {
   assert_contains "$env" 'api.linear.app'
   assert_contains "$env" 'mcp.linear.app'
   assert_contains "$env" 'type: limited'
-  assert_contains "$env" 'allowed_hosts: [api.linear.app, mcp.linear.app]'
+  assert_contains "$env" 'allowed_hosts: ["api.linear.app", "mcp.linear.app"]'
   local h
   for h in scribe dream; do
     assert_contains "$(cat "$ED/src/$h/agent.md")" 'mcp_toolset'
@@ -246,7 +246,7 @@ test_services_two_services_one_host_once() {
   setup_skills 'services:' '  - name: a' '    mcp: https://h.example.com/a' '    credential: mcp_oauth' \
     '  - {name: b, mcp: "https://h.example.com/b", credential: static_bearer, hosts: [h.example.com, x.example.com]}'
   ss_export_services "$PID" j > /dev/null
-  assert_contains "$(cat "$ED/src/environment.yaml")" 'allowed_hosts: [h.example.com, x.example.com]'
+  assert_contains "$(cat "$ED/src/environment.yaml")" 'allowed_hosts: ["h.example.com", "x.example.com"]'
   assert_eq 2 "$(grep -c 'type: mcp_toolset' "$ED/src/dream/agent.md")"
   assert_eq 2 "$(grep -c '^  - {type: url' "$ED/src/dream/agent.md")"
 }
@@ -254,7 +254,7 @@ test_services_two_services_one_host_once() {
 test_services_without_mcp_adds_hosts_only() {
   setup_skills 'services:' '  - name: s' '    credential: "env:S_KEY"' '    hosts: [api.s.example.com]'
   ss_export_services "$PID" j > /dev/null
-  assert_contains "$(cat "$ED/src/environment.yaml")" 'allowed_hosts: [api.s.example.com]'
+  assert_contains "$(cat "$ED/src/environment.yaml")" 'allowed_hosts: ["api.s.example.com"]'
   assert_not_contains "$(cat "$ED/src/scribe/agent.md")" 'mcp'
   assert_not_contains "$(cat "$ED/src/scribe/agent.md")" 'always_allow}}}'
   assert_file "$ED/src/vault.yaml"
@@ -270,7 +270,7 @@ config:
   type: cloud
   networking:
     type: limited
-    allowed_hosts: [api.linear.app, mcp.linear.app]
+    allowed_hosts: ["api.linear.app", "mcp.linear.app"]
   other: 1
 metadata: {x: y}' "$(cat "$ED/src/environment.yaml")"
 }
@@ -305,10 +305,50 @@ test_networking_not_limited_exit5() {
   assert_exit 5 ss_export_services "$PID" j
 }
 
-test_environment_with_allowed_hosts_exit5() {
+test_environment_with_allowed_hosts_flow_merges() {
   setup_skills "${LINEAR_SERVICE[@]}"
-  echo 'config: {type: cloud, networking: {type: limited, allowed_hosts: [x.example.com]}}' > "$ED/src/environment.yaml"
+  echo 'config: {type: cloud, networking: {type: limited, allowed_hosts: ["x.example.com", api.linear.app]}}' > "$ED/src/environment.yaml"
+  ss_export_services "$PID" j > /dev/null
+  assert_eq 'config: {type: cloud, networking: {type: limited, allowed_hosts: ["x.example.com", api.linear.app, "mcp.linear.app"]}}' "$(cat "$ED/src/environment.yaml")"
+}
+
+test_environment_with_allowed_hosts_block_merges() {
+  setup_skills "${LINEAR_SERVICE[@]}"
+  printf '%s\n' 'name: n' 'config:' '  type: cloud' '  networking:' '    allowed_hosts: [x.example.com]' '    type: limited' \
+    > "$ED/src/environment.yaml"
+  ss_export_services "$PID" j > /dev/null
+  assert_eq 'name: n
+config:
+  type: cloud
+  networking:
+    allowed_hosts: [x.example.com, "api.linear.app", "mcp.linear.app"]
+    type: limited' "$(cat "$ED/src/environment.yaml")"
+}
+
+test_environment_with_allowed_hosts_block_list_exit5() {
+  setup_skills "${LINEAR_SERVICE[@]}"
+  printf '%s\n' 'config:' '  networking:' '    type: limited' '    allowed_hosts:' '      - x.example.com' > "$ED/src/environment.yaml"
   assert_exit 5 ss_export_services "$PID" j
+}
+
+test_wildcard_host_is_quoted() {
+  setup_skills 'services:' '  - {name: a, credential: "env:K", hosts: ["*.x.com"]}'
+  ss_export_services "$PID" j > /dev/null
+  assert_contains "$(cat "$ED/src/environment.yaml")" 'allowed_hosts: ["*.x.com"]'
+}
+
+test_duplicate_service_name_exit6() {
+  setup_skills 'services:' '  - {name: a, credential: "env:K", hosts: [h.com]}' '  - {name: a, credential: "env:J", hosts: [g.com]}'
+  assert_exit 6 ss_export_services "$PID" j
+  assert_contains "$(cat "$SS_LOG")" 'ERROR service-invalid'
+}
+
+test_plugin_skill_numeric_version_sort() {
+  setup_skills 'skills: ["p:k"]'
+  mk_skill "$HOME/.claude/plugins/cache/m/p/1.9.0/skills/k" NINE
+  mk_skill "$HOME/.claude/plugins/cache/m/p/1.10.0/skills/k" TEN
+  ss_export_skills "$PID" j "$HOME/r"
+  assert_eq TEN "$(cat "$ED/src/skills/p-k/SKILL.md")"
 }
 
 test_helper_without_tools_block_exit5() {
@@ -355,7 +395,7 @@ body' "$(cat "$ED/src/scribe/agent.md")"
 test_services_url_with_ampersand_and_port() {
   setup_skills 'services:' '  - {name: a, mcp: "https://h.example.com:8443/m?x=1&y=2", credential: static_bearer}'
   ss_export_services "$PID" j > /dev/null
-  assert_contains "$(cat "$ED/src/environment.yaml")" 'allowed_hosts: [h.example.com]'
+  assert_contains "$(cat "$ED/src/environment.yaml")" 'allowed_hosts: ["h.example.com"]'
   assert_contains "$(cat "$ED/src/scribe/agent.md")" 'url: "https://h.example.com:8443/m?x=1&y=2"'
 }
 

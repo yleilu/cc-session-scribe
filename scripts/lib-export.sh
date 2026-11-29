@@ -116,9 +116,12 @@ ss_skill_resolve() {
   local d m
   case $2 in
     *:*)
+      # The version is the dir two levels above skills/<skill>. Sort by its numeric parts.
       m=$(for d in "$HOME/.claude/plugins/cache"/*/"${2%%:*}"/*/skills/"${2#*:}"; do
-        [ -f "$d/SKILL.md" ] && printf '%s\n' "$d"
-      done | LC_ALL=C sort | tail -n 1)
+        [ -f "$d/SKILL.md" ] || continue
+        printf '%s\t%s\n' "$(basename "$(dirname "$(dirname "$d")")")" "$d"
+      done | awk -F'\t' '{ split($1, p, "."); printf "%09d%09d%09d\t%s\n", p[1] + 0, p[2] + 0, p[3] + 0, $2 }' |
+        LC_ALL=C sort | tail -n 1 | cut -f2-)
       [ -n "$m" ] || return 1
       printf '%s\n' "$m"
       ;;
@@ -238,19 +241,50 @@ _SS_JQ_SERVICES='
        ("H " + ($u | capture("^https?://(?<h>[^/:?#]+)").h | if okhost then . else error("mcp host") end))
      else empty end)'
 
-# _ss_env_add_hosts <file> <host-list>: add allowed_hosts under limited networking. The two
-# forms: flow "config: {... networking: {type: limited} ...}" and a block "config:" with
-# "  networking:" and "    type: limited". Exit 3 on each other form.
+# _ss_env_add_hosts <file> <host>...: add each host, quoted, to allowed_hosts under limited
+# networking, without a duplicate. The two forms: flow "config: {... networking: {type: limited}
+# ...}" and a block "config:" with "  networking:" and "    type: limited". An existing flat
+# list "allowed_hosts: [a, b]" in either form gets the new hosts. Exit 3 on each other form.
 _ss_env_add_hosts() {
-  local tmp
-  tmp=$(mktemp "$(dirname "$1")/.env.XXXXXX") || return 1
-  if HOSTS="$2" awk '
+  local tmp merge=0 file="$1"
+  shift
+  grep -q 'allowed_hosts:' "$file" && merge=1
+  tmp=$(mktemp "$(dirname "$file")/.env.XXXXXX") || return 1
+  if MERGE="$merge" HOSTS="$(printf '%s\n' "$@")" awk '
     function leading(s) { match(s, /^ */); return RLENGTH }
-    /allowed_hosts/ { exit 3 }
-    /^config:[ \t]*\{/ && index($0, "networking: {type: limited}") {
+    function merge(inner,   n, a, i, t, u, out, m, hs, h) {
+      n = split(inner, a, ",")
+      out = ""
+      for (i = 1; i <= n; i++) {
+        t = a[i]; gsub(/^[ \t]+|[ \t]+$/, "", t)
+        if (t == "") continue
+        out = out (out == "" ? "" : ", ") t
+        u = t; gsub(/^["\047]|["\047]$/, "", u); seen[u] = 1
+      }
+      m = split(ENVIRON["HOSTS"], hs, "\n")
+      for (i = 1; i <= m; i++) {
+        h = hs[i]
+        if (h == "" || (h in seen)) continue
+        out = out (out == "" ? "" : ", ") "\"" h "\""
+        seen[h] = 1
+      }
+      return out
+    }
+    /allowed_hosts:[ \t]*(#.*)?$/ { bad = 1 }
+    /^config:[ \t]*\{/ && index($0, "networking: {type: limited") {
+      k = index($0, "allowed_hosts: [")
+      if (k) {
+        st = k + length("allowed_hosts: [")
+        e = index(substr($0, st), "]")
+        if (!e) { bad = 1; print; next }
+        print substr($0, 1, st - 1) merge(substr($0, st, e - 1)) substr($0, st + e - 1)
+        done = 1
+        next
+      }
       pat = "networking: {type: limited}"
       i = index($0, pat)
-      print substr($0, 1, i - 1) "networking: {type: limited, allowed_hosts: [" ENVIRON["HOSTS"] "]}" substr($0, i + length(pat))
+      if (ENVIRON["MERGE"] == 1 || !i) { bad = 1; print; next }
+      print substr($0, 1, i - 1) "networking: {type: limited, allowed_hosts: [" merge("") "]}" substr($0, i + length(pat))
       done = 1
       next
     }
@@ -261,15 +295,20 @@ _ss_env_add_hosts() {
     innet && /^[ \t]*(#.*)?$/ { print; next }
     innet && leading($0) <= 2 { innet = 0 }
     innet && leading($0) > 4 { bad = 1 }
-    innet && /^    type: limited[ \t]*$/ {
-      print
-      print "    allowed_hosts: [" ENVIRON["HOSTS"] "]"
+    innet && /^    allowed_hosts: \[.*\][ \t]*$/ {
+      st = index($0, "[")
+      print "    allowed_hosts: [" merge(substr($0, st + 1, length($0) - st - 1 - (match($0, /[ \t]+$/) ? RLENGTH : 0) + 0)) "]"
       done = 1
       next
     }
+    innet && /^    type: limited[ \t]*$/ {
+      print
+      if (ENVIRON["MERGE"] != 1) { print "    allowed_hosts: [" merge("") "]"; done = 1 }
+      next
+    }
     { print }
-    END { exit (done && !bad ? 0 : 3) }' "$1" > "$tmp"; then
-    mv "$tmp" "$1"
+    END { exit (done && !bad ? 0 : 3) }' "$file" > "$tmp"; then
+    mv "$tmp" "$file"
   else
     rm -f "$tmp"
     return 3
@@ -320,14 +359,19 @@ _ss_fm_add_tools() {
 # write src/vault.yaml. Prints "src/vault.yaml", or nothing for a job with no service.
 # Exit 5: a file form that this function cannot edit. Exit 6: a bad service value.
 ss_export_services() {
-  local pid="$1" job="$2" dir src out hosts servers hf items block tag a b first=1 env
+  local pid="$1" job="$2" dir src out hosts hf items block tag a b
   dir=$(ss_export_dir "$pid" "$job") || return 1
   src="$dir/src"
   out=$(jq -r "$_SS_JQ_SERVICES" "$dir/keys.json") || { ss_log "$pid" "$job" ERROR service-invalid; return 6; }
   [ -n "$out" ] || return 0
-  hosts=$(printf '%s\n' "$out" | awk '$1 == "H" && !seen[$2]++ { printf "%s%s", (n++ ? ", " : ""), $2 }')
-  if [ -n "$hosts" ]; then
-    _ss_env_add_hosts "$src/environment.yaml" "$hosts" ||
+  if printf '%s\n' "$out" | awk '$1 == "V" && seen[$2]++ { d = 1 } END { exit !d }'; then
+    ss_log "$pid" "$job" ERROR service-invalid name-duplicate
+    return 6
+  fi
+  hosts=()
+  while read -r tag a; do [ "$tag" = H ] && hosts+=("$a"); done < <(printf '%s\n' "$out" | awk '$1 == "H" && !seen[$2]++')
+  if [ "${#hosts[@]}" -gt 0 ]; then
+    _ss_env_add_hosts "$src/environment.yaml" "${hosts[@]}" ||
       { ss_log "$pid" "$job" ERROR environment-networking-form; return 5; }
   fi
   items=() block=''
