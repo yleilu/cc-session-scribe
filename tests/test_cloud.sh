@@ -165,26 +165,59 @@ test_last_turn_failed_cases() {
   assert_exit 0 ss_last_turn_failed "$(fixture events-s6.jsonl)"
 }
 
-test_last_turn_failed_session_error() {
+# ev <file> <type>...: write events; "idle:<reason>" is a status_idle with that stop reason.
+ev() {
+  local f="$1" t
+  shift
+  : > "$f"
+  for t in "$@"; do
+    case "$t" in
+      idle:*) printf '{"type":"session.status_idle","stop_reason":{"type":"%s"},"processed_at":"t"}\n' "${t#idle:}" >> "$f" ;;
+      *) printf '{"type":"%s","processed_at":"t"}\n' "$t" >> "$f" ;;
+    esac
+  done
+}
+
+test_last_turn_failed_after_last_message_only() {
   load_lib
   local f="$HOME/ev.jsonl"
-  {
-    echo '{"type":"user.message","processed_at":"t1"}'
-    echo '{"type":"session.status_idle","stop_reason":{"type":"end_turn"},"processed_at":"t2"}'
-    echo '{"type":"user.message","processed_at":"t3"}'
-    echo '{"type":"session.error","processed_at":"t4"}'
-  } > "$f"
+  # a failed idle before the last message does not count
+  ev "$f" user.message idle:budget_reached user.message idle:end_turn
+  assert_exit 1 ss_last_turn_failed "$f"
+  # an ok idle before the last message does not hide a failed idle after it
+  ev "$f" user.message idle:end_turn user.message idle:budget_reached
   assert_exit 0 ss_last_turn_failed "$f"
-  # an error before the last message does not count, and an ok idle ends the turn
-  {
-    echo '{"type":"user.message","processed_at":"t1"}'
-    echo '{"type":"session.error","processed_at":"t2"}'
-    echo '{"type":"user.message","processed_at":"t3"}'
-    echo '{"type":"session.status_idle","stop_reason":{"type":"end_turn"},"processed_at":"t4"}'
-  } > "$f"
+  # no idle after the last message: still running, never use an earlier failed idle
+  ev "$f" user.message idle:budget_reached user.message agent.message
+  assert_exit 1 ss_last_turn_failed "$f" running
+  assert_exit 1 ss_last_turn_failed "$f"
+  # no message and an empty file are not failed
+  ev "$f" idle:budget_reached
   assert_exit 1 ss_last_turn_failed "$f"
   : > "$f"
   assert_exit 1 ss_last_turn_failed "$f"
+}
+
+test_last_turn_failed_session_error() {
+  load_lib
+  local f="$HOME/ev.jsonl"
+  # an error before an ok idle does not count
+  ev "$f" user.message session.error idle:end_turn
+  assert_exit 1 ss_last_turn_failed "$f"
+  assert_exit 1 ss_last_turn_failed "$f" idle
+  # an error with no idle after it: failed when the status is not running
+  ev "$f" user.message session.error
+  assert_exit 0 ss_last_turn_failed "$f" idle
+  assert_exit 0 ss_last_turn_failed "$f" terminated
+  assert_exit 0 ss_last_turn_failed "$f"
+  # the session keeps running after the error
+  assert_exit 1 ss_last_turn_failed "$f" running
+  # an error before the last message does not count
+  ev "$f" user.message session.error user.message idle:end_turn
+  assert_exit 1 ss_last_turn_failed "$f" idle
+  # a failed idle fails the turn also with an error
+  ev "$f" user.message session.error idle:budget_reached
+  assert_exit 0 ss_last_turn_failed "$f" idle
 }
 
 test_all_processed() {
@@ -251,4 +284,59 @@ test_cred_state_no_vault_is_applied() {
   mk_job "$root" jobC 'services:' '  - name: linear' '    hosts: [api.linear.app]'
   assert_eq applied "$(ss_cred_state P jobC "$root/.claude/agents/jobC")"
   assert_eq 0 "$(stub_ant_count beta:vaults:credentials.list)"
+}
+
+test_cred_state_ant_failure_prints_nothing() {
+  load_lib
+  local root="$HOME/r" out rc=0
+  mk_job "$root" jobB 'services:' '  - name: linear' '    hosts: [api.linear.app]'
+  mk_lock P jobB
+  stub_ant_reply beta:vaults:credentials.list - 5 <<< ''
+  out=$(ss_cred_state P jobB "$root/.claude/agents/jobB") || rc=$?
+  assert_ne 0 "$rc"
+  assert_eq '' "$out"
+  # the same under pipefail set by the caller
+  rc=0
+  stub_ant_reply beta:vaults:credentials.list - 5 <<< ''
+  out=$(set +o pipefail; ss_cred_state P jobB "$root/.claude/agents/jobB") || rc=$?
+  assert_ne 0 "$rc"
+  assert_eq '' "$out"
+}
+
+test_cred_state_unreadable_lead_prints_nothing() {
+  load_lib
+  local out rc=0
+  mkdir -p "$HOME/x"
+  printf -- '---\nno closing\n' > "$HOME/x/agent.md"
+  out=$(ss_cred_state P j "$HOME/x") || rc=$?
+  assert_ne 0 "$rc"
+  assert_eq '' "$out"
+}
+
+test_fingerprint_ant_failure() {
+  load_lib
+  local out rc=0
+  stub_ant_reply beta:memory-stores:memories.list - 5 <<< ''
+  out=$(ss_store_fingerprint memstore_01TEST1) || rc=$?
+  assert_ne 0 "$rc"
+  assert_eq '' "$out"
+}
+
+test_cost_missing_path_is_error() {
+  load_lib
+  local rc=0 out
+  out=$(ss_cost_cents '{"status":"idle"}') || rc=$?
+  assert_ne 0 "$rc"
+  assert_eq '' "$out"
+  rc=0
+  out=$(ss_budget_cents '{"usage":{"list_cost":{"amount":"3"}}}') || rc=$?
+  assert_ne 0 "$rc"
+  assert_eq '' "$out"
+  rc=0
+  ss_at_budget '{"usage":{"list_cost":{"amount":"3"}}}' || rc=$?
+  assert_eq 2 "$rc"
+  rc=0
+  ss_at_budget '{"budget":{"max_list_cost":{"amount":"3"}}}' || rc=$?
+  assert_eq 2 "$rc"
+  assert_contains "$(cat "$SS_LOG")" session-json-missing
 }

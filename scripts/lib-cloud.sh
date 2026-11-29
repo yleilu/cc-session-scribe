@@ -103,19 +103,32 @@ ss_session_status() {
   printf '%s' "$1" | jq -r '.status'
 }
 
+# _ss_amount <json> <path-name> <jq-path>: a cents amount. A missing path is an error.
+_ss_amount() {
+  local v
+  v=$(printf '%s' "$1" | jq -er "$3 | select(. != null) | tonumber") || {
+    ss_log - - session-json-missing "path=$2"
+    return 1
+  }
+  printf '%s\n' "$v"
+}
+
 # ss_cost_cents <json>: the list cost so far, in cents.
 ss_cost_cents() {
-  printf '%s' "$1" | jq -r '.usage.list_cost.amount'
+  _ss_amount "$1" usage.list_cost.amount .usage.list_cost.amount
 }
 
 # ss_budget_cents <json>: the budget limit, in cents.
 ss_budget_cents() {
-  printf '%s' "$1" | jq -r '.budget.max_list_cost.amount'
+  _ss_amount "$1" budget.max_list_cost.amount .budget.max_list_cost.amount
 }
 
-# ss_at_budget <json>: exit 0 when the cost is at or above the budget.
+# ss_at_budget <json>: exit 0 when the cost is at or above the budget. Exit 2 on a missing path.
 ss_at_budget() {
-  printf '%s' "$1" | jq -e '(.usage.list_cost.amount | tonumber) >= (.budget.max_list_cost.amount | tonumber)' >/dev/null
+  local c b
+  c=$(ss_cost_cents "$1") || return 2
+  b=$(ss_budget_cents "$1") || return 2
+  [ "$c" -ge "$b" ]
 }
 
 # ss_child_threads <sid>: the count of threads other than the primary thread.
@@ -130,15 +143,22 @@ ss_events() {
   ss_ant_list beta:sessions:events list --session-id "$1"
 }
 
-# ss_last_turn_failed <events-file>: exit 0 when the last turn failed (D12).
-# The last session.status_idle has a stop reason outside SS_OK_STOP_REASONS,
-# or a session.error comes after the last user.message.
+# ss_last_turn_failed <events-file> [<session-status>]: exit 0 when the last turn failed (D12).
+# Only the events after the last user.message count. When a session.status_idle follows it,
+# the turn failed when the last such idle has a stop reason outside SS_OK_STOP_REASONS.
+# A session.error before an ok idle does not count. With no idle after the message, the turn
+# is still running, and it failed only on a session.error while the status is not "running".
 ss_last_turn_failed() {
-  jq -sre --arg ok " $SS_OK_STOP_REASONS " '
+  jq -sre --arg ok " $SS_OK_STOP_REASONS " --arg st "${2:-}" '
     (map(.type) | rindex("user.message")) as $u
-    | ([.[] | select(.type == "session.status_idle")] | last) as $idle
-    | (($idle != null and ($ok | contains(" " + ($idle.stop_reason.type // "") + " ") | not))
-       or ($u != null and ([.[$u:][] | select(.type == "session.error")] | length) > 0))
+    | if $u == null then false else
+        .[$u:] as $t
+        | ([$t[] | select(.type == "session.status_idle")] | last) as $idle
+        | if $idle != null
+          then ($ok | contains(" " + ($idle.stop_reason.type // "") + " ") | not)
+          else ($st != "running" and ([$t[] | select(.type == "session.error")] | length) > 0)
+          end
+      end
   ' "$1" >/dev/null
 }
 
@@ -151,21 +171,27 @@ ss_all_processed() {
 # It reads the list only: no --view, no memory retrieve (scribe intent 8).
 ss_store_fingerprint() {
   local rows
+  local lines
   rows=$(ss_ant_list beta:memory-stores:memories list --memory-store-id "$1" --path-prefix /) || return 1
-  printf '%s\n' "$rows" | jq -r 'select(.path != null) | "\(.path) \(.content_sha256)"' | LC_ALL=C sort | ss_hash
+  lines=$(printf '%s\n' "$rows" | jq -r 'select(.path != null) | "\(.path) \(.content_sha256)"') || return 1
+  lines=$(printf '%s\n' "$lines" | LC_ALL=C sort) || return 1
+  printf '%s\n' "$lines" | ss_hash
 }
 
 # --- Credential state ---
 # ss_cred_state <project-id> <job> <job-dir>: prints applied or needs-credential.
 ss_cred_state() {
-  local names vault creds name
-  names=$(ss_fm_json "$3/agent.md" | jq -r '(.services // [])[] | .name') || return $?
-  vault=$(ss_lock_ids "$1" "$2" | jq -r '.vault // empty')
+  local fm names vault ids rows creds name
+  fm=$(ss_fm_json "$3/agent.md") || return $?
+  names=$(printf '%s\n' "$fm" | jq -r '(.services // [])[] | .name') || return 1
+  ids=$(ss_lock_ids "$1" "$2") || return 1
+  vault=$(printf '%s\n' "$ids" | jq -r '.vault // empty') || return 1
   if [ -z "$names" ] || [ -z "$vault" ]; then
     echo applied
     return 0
   fi
-  creds=$(ss_ant_list beta:vaults:credentials list --vault-id "$vault" | jq -r '.display_name // empty') || return 1
+  rows=$(ss_ant_list beta:vaults:credentials list --vault-id "$vault") || return 1
+  creds=$(printf '%s\n' "$rows" | jq -r '.display_name // empty') || return 1
   while IFS= read -r name; do
     printf '%s\n' "$creds" | grep -Fxq -- "$name" || {
       echo needs-credential
