@@ -390,3 +390,23 @@ test_export_rel_outside_state_dir_starts_dotdot() {
   case "$(ss_export_dir_rel P j)" in ../*) ;; *) fail "no ../ start: $(ss_export_dir_rel P j)" ;; esac
   assert_eq "$(ss_export_dir_rel P j)" "$(ss_export_key P j)"
 }
+
+# The real platform ends an interrupted turn with session.status_idle end_turn (Task 25, E11).
+# A user.interrupt after the last user.message makes the turn failed.
+test_last_turn_failed_interrupt() {
+  load_lib
+  local f="$HOME/ev.jsonl"
+  ev "$f" user.message agent.thread_message_sent user.interrupt idle:end_turn
+  assert_exit 0 ss_last_turn_failed "$f" idle
+  # an interrupt before the last message does not count
+  ev "$f" user.message user.interrupt idle:end_turn user.message idle:end_turn
+  assert_exit 1 ss_last_turn_failed "$f" idle
+}
+
+# Positive twin: the same turn with no interrupt is not failed.
+test_last_turn_ok_without_interrupt() {
+  load_lib
+  local f="$HOME/ev.jsonl"
+  ev "$f" user.message agent.thread_message_sent idle:end_turn
+  assert_exit 1 ss_last_turn_failed "$f" idle
+}

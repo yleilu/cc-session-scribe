@@ -182,13 +182,16 @@ ss_events() {
 # the turn failed when the last such idle has a stop reason outside SS_OK_STOP_REASONS.
 # A session.error before an ok idle does not count. With no idle after the message, the turn
 # is still running, and it failed only on a session.error while the status is not "running".
+# A user.interrupt after the message makes the turn failed: the API ends an interrupted turn with
+# the stop reason end_turn (seen on the real platform, Task 25 E11).
 ss_last_turn_failed() {
   jq -sre --arg ok " $SS_OK_STOP_REASONS " --arg st "${2:-}" '
     (map(.type) | rindex("user.message")) as $u
     | if $u == null then false else
         .[$u:] as $t
         | ([$t[] | select(.type == "session.status_idle")] | last) as $idle
-        | if $idle != null
+        | if any($t[]; .type == "user.interrupt") then true
+          elif $idle != null
           then ($ok | contains(" " + ($idle.stop_reason.type // "") + " ") | not)
           else ($st != "running" and ([$t[] | select(.type == "session.error")] | length) > 0)
           end
