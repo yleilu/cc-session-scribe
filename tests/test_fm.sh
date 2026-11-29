@@ -181,11 +181,15 @@ test_schedule_grammar() {
   assert_eq 'times 08:00 20:00' "$(ss_schedule_parse '08:00, 20:00')"
   assert_eq 'times 08:00 20:00' "$(ss_schedule_parse '08:00,20:00')"
   assert_eq 'times 08:00 14:00 20:00 02:00' "$(ss_schedule_parse '6h @ 08:00')"
-  assert_eq 'times 08:00 13:00 18:00 23:00 04:00' "$(ss_schedule_parse '5h@08:00')"
-  assert_eq 'times 00:00 00:30' "$(ss_schedule_parse '30m @ 00:00' | cut -d' ' -f1-3)"
+  assert_eq 'times 08:00 16:00 00:00' "$(ss_schedule_parse '8h@08:00')"
+  local t
+  t=$(ss_schedule_parse '30m @ 00:00')
+  assert_eq 49 "$(printf '%s\n' "$t" | wc -w | tr -d ' ')"
+  assert_eq 23:30 "${t##* }"
+  assert_eq 'times 00:00 00:30' "$(printf '%s\n' "$t" | cut -d' ' -f1-3)"
   local bad
   for bad in 25:00 8:00 0h '6h @ 25:00' '08:00,' 5msg '' '1d @ 08:00' '6h @ 08:00 @ 09:00' \
-    '08:00 @ 6h' '08:60' 06h5 '-6h'; do
+    '08:00 @ 6h' '08:60' 06h5 '-6h' '7h @ 08:00' '5h@08:00' '48h @ 08:00' '1441m @ 08:00'; do
     assert_exit 2 ss_schedule_parse "$bad"
   done
 }
@@ -193,4 +197,33 @@ test_schedule_grammar() {
 test_fw_keys_list() {
   load_lib
   assert_eq 'cc-session-scribe scribe-cadence dream-schedule worktrees sync write-back skills services compact-after-dream compact-at session-budget-usd monthly-budget-usd template deny' "$SS_FW_KEYS"
+}
+
+test_fm_noframework_key_forms_end_block() {
+  load_lib
+  local f="$HOME/k.md" form j
+  for form in 'foo.bar: 1' 'my key: 2' 'é: 3'; do
+    printf -- '---\nsync:\n  - a\n%s\ntemplate: t@v1\nname: n\n---\nbody\n' "$form" > "$f"
+    j=$(ss_fm_json "$f")
+    assert_eq a "$(printf '%s' "$j" | jq -r '.sync[0]')" "$form"
+    assert_eq t@v1 "$(printf '%s' "$j" | jq -r '.template')" "$form"
+    ss_fm_strip "$f" > "$HOME/k.out"
+    printf -- '---\n%s\nname: n\n---\nbody\n' "$form" > "$HOME/k.want"
+    cmp -s "$HOME/k.out" "$HOME/k.want" || { diff "$HOME/k.out" "$HOME/k.want" >&2; fail "strip [$form]"; }
+  done
+}
+
+test_fm_crlf_is_exit_3() {
+  load_lib
+  local rc=0
+  printf -- '---\r\nsync: [a]\r\n---\r\nbody\r\n' > "$HOME/c.md"
+  ss_fm_json "$HOME/c.md" >/dev/null || rc=$?
+  assert_eq 3 "$rc"
+  assert_eq 'CRLF line endings' "$SS_FM_ERR"
+  rc=0
+  ss_fm_strip "$HOME/c.md" >/dev/null || rc=$?
+  assert_eq 3 "$rc"
+  # positive: the same text with LF endings reads
+  printf -- '---\nsync: [a]\n---\nbody\n' > "$HOME/l.md"
+  assert_eq a "$(ss_fm_value "$HOME/l.md" sync | jq -r '.[0]')"
 }

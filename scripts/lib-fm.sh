@@ -213,6 +213,7 @@ BEGIN {
     }
     next
   }
+  if ($0 !~ /^[ \t#-]/ && $0 != "") { finish_key(); next }
   if (cur == "") next
   if ($0 ~ /^[ \t]*$/) next
   if ($0 ~ /^ *\t/) fail("a tab in the indent")
@@ -278,6 +279,17 @@ BEGIN {
 END { flush(); if (state == 1) exit 3 }
 '
 
+# _ss_fm_crlf <file>: exit 3 with SS_FM_ERR when line 1 is "---" with a CR.
+_ss_fm_crlf() {
+  local first=""
+  IFS= read -r first < "$1" || true
+  if [ "$first" = "---"$'\r' ]; then
+    SS_FM_ERR="CRLF line endings"
+    return 3
+  fi
+  return 0
+}
+
 # ss_fm_block <file>: the lines between the first two --- lines.
 # Exit 3 when the opening --- has no closing ---. Empty output when line 1 is not ---.
 ss_fm_block() {
@@ -299,6 +311,7 @@ _ss_fm_parse() {
     SS_FM_ERR="cannot read $1"
     return 1
   fi
+  _ss_fm_crlf "$1" || return 3
   blk=$(ss_fm_block "$1") || rc=$?
   if [ "$rc" != 0 ]; then
     SS_FM_ERR="the frontmatter has no closing ---"
@@ -338,6 +351,8 @@ ss_fm_value() {
 # Exit 3 when the frontmatter has no closing line.
 ss_fm_strip() {
   [ -r "$1" ] || return 1
+  SS_FM_ERR=""
+  _ss_fm_crlf "$1" || return 3
   awk -v keys="$SS_FW_KEYS" "$_SS_FM_AWK_STRIP" "$1"
 }
 
@@ -423,6 +438,7 @@ ss_schedule_parse() {
       [[ $right =~ $_SS_RE_HHMM ]] || return 2
       a=$((10#${BASH_REMATCH[1]} * 60 + 10#${BASH_REMATCH[2]}))
       if [ "$u" = h ]; then step=$((n * 60)); else step=$n; fi
+      [ $((1440 % step)) -eq 0 ] || return 2
       out=""
       t=$a
       while [ "$t" -lt $((a + 1440)) ]; do
