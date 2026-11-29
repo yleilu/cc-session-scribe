@@ -119,6 +119,32 @@ test_skill_export_applies_deny_list() {
   assert_no_file "$ED/src/skills/s/secret.txt"
 }
 
+test_skill_export_fails_on_scalar_deny() {
+  setup_skills 'skills: [s]' 'deny: secret*'
+  mk_skill "$HOME/.claude/skills/s" G
+  echo k > "$HOME/.claude/skills/s/secret.txt"
+  assert_exit 5 ss_export_skills "$PID" j "$HOME/r"
+  assert_no_file "$ED/src/skills/s/secret.txt"
+  rc=0
+  ss_skill_hash "$HOME/r" "$(cat "$ED/keys.json")" > /dev/null || rc=$?
+  assert_ne 0 "$rc"
+}
+
+test_skill_export_fails_on_nested_deny_member() {
+  setup_skills 'skills: [s]' 'deny: [secret*]'
+  # The lead parser refuses a nested list (ss_export exit 3), so write the keys file directly.
+  jq -c '.deny = [["secret*"]]' "$ED/keys.json" > "$ED/keys.new" && mv "$ED/keys.new" "$ED/keys.json"
+  mk_skill "$HOME/.claude/skills/s" G
+  echo k > "$HOME/.claude/skills/s/secret.txt"
+  assert_exit 5 ss_export_skills "$PID" j "$HOME/r"
+  assert_no_file "$ED/src/skills/s/secret.txt"
+  rc=0
+  ss_skill_hash "$HOME/r" "$(cat "$ED/keys.json")" > /dev/null || rc=$?
+  assert_ne 0 "$rc"
+  # a list of strings still works
+  assert_exit 0 ss_skill_hash "$HOME/r" '{"skills":["s"],"deny":["secret*"]}'
+}
+
 test_skill_export_copies_a_symlinked_skill_dir() {
   setup_skills 'skills: [s]'
   mk_skill "$HOME/real/s" G

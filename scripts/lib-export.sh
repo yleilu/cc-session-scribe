@@ -106,9 +106,12 @@ _ss_skill_names() {
   [ "${PIPESTATUS[1]}" = 0 ] || return 1
 }
 
-# _ss_deny_extras <keys-json>: the extra deny patterns of the job, one per line.
+# _ss_deny_extras <keys-json>: the extra deny patterns of the job, one per line. Exit nonzero
+# when the keys do not parse, deny is not a list, or a member is not a string (fail closed).
 _ss_deny_extras() {
-  printf '%s' "$1" | jq -r '(.deny // []) | .[] | strings'
+  printf '%s' "$1" | jq -r '(.deny // [])
+    | if type != "array" then error("deny-not-list") else .[] end
+    | if type == "string" then . else error("deny-member-not-string") end'
 }
 
 # ss_skill_resolve <project-root> <name>: print the skill dir. Exit 1 when no dir has a SKILL.md.
@@ -142,10 +145,11 @@ _ss_skill_files() {
 # ss_skill_hash <project-root> <keys-json>: one hash of each declared skill dir, minus the
 # deny list. Prints nothing when the job declares no skill. Exit 1 when a skill does not resolve.
 ss_skill_hash() {
-  local names name dir f rel acc='' extras=() e
+  local names name dir f rel acc='' extras=() e dx
   names=$(_ss_skill_names "$2") || return 1
   [ -n "$names" ] || return 0
-  while IFS= read -r e; do extras+=("$e"); done < <(_ss_deny_extras "$2")
+  dx=$(_ss_deny_extras "$2" 2>/dev/null) || { echo "deny is not a list of strings" >&2; return 1; }
+  while IFS= read -r e; do [ -n "$e" ] && extras+=("$e"); done <<< "$dx"
   while IFS= read -r name; do
     dir=$(ss_skill_resolve "$1" "$name") || { echo "skill not found: $name" >&2; return 1; }
     acc="$acc@ $name"$'\n'
@@ -188,13 +192,14 @@ _ss_fm_has_key() {
 # into each helper that gets a skill. Exit 4: a skill does not resolve. Exit 5: a name or a
 # helper file that this function cannot use.
 ss_export_skills() {
-  local pid="$1" job="$2" dir src keys names name sdir dn f rel hf h list line extras=() e
+  local pid="$1" job="$2" dir src keys names name sdir dn f rel hf h list line extras=() e dx
   dir=$(ss_export_dir "$pid" "$job") || return 1
   src="$dir/src"
   keys=$(cat "$dir/keys.json") || return 1
   names=$(_ss_skill_names "$keys") || { ss_log "$pid" "$job" ERROR skill-name-invalid; return 5; }
   [ -n "$names" ] || return 0
-  while IFS= read -r e; do extras+=("$e"); done < <(_ss_deny_extras "$keys")
+  dx=$(_ss_deny_extras "$keys" 2>/dev/null) || { ss_log "$pid" "$job" ERROR deny-invalid; return 5; }
+  while IFS= read -r e; do [ -n "$e" ] && extras+=("$e"); done <<< "$dx"
   while IFS= read -r name; do
     sdir=$(ss_skill_resolve "$3" "$name") || { ss_log "$pid" "$job" ERROR skill-missing "name=$name"; return 4; }
     dn="${name//:/-}"

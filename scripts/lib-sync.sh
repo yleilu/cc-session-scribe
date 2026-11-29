@@ -99,24 +99,58 @@ ss_sync_list() {
 }
 
 # --- The redaction (a fixed list that the framework keeps) ---
-# A private key block runs from its BEGIN line to its END line, on one line or across lines.
-# A block with no END runs to the end of the input. A line that lies whole in a block goes.
+# A private key block (PEM, or PGP "... PRIVATE KEY BLOCK") runs from its BEGIN marker to its END
+# marker, on one line or across lines, and becomes one [REDACTED]. A line that lies whole in a
+# block goes. When the next m lines after an open BEGIN hold no END, the BEGIN is a mention: only
+# its line is redacted from the marker on, and the lines after it stay. An open block at the end
+# of the input runs to the end. One state machine serves two modes:
+#   redact: print the redacted text.
+#   cut:    print "<bytes> <mentions>": the bytes up to the start of the BEGIN line of an open
+#           block at the end (the whole byte count when none is open), and the mention count.
+# A line waits in the queue q only while a block is open, so at most m + 1 lines wait.
 _SS_AWK_KEY_BLOCKS='
-  { s = $0; out = ""; was = inb
-    while (1) {
-      if (inb) {
-        if (match(s, /-----END [A-Z ]*PRIVATE KEY-----/)) { s = substr(s, RSTART + RLENGTH); inb = 0; continue }
-        s = ""; break
-      }
-      if (match(s, /-----BEGIN [A-Z ]*PRIVATE KEY-----/)) {
-        out = out substr(s, 1, RSTART - 1) "[REDACTED]"; s = substr(s, RSTART + RLENGTH); inb = 1; continue
-      }
-      out = out s; break
+  BEGIN { qh = 0; qt = 0; total = 0; BEG = "-----BEGIN [A-Z ]*PRIVATE KEY( BLOCK)?-----"; EN = "-----END [A-Z ]*PRIVATE KEY( BLOCK)?-----" }
+  function emit(t) { if (mode == "redact") print t }
+  function free(i) { delete q[i]; delete pos[i]; delete skip[i] }
+  function scan(k,   s, out) {
+    s = q[k]; out = ""
+    while (match(s, BEG)) {
+      out = out substr(s, 1, RSTART - 1) "[REDACTED]"; s = substr(s, RSTART + RLENGTH)
+      if (match(s, EN)) { s = substr(s, RSTART + RLENGTH); continue }
+      inb = 1; bs = k; pend = out
+      return
     }
-    if (!(was && out == "")) print out }'
+    out = out s
+    if (!(skip[k] && out == "")) emit(out)
+  }
+  function drain(eof,   k, i, found) {
+    while (1) {
+      if (!inb) {
+        if (qh >= qt) return
+        k = qh; scan(k)
+        if (!inb) free(k)
+        qh = k + 1
+        continue
+      }
+      found = 0
+      for (k = bs + 1; k < qt && k - bs <= m; k++) if (match(q[k], EN)) { found = k; break }
+      if (found) {
+        emit(pend)
+        for (i = bs; i < found; i++) free(i)
+        q[found] = substr(q[found], RSTART + RLENGTH); skip[found] = 1
+        inb = 0; qh = found
+        continue
+      }
+      if (qt - bs - 1 >= m) { emit(pend); mentions++; free(bs); inb = 0; qh = bs + 1; continue }
+      if (eof) { emit(pend); cut = pos[bs]; open = 1; qh = qt }
+      return
+    }
+  }
+  { pos[qt] = total; total += length($0) + 1; q[qt++] = $0; drain(0) }
+  END { drain(1); if (mode == "cut") print (open ? cut : total) + 0, mentions + 0 }'
 
 ss_redact() {
-  LC_ALL=C awk "$_SS_AWK_KEY_BLOCKS" | LC_ALL=C sed -E \
+  LC_ALL=C awk -v mode=redact -v m="$SS_KEY_BLOCK_MAX_LINES" "$_SS_AWK_KEY_BLOCKS" | LC_ALL=C sed -E \
     -e 's/sk-ant-[A-Za-z0-9_-]{8,}/[REDACTED]/g' \
     -e 's/github_pat_[A-Za-z0-9_]{20,}/[REDACTED]/g' \
     -e 's/gh[pousr]_[A-Za-z0-9]{20,}/[REDACTED]/g' \
@@ -126,25 +160,12 @@ ss_redact() {
 
 # --- Transcript parts ---
 
-# _ss_open_block_cut: stdin is whole lines. Prints the byte count up to the start of the line
-# of an open key block at the end, or the whole byte count when no block is open.
-_ss_open_block_cut() {
-  LC_ALL=C awk '
-    { s = $0; was = inb
-      while (1) {
-        if (inb) { if (match(s, /-----END [A-Z ]*PRIVATE KEY-----/)) { s = substr(s, RSTART + RLENGTH); inb = 0; continue } break }
-        if (match(s, /-----BEGIN [A-Z ]*PRIVATE KEY-----/)) { s = substr(s, RSTART + RLENGTH); inb = 1; continue }
-        break
-      }
-      if (inb && !was) cut = pos
-      pos += length($0) + 1 }
-    END { print (inb ? cut : pos) + 0 }'
-}
-
-# ss_part_end <file> <offset>: the end offset of the last complete line after the offset. A part
-# never ends inside an open key block: the end moves back to the start of its BEGIN line.
+# ss_part_end <file> <offset> [<project-id> <job>]: the end offset of the last complete line
+# after the offset. A part never ends inside an open key block: the end moves back to the start
+# of its BEGIN line. A BEGIN that is a mention (see the redaction) does not hold the end, and
+# the log gets redact-open-block.
 ss_part_end() {
-  local f="$1" off="$2" tmp size end
+  local f="$1" off="$2" tmp size end cut
   tmp=$(mktemp "${TMPDIR:-/tmp}/ss-part.XXXXXX") || return 1
   tail -c +$((off + 1)) "$f" > "$tmp" 2>/dev/null || { rm -f "$tmp"; return 1; }
   size=$(wc -c < "$tmp" | tr -d ' ')
@@ -153,7 +174,11 @@ ss_part_end() {
   else
     end=$((off + size - $(tail -n 1 "$tmp" | wc -c)))
   fi
-  [ "$end" -le "$off" ] || end=$((off + $(head -c $((end - off)) "$tmp" | _ss_open_block_cut)))
+  if [ "$end" -gt "$off" ]; then
+    cut=$(head -c $((end - off)) "$tmp" | LC_ALL=C awk -v mode=cut -v m="$SS_KEY_BLOCK_MAX_LINES" "$_SS_AWK_KEY_BLOCKS")
+    end=$((off + ${cut% *}))
+    [ "${cut#* }" = 0 ] || ss_log "${3:--}" "${4:--}" redact-open-block "path=$f" "count=${cut#* }"
+  fi
   rm -f "$tmp"
   printf '%s\n' "$end"
 }
@@ -232,7 +257,7 @@ _ss_plan_transcript() {
       start=$up
     fi
   fi
-  end=$(ss_part_end "$p" "$start") || return 0
+  end=$(ss_part_end "$p" "$start" "$1" "$2") || return 0
   [ "$end" -gt "$start" ] || return 0
   len=$((end - start))
   if [ "$len" -gt "$SS_UPLOAD_MAX" ]; then

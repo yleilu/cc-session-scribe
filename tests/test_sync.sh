@@ -392,6 +392,10 @@ test_sync_list_fails_closed_on_bad_deny() {
   out=$(ss_sync_list "$P" "$J" "$HOME/plain" 'not json') || rc=$?
   assert_ne 0 "$rc"
   assert_eq '' "$out"
+  rc=0
+  out=$(ss_sync_list "$P" "$J" "$HOME/plain" '{"sync":["~/extra"],"deny":[["secret*"]]}') || rc=$?
+  assert_ne 0 "$rc"
+  assert_eq '' "$out"
   assert_contains "$(ss_sync_list "$P" "$J" "$HOME/plain" '{"sync":["~/extra"],"deny":["secret*"]}')" notes.md
 }
 
@@ -436,4 +440,77 @@ test_plan_part_stops_before_open_block() {
   plan_of sid "$HOME/list"
   assert_eq 8 "$(col 5)"
   assert_eq "$(head -c 8 "$t" | ss_hash)" "$(col 6)"
+}
+
+# lines_file <file> <n>: append n JSONL lines.
+lines_file() {
+  local i=0
+  while [ "$i" -lt "$2" ]; do i=$((i + 1)); printf '{"n":%s}\n' "$i" >> "$1"; done
+}
+
+test_mention_begin_then_250_lines_uploads() {
+  load_lib
+  t="$HOME/t.jsonl"
+  printf '%s\n' '{"cmd":"grep -- -----BEGIN PRIVATE KEY----- x"}' > "$t"
+  lines_file "$t" 250
+  list_of transcript "$t"
+  plan_of sid "$HOME/list"
+  assert_eq "$(size_of "$t")" "$(col 5)"
+  assert_contains "$(log_text)" "$P $J redact-open-block path=$t"
+  out=$(ss_redact < "$t")
+  assert_eq 251 "$(printf '%s\n' "$out" | wc -l | tr -d ' ')"
+  assert_eq '{"cmd":"grep -- [REDACTED]' "$(printf '%s\n' "$out" | sed -n 1p)"
+  assert_eq '{"n":250}' "$(printf '%s\n' "$out" | tail -n 1)"
+}
+
+test_real_key_waits_inside_window() {
+  load_lib
+  t="$HOME/t.jsonl"
+  printf '%s\n' '{"a":1}' '-----BEGIN PRIVATE KEY-----' > "$t"
+  lines_file "$t" 199
+  assert_eq 8 "$(ss_part_end "$t" 0)"
+  # the 200th line after BEGIN ends the window: BEGIN is a mention
+  lines_file "$t" 1
+  assert_eq "$(size_of "$t")" "$(ss_part_end "$t" 0)"
+}
+
+test_real_key_end_at_window_edge_closes() {
+  load_lib
+  f="$HOME/k.txt"
+  printf '%s\n' a '-----BEGIN PRIVATE KEY-----' > "$f"
+  lines_file "$f" 199
+  printf '%s\n' '-----END PRIVATE KEY-----' b >> "$f"
+  assert_eq "a${SS_NL}[REDACTED]${SS_NL}b" "$(ss_redact < "$f")"
+  assert_eq "$(size_of "$f")" "$(ss_part_end "$f" 0)"
+}
+
+test_redact_window_stops_open_block() {
+  load_lib
+  f="$HOME/k.txt"
+  printf '%s\n' 'x -----BEGIN PRIVATE KEY-----MIIE' > "$f"
+  lines_file "$f" 250
+  printf '%s\n' '-----BEGIN PRIVATE KEY-----' 'MIIE' '-----END PRIVATE KEY-----' z >> "$f"
+  out=$(ss_redact < "$f")
+  assert_eq 'x [REDACTED]' "$(printf '%s\n' "$out" | sed -n 1p)"
+  assert_eq '{"n":1}' "$(printf '%s\n' "$out" | sed -n 2p)"
+  assert_eq "{\"n\":250}${SS_NL}[REDACTED]${SS_NL}z" "$(printf '%s\n' "$out" | tail -n 3)"
+  assert_not_contains "$out" MIIE
+}
+
+test_redact_pgp_block() {
+  load_lib
+  out=$(printf '%s\n' a '-----BEGIN PGP PRIVATE KEY BLOCK-----' '' 'lQOYBF+abc' '-----END PGP PRIVATE KEY BLOCK-----' b | ss_redact)
+  assert_eq "a${SS_NL}[REDACTED]${SS_NL}b" "$out"
+  out=$(printf '%s\n' '{"k":"-----BEGIN PGP PRIVATE KEY BLOCK-----\\nlQOY\\n-----END PGP PRIVATE KEY BLOCK-----"}' | ss_redact)
+  assert_eq '{"k":"[REDACTED]"}' "$out"
+}
+
+test_text_with_open_block_still_uploads() {
+  load_lib
+  f="$HOME/note.md"
+  printf '%s\n' a '-----BEGIN PRIVATE KEY-----' MIIE > "$f"
+  list_of text "$f"
+  plan_of sid "$HOME/list"
+  assert_eq "text	$f	$f	0	$(size_of "$f")" "$(cut -f1-5 "$HOME/plan")"
+  assert_eq "a${SS_NL}[REDACTED]" "$(ss_redact < "$f")"
 }

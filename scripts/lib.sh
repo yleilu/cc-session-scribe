@@ -33,6 +33,8 @@ SS_HOOK_MAX_MS=100                 # the hook exits in less time
 SS_RESOURCE_MARGIN="${SS_RESOURCE_MARGIN:-20}"     # free slots kept below 500
 SS_THREAD_ROTATE_AT="${SS_THREAD_ROTATE_AT:-22}"
 SS_UPLOAD_EXPIRY_SECS="${SS_UPLOAD_EXPIRY_SECS:-86400}"
+# A key block BEGIN line with no END in the next N lines is a mention, not a block.
+SS_KEY_BLOCK_MAX_LINES="${SS_KEY_BLOCK_MAX_LINES:-200}"
 SS_LOCK_WAIT="${SS_LOCK_WAIT:-10}"
 SS_HOOK_FILE_LOCK_WAIT="${SS_HOOK_FILE_LOCK_WAIT:-0.05}"
 SS_LIST_RETRIES="${SS_LIST_RETRIES:-2}"
