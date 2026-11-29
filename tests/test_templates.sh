@@ -122,6 +122,8 @@ test_template_lead_rules() {
     has_line "$EX/$j/agent.md" '/workspace/repo'
     has_line "$EX/$j/agent.md" "'+refs/heads/*:refs/remotes/origin/*'"
     has_line "$EX/$j/agent.md" '.r<epoch>'
+    has_line "$EX/$j/agent.md" 'When the `branch:` line of the header is not empty, write its value to `/workspace/repo-head`.'
+    has_line "$EX/$j/agent.md" 'When the `branch:` line of the header is empty, record the branch of HEAD from the bundle.'
     has_line "$EX/$j/agent.md" 'git bundle list-heads <mount path>'
     has_line "$EX/$j/agent.md" '/workspace/repo-head'
   done

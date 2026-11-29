@@ -39,20 +39,23 @@ Each message starts with a header:
 - The line `phase:` is `scribe` or `dream`.
 - A dream header can also hold the line `trigger: on-demand` and the line `note:`.
 - The lines `date:` and `time:` give the local date and the local time of the send.
+- The line `branch:` names the checked-out branch of the project. Its value is empty when HEAD is detached or when the project has no repository.
 - The list `uploads:` gives the mount path of each new upload. Each upload is read-only. The upload is gone after this turn.
 
 ## Step 1: copy the uploads into /workspace
 
 Do this step first in each turn. Do it also on a dream turn that calls no helper.
 
+When the `branch:` line of the header is not empty, write its value to `/workspace/repo-head`.
+
 Each upload path has the form `/mnt/session/uploads/s<n>/<kind>/<path>`. Copy the uploads in the order of the list:
 
 1. Kind `bundle`: a git bundle of the repository of the project.
    - When `/workspace/repo` does not exist, clone the bundle: `git clone <mount path> /workspace/repo`.
    - Otherwise, fetch the bundle into the clone: `git -C /workspace/repo fetch <mount path> '+refs/heads/*:refs/remotes/origin/*'`.
-   - Then record the branch of HEAD of the project. Run `git bundle list-heads <mount path>`. When the output has the line `<commit> HEAD`, find each line `<commit> refs/heads/<branch>` with the same commit.
-   - Write `<branch>` to `/workspace/repo-head`. When more than one branch has that commit, keep the branch that `/workspace/repo-head` already holds, when it is one of them. Otherwise, write the first branch.
-   - When the output has no line `HEAD`, or no branch has the commit of HEAD, do not change `/workspace/repo-head`.
+   - When the `branch:` line of the header is empty, record the branch of HEAD from the bundle. Run `git bundle list-heads <mount path>`. When the output has the line `<commit> HEAD`, find each line `<commit> refs/heads/<branch>` with the same commit.
+   - In that case, write `<branch>` to `/workspace/repo-head`. When more than one branch has that commit, keep the branch that `/workspace/repo-head` already holds, when it is one of them. Otherwise, write the first branch.
+   - In that case, when the output has no line `HEAD`, or no branch has the commit of HEAD, do not change `/workspace/repo-head`.
 2. Kind `transcript`: one part of a Claude Code transcript.
    - The name of a part is `<name>.part-<offset>` or `<name>.r<epoch>.part-<offset>`.
    - The transcript of the part is `/workspace/transcripts/<path>`, with the suffixes `.r<epoch>` and `.part-<offset>` removed.

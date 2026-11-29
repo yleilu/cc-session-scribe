@@ -74,6 +74,22 @@ test_send_scribe_header() {
   assert_not_contains "$t" 'note:'
 }
 
+# The header names the checked-out branch of the project root.
+test_send_header_branch() {
+  setup_send
+  git -C "$HOME/r" checkout -q -b topic
+  send_r scribe
+  assert_contains "$(msg_text 1)" "$(printf 'branch: topic\n')"
+}
+
+# A detached HEAD gives an empty value. Positive twin: test_send_header_branch.
+test_send_header_branch_detached() {
+  setup_send
+  git -C "$HOME/r" checkout -q --detach
+  send_r scribe
+  printf '%s\n' "$(msg_text 1)" | grep -qx 'branch: ' || fail "no empty branch line in [$(msg_text 1)]"
+}
+
 test_send_dream_on_demand_note() {
   local t
   setup_send
