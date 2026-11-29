@@ -11,18 +11,17 @@ mk_repo() {
   git -C "$1" commit -q -m init
 }
 
-# mk_job <root> <job> [<extra lead frontmatter line>...]
-# Creates a valid job dir under <root>/.claude/agents/<job>/ and commits it.
-mk_job() {
-  local root="$1" job="$2" d line
-  shift 2
-  d="$root/.claude/agents/$job"
-  [ -d "$root/.git" ] || mk_repo "$root"
+# mk_job_files <job-dir> [<extra lead frontmatter line>...]
+# Writes the job files of the job <basename job-dir> into the dir. No repo, no commit.
+mk_job_files() {
+  local d="$1" job line
+  job=$(basename "$d")
+  shift
   mkdir -p "$d/scribe"
   {
     echo '---'
     echo "cc-session-scribe: $job"
-    echo "name: cc-session-scribe-<project-id>-$job"
+    echo "name: cc-session-scribe/<project-id>/$job"
     echo 'model: claude-sonnet-4-6'
     echo 'tools:'
     echo '  - type: agent_toolset_20260401'
@@ -42,7 +41,7 @@ mk_job() {
   } > "$d/agent.md"
   {
     echo '---'
-    echo "name: cc-session-scribe-<project-id>-$job-scribe"
+    echo "name: cc-session-scribe/<project-id>/$job/scribe"
     echo 'model: claude-sonnet-4-6'
     echo 'tools:'
     echo '  - type: agent_toolset_20260401'
@@ -60,8 +59,26 @@ mk_job() {
     echo "name: cc-session-scribe/<project-id>/$job"
     echo 'metadata: {cc-session-scribe: <project-id>}'
   } > "$d/memory_store.yaml"
+}
+
+# mk_job <root> <job> [<extra lead frontmatter line>...]
+# Creates a valid job dir under <root>/.claude/agents/<job>/ and commits it.
+mk_job() {
+  local root="$1" job="$2"
+  shift 2
+  [ -d "$root/.git" ] || mk_repo "$root"
+  mk_job_files "$root/.claude/agents/$job" "$@"
   git -C "$root" add .claude
   git -C "$root" commit -q -m "add job $job"
+}
+
+# setup_export: repo $HOME/r with the committed job j. Sets JD (the job dir) and
+# PID (the project ID).
+setup_export() {
+  load_lib
+  mk_job "$HOME/r" j
+  JD="$HOME/r/.claude/agents/j"
+  PID=$(ss_encode "$(_ss_canon "$HOME/r")")
 }
 
 # mk_transcript <path> <n-lines>
