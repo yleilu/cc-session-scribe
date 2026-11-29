@@ -1,0 +1,220 @@
+# Tests of the three templates under skills/job-author/examples/ and of skills/job-author/changes.md.
+# Serves docs/specs/fixtures.md (intents 1, 5 to 11) and docs/specs/distribution.md (intent 3).
+
+EX="$REPO/skills/job-author/examples"
+TPL_JOBS='daily-journal doc-updater insight-observer'
+
+# tpl_files <job>: the job files of one template, one path for each line.
+tpl_files() {
+  local d="$EX/$1"
+  printf '%s\n' "$d/agent.md" "$d/scribe/agent.md" "$d/dream/agent.md" "$d/environment.yaml" "$d/memory_store.yaml"
+  [ "$1" != insight-observer ] || printf '%s\n' "$d/reviewer/agent.md"
+}
+
+# tpl_agents <job>: each agent.md of one template.
+tpl_agents() { tpl_files "$1" | grep '/agent\.md$'; }
+
+# fm_of <file>: the frontmatter of an agent.md (the lines between the first two "---" lines).
+fm_of() { awk 'NR == 1 && $0 == "---" { f = 1; next } f && $0 == "---" { exit } f' "$1"; }
+
+# has_line <file> <fixed text>: exit 0 when the file holds the text.
+has_line() { grep -Fq -- "$2" "$1" || fail "$1: no [$2]"; }
+
+test_template_dirs() {
+  assert_eq "$TPL_JOBS" "$(cd "$EX" && ls | tr '\n' ' ' | sed 's/ $//')"
+  local j f
+  for j in $TPL_JOBS; do
+    for f in $(tpl_files "$j"); do assert_file "$f"; done
+  done
+  assert_file "$EX/insight-observer/reviewer/agent.md"
+}
+
+test_old_flat_examples_gone() {
+  assert_no_file "$EX/daily-journal.md"
+  local f
+  for f in "$EX"/*/main.md "$EX"/*/scribe.md "$EX"/*/dream.md "$EX"/*/reviewer.md; do
+    assert_no_file "$f"
+  done
+}
+
+test_template_models() {
+  local j
+  for j in $TPL_JOBS; do
+    assert_eq 'model: claude-haiku-5-5' "$(fm_of "$EX/$j/agent.md" | grep '^model:')" "$j lead"
+    assert_eq 'model: claude-sonnet-5-5' "$(fm_of "$EX/$j/scribe/agent.md" | grep '^model:')" "$j scribe"
+    assert_eq 'model: claude-opus-5-5' "$(fm_of "$EX/$j/dream/agent.md" | grep '^model:')" "$j dream"
+  done
+  assert_eq 'model: claude-sonnet-5-5' "$(fm_of "$EX/insight-observer/reviewer/agent.md" | grep '^model:')" reviewer
+}
+
+test_template_envelope() {
+  local j f
+  for j in $TPL_JOBS; do
+    for f in $(tpl_agents "$j"); do
+      has_line "$f" 'permission_policy: {type: always_allow}'
+      has_line "$f" '{name: web_search, enabled: false}'
+      has_line "$f" '{name: web_fetch, enabled: false}'
+      assert_eq '' "$(fm_of "$f" | grep -E '^description:' || true)" "$f description"
+    done
+    has_line "$EX/$j/environment.yaml" 'networking: {type: limited}'
+    assert_eq '' "$(grep -n allowed_hosts "$EX/$j/environment.yaml" || true)" "$j allowed_hosts"
+    has_line "$EX/$j/agent.md" 'workflows: {type: disabled}'
+    has_line "$EX/$j/agent.md" 'inline_agents: {type: disabled}'
+  done
+}
+
+# Positive twin of the envelope test: the checks read a real key. A copy with a description
+# and a web tool on fails them.
+test_template_envelope_check_is_active() {
+  local f="$HOME/agent.md"
+  sed -e 's/{name: web_search, enabled: false}/{name: web_search, enabled: true}/' \
+    -e '2i\
+description: x' "$EX/daily-journal/agent.md" > "$f"
+  assert_ne '' "$(fm_of "$f" | grep -E '^description:' || true)"
+  assert_exit 1 grep -Fq '{name: web_search, enabled: false}' "$f"
+}
+
+test_template_keys() {
+  load_lib
+  local fm
+  fm=$(ss_fm_json "$EX/daily-journal/agent.md")
+  assert_eq '02:00' "$(printf '%s' "$fm" | jq -r '."dream-schedule"')"
+  assert_eq copy "$(printf '%s' "$fm" | jq -r '."write-back"[0].method')"
+  assert_eq '<project-root>/daily-journal' "$(printf '%s' "$fm" | jq -r '."write-back"[0].to')"
+  assert_eq asd-ste100-patches "$(printf '%s' "$fm" | jq -r '.skills[1].name')"
+  assert_eq 5msg "$(printf '%s' "$fm" | jq -r '."scribe-cadence"')"
+  assert_eq daily-journal@v1 "$(printf '%s' "$fm" | jq -r '.template')"
+  fm=$(ss_fm_json "$EX/doc-updater/agent.md")
+  assert_eq 6h "$(printf '%s' "$fm" | jq -r '."dream-schedule"')"
+  assert_eq copy "$(printf '%s' "$fm" | jq -r '."write-back"[0].method')"
+  assert_eq doc-updater@v1 "$(printf '%s' "$fm" | jq -r '.template')"
+  fm=$(ss_fm_json "$EX/insight-observer/agent.md")
+  assert_eq git "$(printf '%s' "$fm" | jq -r '."write-back"[0].method')"
+  assert_eq scribe/insight-observer "$(printf '%s' "$fm" | jq -r '."write-back"[0].ref')"
+  assert_eq null "$(printf '%s' "$fm" | jq -c '."write-back"[0].allow')"
+  assert_eq copy "$(printf '%s' "$fm" | jq -r '."write-back"[1].method')"
+  assert_eq insight-observer@v1 "$(printf '%s' "$fm" | jq -r '.template')"
+  local j
+  for j in $TPL_JOBS; do
+    assert_eq "$j" "$(ss_fm_value "$EX/$j/agent.md" cc-session-scribe)"
+    assert_eq 5msg "$(ss_fm_value "$EX/$j/agent.md" scribe-cadence)"
+  done
+}
+
+test_template_placeholders() {
+  local j f
+  for j in $TPL_JOBS; do
+    for f in $(tpl_files "$j"); do
+      case "$f" in *.md) assert_contains "$(fm_of "$f" | grep '^name:')" '<project-id>' ;;
+        *) assert_contains "$(grep '^name:' "$f")" '<project-id>' ;; esac
+      assert_contains "$(grep '^metadata:' "$f")" '<project-id>'
+    done
+  done
+}
+
+test_template_lead_rules() {
+  local j
+  for j in $TPL_JOBS; do
+    has_line "$EX/$j/agent.md" 'Pass each helper only the header, the task and the paths. Add no instruction of your own.'
+    has_line "$EX/$j/agent.md" '/mnt/memory/*/pending/'
+    has_line "$EX/$j/agent.md" 'on-demand'
+    has_line "$EX/$j/agent.md" '/workspace/transcripts/'
+    has_line "$EX/$j/agent.md" '/workspace/repo'
+    has_line "$EX/$j/agent.md" "'+refs/heads/*:refs/remotes/origin/*'"
+    has_line "$EX/$j/agent.md" '.r<epoch>'
+  done
+}
+
+# Each helper names the files that it writes in the store, and says that it writes no other.
+test_template_helper_store_files() {
+  local j f
+  for j in $TPL_JOBS; do
+    for f in $(tpl_agents "$j" | grep -v "^$EX/$j/agent.md\$"); do
+      grep -Eq 'no (other )?file in the store' "$f" || fail "$f: no store-file rule"
+    done
+  done
+}
+
+test_template_outputs() {
+  has_line "$EX/daily-journal/dream/agent.md" '/mnt/session/outputs/journal--<date>.md'
+  has_line "$EX/doc-updater/dream/agent.md" '/mnt/session/outputs/docs--<date>.patch'
+  has_line "$EX/insight-observer/dream/agent.md" '/mnt/session/outputs/insight--branch.bundle'
+  has_line "$EX/insight-observer/dream/agent.md" '/mnt/session/outputs/proposals--<date>.md'
+  has_line "$EX/insight-observer/dream/agent.md" 'scribe/insight-observer'
+}
+
+test_template_no_old_keys() {
+  assert_eq '' "$(grep -rnE '^(scope|dirs|allow-bash):' "$EX" || true)"
+}
+
+# Positive twin: the same grep finds an old key.
+test_template_no_old_keys_check_is_active() {
+  mkdir -p "$HOME/ex"
+  printf -- '---\nallow-bash: true\n---\n' > "$HOME/ex/agent.md"
+  assert_ne '' "$(grep -rnE '^(scope|dirs|allow-bash):' "$HOME/ex" || true)"
+}
+
+test_template_project_root_only_in_writeback() {
+  local hits bad
+  hits=$(grep -rn '<project-root>' "$EX" || true)
+  assert_ne '' "$hits"
+  bad=$(printf '%s\n' "$hits" | awk -F: -v ex="$EX" '
+    { ok = 0; n = split($1, p, "/")
+      if (p[n] == "agent.md" && $1 ~ ("^" ex "/[^/]+/agent\\.md$") && $0 ~ /\{from: [^,]+, to: "<project-root>/) ok = 1
+      if (!ok) print }')
+  assert_eq '' "$bad"
+}
+
+test_change_records() {
+  local f="$REPO/skills/job-author/changes.md" j
+  assert_file "$f"
+  for j in $TPL_JOBS; do
+    assert_contains "$(cat "$f")" "## $j@v1"
+    assert_eq 'First version.' "$(awk -v h="## $j@v1" '$0 == h { f = 1; next } f && /^## / { exit } f && NF { print; exit }' "$f")"
+  done
+}
+
+# tpl_install <root>: copy each template into <root>/.claude/agents/, with the two skills of
+# daily-journal under ~/.claude/skills/, and commit.
+tpl_install() {
+  local s
+  mk_repo "$1"
+  mkdir -p "$1/.claude/agents"
+  cp -R "$EX"/* "$1/.claude/agents/"
+  for s in asd-ste100-skill asd-ste100-patches; do
+    mkdir -p "$HOME/.claude/skills/$s"
+    printf -- '---\nname: %s\ndescription: x\n---\nx\n' "$s" > "$HOME/.claude/skills/$s/SKILL.md"
+  done
+  git -C "$1" add .claude
+  git -C "$1" commit -q -m 'add jobs'
+}
+
+test_templates_make_no_jobs_row() {
+  load_lib
+  local names
+  names=$(ss_job_set "$REPO" | cut -f1)
+  for j in $TPL_JOBS; do
+    assert_not_contains " $(printf '%s ' $names)" " $j "
+  done
+  SS_SEND_CMD="$REPO/tests/stub/record-send" SS_APPLY_CMD="$REPO/tests/stub/record-apply"
+  export SS_SEND_CMD SS_APPLY_CMD
+  mk_transcript "$HOME/t.jsonl" 6
+  stop_event "$REPO" s1 "$HOME/t.jsonl" | "$REPO/scripts/hook.sh" > "$HOME/out"
+  assert_eq '' "$(find "$SS_STATE_DIR" -name jobs 2>/dev/null)"
+}
+
+# Positive twin: a copy of the templates in .claude/agents/ of a project makes a job set and
+# a jobs row for each template. So the bash reader reads each lead.
+test_templates_installed_make_jobs_rows() {
+  load_lib
+  tpl_install "$HOME/r"
+  assert_eq "$TPL_JOBS" "$(ss_job_set "$HOME/r" | cut -f1 | sort | tr '\n' ' ' | sed 's/ $//')"
+  SS_SEND_CMD="$REPO/tests/stub/record-send" SS_APPLY_CMD="$REPO/tests/stub/record-apply"
+  export SS_SEND_CMD SS_APPLY_CMD
+  mk_transcript "$HOME/t.jsonl" 6
+  stop_event "$HOME/r" s1 "$HOME/t.jsonl" | "$REPO/scripts/hook.sh" > "$HOME/out"
+  local pid
+  pid=$(ss_encode "$(cd "$HOME/r" && pwd -P)")
+  assert_file "$SS_STATE_DIR/$pid/jobs"
+  for j in $TPL_JOBS; do ss_jobs_get "$pid" "$j" >/dev/null || fail "no jobs row of $j"; done
+}

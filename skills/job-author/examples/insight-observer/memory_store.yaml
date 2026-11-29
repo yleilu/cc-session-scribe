@@ -1,0 +1,3 @@
+name: cc-session-scribe/<project-id>/insight-observer
+description: The state of the insight-observer job. It holds the cursors and the pending notes of all projects.
+metadata: {project: <project-id>, job: insight-observer}

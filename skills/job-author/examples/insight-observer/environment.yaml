@@ -1,0 +1,3 @@
+name: cc-session-scribe/<project-id>/insight-observer
+config: {type: cloud, networking: {type: limited}}
+metadata: {project: <project-id>, job: insight-observer}
