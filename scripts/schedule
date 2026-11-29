@@ -1,0 +1,260 @@
+#!/usr/bin/env bash
+# schedule: the one scheduling command. launchd on macOS, cron on Linux (D5).
+#   schedule install <project-id> <job> <scribe|dream> <value> <project-root>
+#   schedule remove  <project-id> <job> [<scribe|dream>]
+#   schedule list    <project-id> <job>     one line each: <kind> TAB <schedule text>
+# Each entry runs: <login shell> -lc 'exec <plugin-root>/scripts/send <project-root> <job> <kind>'.
+# The shell is $SHELL at install time, else /bin/sh (D3). A missed slot is the
+# business of the scheduler (D4). Only this script calls launchctl or crontab.
+set -euo pipefail
+SS_SELF_DIR="$(cd "$(dirname "$0")" && pwd)"
+. "$SS_SELF_DIR/lib.sh"
+. "$SS_SELF_DIR/lib-fm.sh"
+
+SS_SCHED_BACKEND="${SS_SCHED_BACKEND:-}"
+if [ -z "$SS_SCHED_BACKEND" ]; then
+  if [ "$(uname)" = Darwin ]; then SS_SCHED_BACKEND=launchd; else SS_SCHED_BACKEND=cron; fi
+fi
+
+die() { echo "schedule: $*" >&2; exit "${2:-1}"; }
+
+# The one quote rule: single quotes, and each single quote inside becomes '\''.
+_q() {
+  local sq="'" bs='\'
+  printf "'%s'" "${1//$sq/$sq$bs$sq$sq}"
+}
+
+# _command <project-root> <job> <kind>
+_command() {
+  local sh="${SHELL:-/bin/sh}" inner
+  inner="exec $(_q "$SS_PLUGIN_ROOT/scripts/send") $(_q "$1") $(_q "$2") $3"
+  printf '%s -lc %s' "$(_q "$sh")" "$(_q "$inner")"
+}
+
+# _spec <kind> <value>: "none", "interval <secs>" or "times <HH:MM>...". Exit 2 when malformed.
+_spec() {
+  local c t
+  if [ "$1" = scribe ]; then
+    c=$(ss_cadence_parse "$2") || return 2
+    case $c in
+      off) echo none ;;
+      *) t=${c#*time=}; if [ "$t" = - ]; then echo none; else echo "interval $t"; fi ;;
+    esac
+  else
+    ss_schedule_parse "$2" || return 2
+  fi
+}
+
+# _text <spec>: the schedule text of a spec.
+_text() {
+  local s=${1#* } t
+  case $1 in
+    interval*)
+      if [ $((s % 86400)) -eq 0 ]; then echo "$((s / 86400))d"
+      elif [ $((s % 3600)) -eq 0 ]; then echo "$((s / 3600))h"
+      else echo "$((s / 60))m"; fi ;;
+    times*) t=${s// /, }; echo "$t" ;;
+  esac
+}
+
+# ---- cron ----
+
+# _cron_expand <step-minutes>: daily times from 00:00, as cron fields.
+_cron_expand() {
+  local t=0
+  while [ "$t" -lt 1440 ]; do
+    echo "$((t % 60)) $((t / 60)) * * *"
+    t=$(($1 + t))
+  done
+}
+
+# _cron_fields <spec>: the five time fields of each line.
+_cron_fields() {
+  local s=${1#* } d h m t
+  case $1 in
+    times*)
+      for t in $s; do echo "$((10#${t#*:})) $((10#${t%:*})) * * *"; done ;;
+    interval*)
+      if [ $((s % 86400)) -eq 0 ]; then
+        d=$((s / 86400))
+        if [ "$d" -eq 1 ]; then echo '0 0 * * *'; else echo "0 0 */$d * *"; fi
+      elif [ $((s % 3600)) -eq 0 ]; then
+        h=$((s / 3600))
+        if [ $((24 % h)) -eq 0 ]; then echo "0 */$h * * *"; else _cron_expand $((h * 60)); fi
+      else
+        m=$((s / 60))
+        if [ "$m" -lt 60 ] && [ $((60 % m)) -eq 0 ]; then echo "*/$m * * * *"; else _cron_expand "$m"; fi
+      fi ;;
+  esac
+}
+
+# _cron_match keep|only <project-id> <job> <kind|>: filter stdin by the end tag.
+_cron_match() {
+  TAGP="# cc-session-scribe $2 $3 " KIND="$4" MODE="$1" awk '
+    BEGIN { p = ENVIRON["TAGP"]; k = ENVIRON["KIND"]; m = ENVIRON["MODE"] }
+    function ends(s, suf) { return length(s) >= length(suf) && substr(s, length(s) - length(suf) + 1) == suf }
+    {
+      hit = 0
+      if (k == "" || k == "scribe") hit = hit || ends($0, " " p "scribe")
+      if (k == "" || k == "dream") hit = hit || ends($0, " " p "dream")
+      if ((m == "only") == (hit != 0)) print
+    }'
+}
+
+# _cron_read: the crontab of the user on stdout. Nothing when it has none.
+_cron_read() {
+  local err rc=0
+  err=$(mktemp "${TMPDIR:-/tmp}/ss-cron.XXXXXX") || return 1
+  crontab -l 2>"$err" || rc=$?
+  if [ "$rc" -ne 0 ]; then
+    if ! grep -q 'no crontab' "$err"; then cat "$err" >&2; rm -f "$err"; return 1; fi
+  fi
+  rm -f "$err"
+  return 0
+}
+
+# _cron_write: runs under the lock. Drops the entries of <pid> <job> <kind|>, adds $_SCH_NEW.
+_cron_write() {
+  local cur new
+  cur=$(_cron_read) || return 1
+  new=$({ [ -z "$cur" ] || printf '%s\n' "$cur" | _cron_match keep "$_SCH_PID" "$_SCH_JOB" "$_SCH_KIND"; printf '%s' "$_SCH_NEW"; })
+  [ "$new" = "$cur" ] || printf '%s\n' "$new" | crontab -
+}
+
+_cron_edit() {
+  case $_SCH_PID$_SCH_JOB in *' '*) die 'the cron backend takes no space in the project ID or the job' 2 ;; esac
+  ss_with_lock file.crontab "$SS_LOCK_WAIT" _cron_write || die "crontab edit failed (lock or crontab)"
+}
+
+cron_install() { # pid job kind spec root
+  local f cmd line
+  _SCH_PID=$1 _SCH_JOB=$2 _SCH_KIND=$3 _SCH_NEW=''
+  if [ "$4" != none ]; then
+    cmd=$(_command "$5" "$2" "$3")
+    cmd=${cmd//%/\\%}
+    while IFS= read -r f; do
+      _SCH_NEW="$_SCH_NEW$f $cmd # cc-session-scribe $1 $2 $3$SS_NL"
+    done < <(_cron_fields "$4")
+  fi
+  _cron_edit
+}
+
+cron_remove() { # pid job kind|
+  _SCH_PID=$1 _SCH_JOB=$2 _SCH_KIND=$3 _SCH_NEW=''
+  _cron_edit
+}
+
+cron_list() { # pid job
+  local kind lines n first out f
+  for kind in scribe dream; do
+    lines=$(_cron_read | _cron_match only "$1" "$2" "$kind" | awk '{print $1, $2, $3, $4, $5}')
+    [ -n "$lines" ] || continue
+    n=$(printf '%s\n' "$lines" | wc -l | tr -d ' ')
+    first=$(printf '%s\n' "$lines" | head -n 1)
+    out=''
+    if [ "$n" -eq 1 ]; then
+      case $first in
+        '*/'*' * * * *') out="${first%% *}"; out="${out#*/}m" ;;
+        '0 */'*' * * *') out="${first#0 */}"; out="${out%% *}h" ;;
+        '0 0 * * *') out=1d ;;
+        '0 0 */'*' * *') out="${first#0 0 */}"; out="${out%% *}d" ;;
+      esac
+    fi
+    if [ -z "$out" ]; then
+      while IFS= read -r f; do
+        out="${out:+$out, }$(printf '%02d:%02d' "$((10#$(echo "$f" | cut -d' ' -f2)))" "$((10#$(echo "$f" | cut -d' ' -f1)))")"
+      done <<< "$lines"
+    fi
+    printf '%s\t%s\n' "$kind" "$out"
+  done
+}
+
+# ---- launchd ----
+
+_ld_label() { printf '%s' "cc-session-scribe.$1.$2.$3" | tr -c -- 'A-Za-z0-9.-' _; }
+_ld_plist() { printf '%s/Library/LaunchAgents/%s.plist\n' "$HOME" "$(_ld_label "$1" "$2" "$3")"; }
+_xml() { printf '%s' "$1" | sed -e 's/&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g'; }
+
+ld_remove_kind() { # pid job kind
+  local p
+  p=$(_ld_plist "$1" "$2" "$3")
+  [ -f "$p" ] || return 0
+  launchctl bootout "gui/$(id -u)/$(_ld_label "$1" "$2" "$3")" >/dev/null 2>&1 || true
+  rm -f "$p"
+}
+
+launchd_remove() { # pid job kind|
+  local k
+  for k in scribe dream; do
+    [ -z "$3" ] || [ "$3" = "$k" ] || continue
+    ld_remove_kind "$1" "$2" "$k"
+  done
+}
+
+launchd_install() { # pid job kind spec root
+  local p label sh="${SHELL:-/bin/sh}" inner t s=${4#* }
+  launchd_remove "$1" "$2" "$3"
+  [ "$4" != none ] || return 0
+  p=$(_ld_plist "$1" "$2" "$3")
+  label=$(_ld_label "$1" "$2" "$3")
+  inner="exec $(_q "$SS_PLUGIN_ROOT/scripts/send") $(_q "$5") $(_q "$2") $3"
+  {
+    printf '<?xml version="1.0" encoding="UTF-8"?>\n'
+    printf '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">\n'
+    printf '<!-- cc-session-scribe-schedule: %s -->\n' "$(_text "$4")"
+    printf '<plist version="1.0">\n<dict>\n'
+    printf '  <key>Label</key>\n  <string>%s</string>\n' "$(_xml "$label")"
+    printf '  <key>ProgramArguments</key>\n  <array>\n'
+    printf '    <string>%s</string>\n    <string>-lc</string>\n    <string>%s</string>\n  </array>\n' "$(_xml "$sh")" "$(_xml "$inner")"
+    case $4 in
+      interval*) printf '  <key>StartInterval</key>\n  <integer>%s</integer>\n' "$s" ;;
+      times*)
+        printf '  <key>StartCalendarInterval</key>\n  <array>\n'
+        for t in $s; do
+          printf '    <dict><key>Hour</key><integer>%s</integer><key>Minute</key><integer>%s</integer></dict>\n' "$((10#${t%:*}))" "$((10#${t#*:}))"
+        done
+        printf '  </array>\n' ;;
+    esac
+    printf '</dict>\n</plist>\n'
+  } | ss_atomic_write "$p" || die "cannot write $p"
+  launchctl bootstrap "gui/$(id -u)" "$p" || die "launchctl bootstrap failed for $label"
+}
+
+launchd_list() { # pid job
+  local kind p
+  for kind in scribe dream; do
+    p=$(_ld_plist "$1" "$2" "$kind")
+    [ -f "$p" ] || continue
+    printf '%s\t%s\n' "$kind" "$(sed -n 's/^<!-- cc-session-scribe-schedule: \(.*\) -->$/\1/p' "$p")"
+  done
+}
+
+# ---- main ----
+
+_kind_ok() { case $1 in scribe|dream) return 0 ;; *) return 1 ;; esac; }
+_arg_ok() { _ss_plain "$1" || die "bad argument: $1" 2; }
+
+cmd=${1:-}
+[ $# -gt 0 ] && shift
+case $cmd in
+  install)
+    [ $# -eq 5 ] || die 'usage: schedule install <project-id> <job> <scribe|dream> <value> <project-root>' 2
+    _kind_ok "$3" || die "bad kind: $3" 2
+    _arg_ok "$1"; _arg_ok "$2"; _arg_ok "$5"
+    spec=$(_spec "$3" "$4") || die "malformed value: $4" 2
+    "${SS_SCHED_BACKEND}_install" "$1" "$2" "$3" "$spec" "$5"
+    ss_log "$1" "$2" schedule-install "kind=$3" "backend=$SS_SCHED_BACKEND"
+    ;;
+  remove)
+    [ $# -ge 2 ] && [ $# -le 3 ] || die 'usage: schedule remove <project-id> <job> [<scribe|dream>]' 2
+    [ -z "${3:-}" ] || _kind_ok "$3" || die "bad kind: $3" 2
+    _arg_ok "$1"; _arg_ok "$2"
+    "${SS_SCHED_BACKEND}_remove" "$1" "$2" "${3:-}"
+    ss_log "$1" "$2" schedule-remove "kind=${3:-all}" "backend=$SS_SCHED_BACKEND"
+    ;;
+  list)
+    [ $# -eq 2 ] || die 'usage: schedule list <project-id> <job>' 2
+    "${SS_SCHED_BACKEND}_list" "$1" "$2"
+    ;;
+  *) die 'usage: schedule install|remove|list ...' 2 ;;
+esac
