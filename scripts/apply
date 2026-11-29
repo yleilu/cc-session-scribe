@@ -85,11 +85,12 @@ _ant_apply() {
 # --- Recovery after a lost lock file ---
 
 # _key_prefix <dir>: the prefix of a lock key, for a lock file in <dir>. The lock file of the
-# project and the plan lock in the export dir are the two dirs.
+# project and the plan lock in the export dir are the two dirs. ant apply 2.14.0 refuses a key
+# that does not start with ./, ../ or https://, so a key in the export dir starts with ./.
 _key_prefix() {
   local d
   d=$(cd "$1" && pwd -P) || return 1
-  if [ "$d" = "$AP_ED" ]; then echo ''
+  if [ "$d" = "$AP_ED" ]; then echo './'
   elif [ "$d" = "$(cd "$SS_STATE_DIR/$AP_PID" && pwd -P)" ]; then echo "$(ss_export_dir_rel "$AP_PID" "$AP_JOB")/"
   else return 1; fi
 }

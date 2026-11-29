@@ -34,6 +34,22 @@ jq -nc --arg key "$key" --argjson argv "$argv_json" --rawfile stdin "$stdin_file
   '{key:$key, argv:$argv, stdin:$stdin}' >> "$STUB_ANT_LOG"
 rm -f "$stdin_file"
 
+# ant apply 2.14.0 refuses a lock file with a key outside these forms (Task 24, on the VM).
+if [ "$key" = apply ]; then
+  prev="" lock=""
+  for a in "$@"; do
+    [ "$prev" = "--lock-file" ] && lock="$a"
+    prev="$a"
+  done
+  if [ -n "$lock" ] && [ -f "$lock" ]; then
+    bad=$(jq -r '.resources // {} | keys[] | select(test("^(\\./|\\.\\./|https://)") | not)' "$lock" | head -n 1)
+    if [ -n "$bad" ]; then
+      printf '%s: entry "%s": resource keys start with ./, ../ or https://\n' "$lock" "$bad" >&2
+      exit 1
+    fi
+  fi
+fi
+
 reply="" code=0 reply_path=""
 q="$STUB_ANT_DIR/$key"
 if [ -d "$q" ]; then

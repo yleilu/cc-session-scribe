@@ -31,8 +31,8 @@ test_recovery_finds_pieces_by_name() {
   assert_no_file "$(ss_lockfile "$PID")"
   ed=$(ss_export_dir "$PID" j)
   assert_contains "$(stub_ant_argv apply 1)" "\"--lock-file\",\"$ed/claude-lock.json\""
-  assert_eq agent_01TEST1 "$(jq -r '.resources["src/agent.md"].id' "$ed/claude-lock.json")"
-  assert_eq agent_01TEST2 "$(jq -r '.resources["src/scribe/agent.md"].id' "$ed/claude-lock.json")"
+  assert_eq agent_01TEST1 "$(jq -r '.resources["./src/agent.md"].id' "$ed/claude-lock.json")"
+  assert_eq agent_01TEST2 "$(jq -r '.resources["./src/scribe/agent.md"].id' "$ed/claude-lock.json")"
 }
 
 test_recovery_none_found() {

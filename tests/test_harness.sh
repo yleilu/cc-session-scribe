@@ -150,3 +150,21 @@ test_runner_errexit_is_on_in_a_test() {
   # positive: the passing test in the same file is ok
   assert_contains "$out" 'ok ee:test_ok'
 }
+
+# The real ant apply 2.14.0 refuses a lock key that does not start with ./, ../ or https://.
+test_stub_apply_refuses_bare_lock_key() {
+  printf '{"version":1,"resources":{"src/agent.md":{"kind":"agent","id":"agent_01TEST1"}}}\n' > "$HOME/lock.json"
+  local rc=0 err
+  err=$(ant apply --dry-run --lock-file "$HOME/lock.json" src/agent.md 2>&1 >/dev/null) || rc=$?
+  assert_eq 1 "$rc"
+  assert_contains "$err" 'entry "src/agent.md": resource keys start with ./, ../ or https://'
+}
+
+# Positive twin: keys in the ./ and ../ forms pass to the reply.
+test_stub_apply_accepts_relative_lock_keys() {
+  printf '{"version":1,"resources":{"./src/agent.md":{"kind":"agent","id":"agent_01TEST1"},"../x/src/agent.md":{"kind":"agent","id":"agent_01TEST2"}}}\n' > "$HOME/lock.json"
+  stub_ant_default apply "$(fixture apply-dry-run-unchanged.txt)"
+  local out
+  out=$(ant apply --dry-run --lock-file "$HOME/lock.json" src/agent.md)
+  assert_contains "$out" 'unchanged'
+}
