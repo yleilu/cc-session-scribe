@@ -374,3 +374,19 @@ test_export_key_matches_rel_and_creates_nothing() {
   assert_no_file "$SS_EXPORT_ROOT"
   assert_eq "$want" "$(ss_export_key P j)"
 }
+
+# A lock key starts with ./ or ../ (ant apply 2.14.0 refuses a bare key). An export root under
+# the state dir of the project gives a path with no ../, so the key gets ./.
+test_export_rel_under_state_dir_starts_dot() {
+  SS_EXPORT_ROOT="$HOME/.cc-session-scribe/P/exp"
+  load_lib
+  assert_eq './exp/P/j' "$(ss_export_dir_rel P j)"
+  assert_eq './exp/P/j' "$(ss_export_key P j)"
+}
+
+# Positive twin: the default form, outside the state dir, keeps its ../ start.
+test_export_rel_outside_state_dir_starts_dotdot() {
+  load_lib
+  case "$(ss_export_dir_rel P j)" in ../*) ;; *) fail "no ../ start: $(ss_export_dir_rel P j)" ;; esac
+  assert_eq "$(ss_export_dir_rel P j)" "$(ss_export_key P j)"
+}

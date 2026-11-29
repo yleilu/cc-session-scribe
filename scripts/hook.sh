@@ -95,6 +95,8 @@ _lock_has_lead() {
   fi
   # The same key as ss_export_key, from the cached canonical dirs.
   key=$(ss_rel_path "$H_EXPROOT/$1/$2" "${H_PBASE[$i]}")
+  # The form of ss_lock_key, with no fork.
+  case $key in ../* | ./*) ;; *) key="./$key" ;; esac
   case "$SS_NL${H_PLEADS[$i]}$SS_NL" in *"$SS_NL$key$SS_NL"*) return 0 ;; esac
   return 1
 }

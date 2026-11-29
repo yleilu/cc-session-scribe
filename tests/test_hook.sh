@@ -578,3 +578,17 @@ test_hook_submodule_job_dir_agrees_with_apply() {
   ev | hook > /dev/null
   gate_follows_lib "$PID" j "$JD"
 }
+
+# An export root under the state dir of the project: the lock keys start with ./, and the
+# hook still finds the lead of the job (no recovery ask).
+test_hook_lead_found_with_export_under_state_dir() {
+  setup_hook
+  SS_EXPORT_ROOT="$SS_STATE_DIR/$PID/exp"
+  export SS_EXPORT_ROOT
+  rm -f "$(ss_lockfile "$PID")"
+  recommit "$JD" 'scribe-cadence: 2h'
+  mk_applied_row "$PID" j "$JD"
+  assert_contains "$(jq -r '.resources | keys[0]' "$(ss_lockfile "$PID")")" './exp/'
+  ev | hook > "$HOME/out"
+  assert_not_contains "$(cat "$HOME/out")" 'holds no cloud pieces'
+}

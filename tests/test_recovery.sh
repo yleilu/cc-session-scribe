@@ -271,3 +271,20 @@ test_recovery_merge_keeps_unreadable_lock() {
   assert_exit 1 apply_cmd b --yes
   assert_eq 'not json' "$(cat "$(ss_lockfile "$PID")")"
 }
+
+# An export root under the state dir: the recovered keys of the project lock start with ./,
+# and a later apply finds the lead (no second recovery).
+test_recovery_keys_dot_with_export_under_state_dir() {
+  setup_lost
+  SS_EXPORT_ROOT="$SS_STATE_DIR/$PID/exp"
+  export SS_EXPORT_ROOT
+  stub_lists_with_names "$PID" j
+  apply_cmd j --yes > /dev/null || fail "apply --yes failed"
+  local lock k
+  lock=$(ss_lockfile "$PID")
+  for k in $(jq -r '.resources | keys[]' "$lock"); do
+    case $k in ./*) ;; *) fail "bare key $k" ;; esac
+  done
+  assert_eq agent_01TEST1 "$(jq -r '.resources["./exp/'"$PID"'/j/src/agent.md"].id' "$lock")"
+  assert_not_contains "$(apply_cmd j)" 'recovered'
+}

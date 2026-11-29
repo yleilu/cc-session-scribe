@@ -47,7 +47,7 @@ ss_export_dir_rel() {
   local abs base
   abs=$(ss_export_dir "$1" "$2") || return 1
   base=$(_ss_canon_mk "$SS_STATE_DIR/$1") || return 1
-  ss_rel_path "$abs" "$base"
+  ss_lock_key "$(ss_rel_path "$abs" "$base")"
 }
 
 # ss_export_key <project-id> <job>: the same value as ss_export_dir_rel, but it creates no dir.
@@ -56,7 +56,13 @@ ss_export_key() {
   local abs base
   abs=$(_ss_canon_any "$SS_EXPORT_ROOT") || return 1
   base=$(_ss_canon_any "$SS_STATE_DIR/$1") || return 1
-  ss_rel_path "$abs/$1/$2" "$base"
+  ss_lock_key "$(ss_rel_path "$abs/$1/$2" "$base")"
+}
+
+# ss_lock_key <rel-path>: the lock-key form of a relative path. ant 2.14.0 refuses a lock key
+# that does not start with ./, ../ or https://, so a path with no ../ start gets ./.
+ss_lock_key() {
+  case $1 in ../* | ./*) printf '%s\n' "$1" ;; *) printf './%s\n' "$1" ;; esac
 }
 
 # _ss_canon_any <path>: the canonical path. For a missing path: the canonical path of the

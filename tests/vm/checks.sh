@@ -81,8 +81,10 @@ hook_times() (
   stop_event "$root" s1 "$t" > "$HOME/event"
   i=0
   while [ "$i" -le "$HOOK_RUNS" ]; do
-    { time "$REPO/scripts/hook.sh" < "$HOME/event" > "$HOME/hook.out"; } 2>&1
+    # The hook stderr goes to a file, so that only the time reaches the timing list.
+    { time "$REPO/scripts/hook.sh" < "$HOME/event" > "$HOME/hook.out" 2> "$HOME/hook.err"; } 2>&1
     [ ! -s "$HOME/hook.out" ] || { echo "hook printed: $(cat "$HOME/hook.out")"; return 1; }
+    [ ! -s "$HOME/hook.err" ] || { echo "hook stderr: $(cat "$HOME/hook.err")"; return 1; }
     i=$((i + 1))
   done
 )
