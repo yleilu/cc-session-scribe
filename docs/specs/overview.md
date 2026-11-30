@@ -300,13 +300,16 @@ that process. A process that finds a lock held reads that PID file. The lock is 
 The takeover of a stale lock:
 
 1. A holder removes its lock in one atomic move of the lock directory out of the lock path, then
-   removes the moved directory. So no reader sees a lock directory that is half removed.
+   removes the moved directory. So no reader sees a lock directory that is half removed. A process
+   removes a lock only when its PID file holds the line of that process. A lock of a different
+   holder stays.
 2. A process that finds a stale lock takes a claim directory next to the lock directory. Only one
    process holds the claim. The claim holds the PID file of its claimer, in the form of a lock.
 3. A claim is stale by the same rules as a lock. A claimer that stalls is alive, so its claim is
    not stale, whatever its age. A process removes a stale claim with one move to a private name.
    When the moved directory holds a different PID line than the stale one, a new claimer made it
-   after the check, and the process moves it back.
+   after the check, and the process moves it back. A claim that holds the PID line of the process
+   is the own claim of that process.
 4. Under the claim, the process checks the lock again. When it is still stale, the process moves it
    away in the same way.
 5. The process removes the claim, then takes the lock the same way as a free lock.
@@ -314,7 +317,9 @@ The takeover of a stale lock:
 A process takes a free lock or a claim in one step. It writes its PID file into a new private
 directory, then renames that directory to the lock path. `mv` never replaces a directory that
 exists: it moves the new directory into it. The loser of a race then removes its directory from
-there. So no process ever writes into a lock directory that it did not make.
+there. The process holds the lock only when the lock path holds its own PID line after the
+rename. So no process ever writes into a lock directory that it did not make, and no process
+counts a directory that a different holder removed as its lock.
 
 So two processes never hold one lock at the same time, also when a holder exits during the check.
 The builder picks the form of the PID file and the short wait of each lock.

@@ -626,6 +626,22 @@ test_send_dream_after_failed_turn_lists_attached_uploads() {
   stub_ant_default beta:sessions:events.list "$(fixture events-s2.jsonl)"
   ss_release_turn "$PID" j "$(sid_now)" > /dev/null
   assert_eq 0 "$(up_count attached)"
+  # the next scribe send lists only the new part: the dream turn listed the old parts
+  printf '%s\n' '{"n":1}' >> "$CCD/s1.jsonl"
+  send_r scribe
+  assert_eq 3 "$(msg_count)"
+  t=$(msg_text 3)
+  assert_contains "$t" 'phase: scribe'
+  assert_not_contains "$t" "/mnt/session/uploads$m"
+  assert_not_contains "$t" 'The last turn failed.'
+  case "$t" in *"/transcript/"*"s1.jsonl.part-"*) ;; *) fail "the scribe send lists no new part: $t" ;; esac
+  # no part of the transcript is lost: the old parts were in a listed message of a good turn
+  assert_eq "$(wc -c < "$CCD/s1.jsonl" | tr -d ' ')" "$(_uploaded_end)"
+}
+
+# _uploaded_end: the offset plus the size of the last part of s1.jsonl in the manifest.
+_uploaded_end() {
+  awk -F'\t' '$1 == "up" && $2 ~ /s1\.jsonl\.part-[0-9]+$/ { o = $2; sub(/.*\.part-/, "", o); if (o + $3 > u) u = o + $3 } END { print u + 0 }' "$(man)"
 }
 
 test_send_dream_after_good_turn_lists_no_old_uploads() {

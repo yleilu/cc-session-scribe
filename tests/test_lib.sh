@@ -123,7 +123,7 @@ test_jobs_set_wait_gives_up() {
   assert_exit 1 ss_jobs_set --wait 0.05 P j state=asked
   assert_no_file "$SS_STATE_DIR/P/jobs"
   # positive: with no holder the same call writes the row
-  ss_lock_drop file.jobs.P
+  while ss_lock_held file.jobs.P; do sleep 0.05; done
   ss_jobs_set --wait 0.05 P j state=asked
   assert_eq asked "$(ss_jobs_get P j | cut -f4)"
 }
@@ -434,4 +434,55 @@ test_lock_publish_never_writes_into_other_dir() {
   assert_eq pid "$(ls -A "$SS_LOCKS_DIR/p")"
   # positive: with no holder, the publish takes the lock
   ( SS_TEST_LOCK_HOOK=publish:0 ss_lock_take q 0 ) || fail "the publish did not take a free lock"
+}
+
+# --- Fix round 1: a put that lost its dir, the owner check of a drop, an own claim ---
+
+# Important 1: A checks that L is free, W publishes L, A's mv nests into L, W drops L (and the
+# nested dir with it), A resumes. A must not report the lock as held.
+test_lock_put_never_holds_a_removed_dir() {
+  local q rc=0 line
+  load_lib
+  ( SS_TEST_LOCK_HOOK='put-checked:2 put-moved:2' ss_lock_take l 0 ) &
+  q=$!
+  wait_for_path "$SS_LOCKS_DIR/.at.put-checked"
+  line=$(live_line)
+  mkdir "$SS_LOCKS_DIR/l"
+  printf '%s\n' "$line" > "$SS_LOCKS_DIR/l/pid"
+  wait_for_path "$SS_LOCKS_DIR/.at.put-moved"
+  rm -rf "$SS_LOCKS_DIR/l"
+  wait "$q" || rc=$?
+  assert_eq 1 "$rc"
+  assert_no_file "$SS_LOCKS_DIR/l"
+  # positive: with no other holder, the same steps take the lock
+  rm -f "$SS_LOCKS_DIR"/.at.*
+  ( SS_TEST_LOCK_HOOK='put-checked:0 put-moved:0' ss_lock_take m 0 ) || fail "a free lock was not taken"
+}
+
+# A drop removes only the own lock.
+test_lock_drop_keeps_lock_of_other_holder() {
+  load_lib
+  hold_lock o 3
+  ss_lock_drop o
+  ss_lock_held o || fail "a drop removed the lock of a different live holder"
+  # positive: the own lock goes
+  ss_lock_take p 1
+  ss_lock_drop p
+  assert_no_file "$SS_LOCKS_DIR/p"
+}
+
+# Minor 1: a claim that holds the own PID line is the own claim, not a block.
+test_lock_own_put_back_claim_is_own() {
+  load_lib
+  mkdir -p "$SS_LOCKS_DIR/s" "$SS_LOCKS_DIR/s.claim"
+  printf '%s Thu Jan  1 00:00:00 1970\n' "$(dead_pid)" > "$SS_LOCKS_DIR/s/pid"
+  printf '%s %s\n' "$(ss_mypid)" "$(_ss_lstart "$(ss_mypid)")" > "$SS_LOCKS_DIR/s.claim/pid"
+  ss_lock_take s 1 || fail "the own claim blocked the takeover"
+  assert_no_file "$SS_LOCKS_DIR/s.claim"
+  # positive: a claim of a different live process still blocks
+  ss_lock_drop s
+  mkdir -p "$SS_LOCKS_DIR/t" "$SS_LOCKS_DIR/t.claim"
+  printf '%s Thu Jan  1 00:00:00 1970\n' "$(dead_pid)" > "$SS_LOCKS_DIR/t/pid"
+  live_line > "$SS_LOCKS_DIR/t.claim/pid"
+  assert_exit 1 ss_lock_take t 0.3
 }

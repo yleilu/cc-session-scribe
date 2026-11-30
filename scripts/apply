@@ -34,6 +34,21 @@ _find_job() {
   AP_JD=$(printf '%s\n' "$line" | cut -f4)
 }
 
+# _skill_hash_err: the error of a failed skill hash. A skill that does not resolve gets the same
+# message as in the skill export.
+_skill_hash_err() {
+  local n
+  while IFS= read -r n; do
+    [ -n "$n" ] || continue
+    if ! ss_skill_resolve "$AP_ROOT" "$n" >/dev/null 2>&1; then
+      ss_log "$AP_PID" "$AP_JOB" ERROR skill-missing "name=$n"
+      err "a declared skill does not resolve (see the log)"
+      return 0
+    fi
+  done <<< "$(_ss_skill_names "$AP_KEYS" 2>/dev/null)"
+  err "hash of the declared skills failed"
+}
+
 # _export: steps 1 to 5. Sets AP_ED, AP_SOURCE, AP_KEYS, AP_FILES, AP_JH and AP_SH. The hashes
 # come before the copy: a commit during the apply then shows as a change at the next Stop.
 _export() {
@@ -44,7 +59,7 @@ _export() {
   AP_ED=$(ss_export_dir "$AP_PID" "$AP_JOB") || return 1
   AP_KEYS=$(cat "$AP_ED/keys.json") || return 1
   # The skill hash reads the skill files before their copy, the same as the job hash.
-  AP_SH=$(ss_skill_hash "$AP_ROOT" "$AP_KEYS") || { err "hash of the declared skills failed"; return 1; }
+  AP_SH=$(ss_skill_hash "$AP_ROOT" "$AP_KEYS" 2>/dev/null) || { _skill_hash_err; return 1; }
   ss_export_skills "$AP_PID" "$AP_JOB" "$AP_ROOT" || rc=$?
   case $rc in
     0) ;;

@@ -181,7 +181,11 @@ test_skill_missing_keeps_row() {
   setup_apply
   recommit_job 'skills: [nope]'
   ss_jobs_set "$PID" j job-hash=old state=applied
-  assert_exit 1 apply_cmd j --yes
+  local out rc=0
+  out=$(apply_cmd j --yes 2>&1) || rc=$?
+  assert_eq 1 "$rc"
+  assert_contains "$out" 'a declared skill does not resolve (see the log)'
+  assert_contains "$(cat "$SS_LOG")" 'skill-missing name=nope'
   assert_eq old "$(row_col 2)"
   assert_eq 0 "$(stub_ant_count apply)"
 }
