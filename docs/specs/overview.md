@@ -461,12 +461,12 @@ The sender and the waiter read the API key only from `ANTHROPIC_API_KEY`, and th
 from `ANTHROPIC_WORKSPACE_ID`. A `Stop` hook gives the sender the environment of Claude Code,
 which can lack a key that the profile of the user exports. So a sender that finds `ANTHROPIC_API_KEY`
 empty, before any other work, runs itself one time again as `$SHELL -lc` (`/bin/sh` when `SHELL` is
-empty), with the same arguments, stdin and stdout. It sets `SS_LOGIN_ENV=1` first, so the second run
+empty), with the same arguments and stdout, and no stdin. It does this only when the name of `$SHELL` is `sh`, `bash`, `zsh`, `dash`, `ksh` or `ash`, because a different shell can parse the script wrong. It sets `SS_LOGIN_ENV=1` first, so the second run
 never runs a third. The sender writes one `send-login-env` line to the log and no value. The login
 shell is a second read of the environment, never a Keychain read. It supplies
 `ANTHROPIC_WORKSPACE_ID` too. The re-run happens in the sender, so the hook stays fast. A sender
 that still finds `ANTHROPIC_API_KEY` empty sends nothing. It writes the reason to the log and one
-notice line that says that a login shell found no key, and names the profile files (see *Schedule
+notice line that says that a login shell found no key (or that no login shell ran), and names the profile files (see *Schedule
 entries*).
 
 The waiter is bash plus `ant`. It is never a `claude` process. It waits for the turn, then

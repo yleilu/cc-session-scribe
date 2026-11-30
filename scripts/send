@@ -13,12 +13,20 @@ SS_SELF_DIR="$(cd "$(dirname "$0")" && pwd)"
 # The Stop hook gives send the environment of Claude Code, which can lack a key that a login
 # profile exports. With no key, send runs itself one time in a login shell, with the same
 # arguments, stdin and stdout. SS_LOGIN_ENV stops a second run. The workspace comes with the key.
+# Only a POSIX shell runs the script: fish or csh would parse it wrong and end the send silently.
 if [ -z "${ANTHROPIC_API_KEY:-}" ] && [ -z "${SS_LOGIN_ENV:-}" ]; then
-  SS_LOGIN_ENV=1
-  export SS_LOGIN_ENV
-  ss_log - - send-login-env
-  shopt -s execfail
-  exec "${SHELL:-/bin/sh}" -lc 'exec "$0" "$@"' "$0" "$@"
+  case "${SHELL:-/bin/sh}" in
+    */sh | */bash | */zsh | */dash | */ksh | */ash | sh | bash | zsh | dash | ksh | ash)
+      SS_LOGIN_ENV=1 SS_LOGIN_RAN=1
+      export SS_LOGIN_ENV SS_LOGIN_RAN
+      ss_log - - send-login-env
+      shopt -s execfail
+      # No stdin: on the on-demand path the login shell would inherit the terminal.
+      exec "${SHELL:-/bin/sh}" -lc 'exec "$0" "$@"' "$0" "$@" </dev/null
+      # The exec failed: no login shell ran.
+      unset SS_LOGIN_RAN
+      ;;
+  esac
 fi
 
 usage() {
@@ -82,7 +90,11 @@ S_TMP=$(mktemp -d "${TMPDIR:-/tmp}/ss-send.XXXXXX") || skip tmp-failed
 # With no key, each cloud call fails. A schedule entry runs a login shell, so the usual cause is
 # an export that no login profile holds. The notice line reaches the user at the next Stop.
 if [ -z "${ANTHROPIC_API_KEY:-}" ]; then
-  ss_wb_error "$PID" "$S_JOB" "A login shell found no ANTHROPIC_API_KEY for the send, so it sent nothing. Export the key in a file that every zsh reads, ~/.zshenv or ~/.zprofile, or for bash in ~/.bash_profile or ~/.profile."
+  if [ -n "${SS_LOGIN_RAN:-}" ]; then
+    ss_wb_error "$PID" "$S_JOB" "A login shell found no ANTHROPIC_API_KEY for the send, so it sent nothing. Export the key in a file that every zsh reads, ~/.zshenv or ~/.zprofile, or for bash in ~/.bash_profile or ~/.profile."
+  else
+    ss_wb_error "$PID" "$S_JOB" "ANTHROPIC_API_KEY is empty for the send, and no login shell ran, so it sent nothing. Export the key in a file that every zsh reads, ~/.zshenv or ~/.zprofile, or for bash in ~/.bash_profile or ~/.profile."
+  fi
   skip no-api-key
 fi
 KEYS=$(ss_fm_json "$JD/agent.md" 2>/dev/null) || skip lead-unreadable

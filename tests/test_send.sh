@@ -771,7 +771,7 @@ test_send_failed_send_keeps_orphans_of_other_sessions() {
 # fake_login_shell <exports>: a $SHELL stub. It records its arguments, runs <exports> (shell text)
 # as the login profile, then runs the -lc script like a login shell.
 fake_login_shell() {
-  cat > "$HOME/fake-shell" <<EOF
+  cat > "$HOME/zsh" <<EOF
 #!/usr/bin/env bash
 printf '%s\n' "\$*" >> "$HOME/fake-shell.calls"
 $1
@@ -780,8 +780,8 @@ s=\$1
 shift
 exec bash -c "\$s" "\$@"
 EOF
-  chmod +x "$HOME/fake-shell"
-  SHELL="$HOME/fake-shell"
+  chmod +x "$HOME/zsh"
+  SHELL="$HOME/zsh"
   export SHELL
 }
 shell_calls() { { cat "$HOME/fake-shell.calls" 2>/dev/null || true; } | wc -l | tr -d ' '; }
@@ -842,4 +842,38 @@ test_send_login_shell_keeps_arguments() {
   ANTHROPIC_API_KEY='' send_r scribe --note "a b \"c\" 'd'"
   assert_eq 1 "$(msg_count)"
   assert_contains "$(msg_text 1)" "a b \"c\" 'd'"
+}
+
+test_send_non_posix_shell_skips_with_notice() {
+  setup_send
+  fake_login_shell 'export ANTHROPIC_API_KEY=from-profile'
+  mv "$HOME/zsh" "$HOME/fish"
+  SHELL="$HOME/fish"
+  ANTHROPIC_API_KEY='' send_r scribe
+  assert_eq 0 "$(shell_calls)"
+  assert_eq 0 "$(login_env_count)"
+  assert_eq 0 "$(msg_count)"
+  assert_contains "$(log_text)" 'reason=no-api-key'
+  assert_contains "$(cat "$SS_STATE_DIR/$PID/j/notice")" 'no login shell ran'
+  # positive: a POSIX name runs the login shell
+  mv "$HOME/fish" "$HOME/zsh"
+  SHELL="$HOME/zsh"
+  ANTHROPIC_API_KEY='' send_r scribe
+  assert_eq 1 "$(shell_calls)"
+  assert_eq 1 "$(msg_count)"
+}
+
+test_send_login_shell_gets_no_stdin() {
+  setup_send
+  fake_login_shell 'cat > "$HOME/fake-shell.stdin"; export ANTHROPIC_API_KEY=from-profile'
+  printf 'typed\n' | ANTHROPIC_API_KEY='' send_r scribe
+  assert_eq 1 "$(msg_count)"
+  assert_eq 0 "$(wc -c < "$HOME/fake-shell.stdin" | tr -d ' ')"
+}
+
+test_send_preset_guard_notice_says_no_login_shell() {
+  setup_send
+  fake_login_shell ':'
+  ANTHROPIC_API_KEY='' SS_LOGIN_ENV=1 send_r scribe
+  assert_contains "$(cat "$SS_STATE_DIR/$PID/j/notice")" 'no login shell ran'
 }
