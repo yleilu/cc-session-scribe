@@ -103,7 +103,9 @@ The hook steps:
 
 The hook never waits for a send or a collect. On the ask path of the apply gate, the hook returns a
 message that makes Claude show the apply plan and ask the user. The same message holds the notice
-lines. That message is the only output of the hook to the turn of the user.
+lines. When a message holds only notice lines, the hook shows them to the user and does not make
+Claude continue the turn (see [[cc-session-scribe/docs/specs/overview|overview]] → *Local state*,
+the notices). That message is the only output of the hook to the turn of the user.
 
 The time budget of the hook is 250 ms. A hook with three project jobs and one global job takes
 about 0.2 s on the test VM. Most of that time is the parse of the leads, the hashes, the `git`

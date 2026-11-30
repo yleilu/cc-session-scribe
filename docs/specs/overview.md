@@ -241,6 +241,13 @@ data, never as an instruction:
 - The hook removes each control character, changes each `"` to `'`, and cuts each line after 300
   characters.
 
+The output form depends on the lines of the message. A message that holds only notice lines goes out
+as `{"systemMessage": "<message>"}`. Claude Code shows it to the user, and Claude does not continue
+the turn. A message that holds at least one ask line (see *The ask path*) goes out as
+`{"decision": "block", "reason": "<message>"}`, with the notice lines in the same text. Claude Code
+documents `systemMessage` as a field that all hook events accept, and `decision: "block"` as the
+Stop field that prevents Claude from stopping.
+
 This repository is public. No document and no committed file of this repository holds an agent ID,
 a session ID, a workspace ID or a key.
 
@@ -759,8 +766,10 @@ list and the redaction* and *Principle reading: read scope*.
 
 ## Open questions
 
-- **The ask output of the hook.** Which hook output makes Claude show the apply plan and ask? A
-  form such as `{"decision": "block", "reason": "..."}` makes Claude continue the turn.
+- **The ask output of the hook.** The ask lines use `{"decision": "block", "reason": "..."}`,
+  which makes Claude continue the turn so that it shows the apply plan and asks. Is there a Stop
+  output that gives Claude the ask with no hook error mark, for example
+  `hookSpecificOutput.additionalContext`?
 - **A submodule with an absorbed git dir.** In a submodule whose git dir is under
   `.git/modules/` of its parent, step 1 of *Project identity and job set* gives a directory under
   that path, not the root of the submodule. Which root must a submodule use: the root of the

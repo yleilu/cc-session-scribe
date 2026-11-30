@@ -14,6 +14,7 @@ SS_SEND_CMD="${SS_SEND_CMD:-$SS_PLUGIN_ROOT/scripts/send}"
 SS_APPLY_CMD="${SS_APPLY_CMD:-$SS_PLUGIN_ROOT/scripts/apply}"
 H_SCHED="$SS_PLUGIN_ROOT/scripts/schedule"
 H_MSG=''          # the message, one line for each item
+H_ASK=false       # true when the message holds an ask line
 H_ACTIVE=false    # stop_hook_active of the event
 H_LINES=''        # the transcript line count, read once when a job needs it
 H_TMP=''          # the temp dir of this run
@@ -176,6 +177,7 @@ _pid_of() {
 # --- The ask texts (D2) ---
 _ask_text() {
   local job="$1" root="$2" kind="$3" svcs="$4," apply cd svc
+  H_ASK=true
   cd="cd $(_q "$root") &&"
   apply="$(_q "$SS_PLUGIN_ROOT/scripts/apply")"
   if [ "$kind" = credential ]; then
@@ -407,7 +409,15 @@ hook_main() {
   done
   rm -rf "$H_TMP"
   # Step 7.
-  [ -z "$H_MSG" ] || jq -nc --arg r "$H_MSG" '{decision: "block", reason: $r}' >&3
+  # An ask line makes Claude continue the turn (block). A message of notice lines only is shown
+  # to the user and never continues the turn (systemMessage).
+  if [ -z "$H_MSG" ]; then
+    :
+  elif [ "$H_ASK" = true ]; then
+    jq -nc --arg r "$H_MSG" '{decision: "block", reason: $r}' >&3
+  else
+    jq -nc --arg r "$H_MSG" '{systemMessage: $r}' >&3
+  fi
 }
 
 exec 3>&1 >/dev/null 2>&1
