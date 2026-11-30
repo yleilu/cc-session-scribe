@@ -70,6 +70,17 @@ ss_now() {
 ss_month() { ss_epoch_fmt "$(ss_now)" %Y-%m; }
 ss_date() { ss_epoch_fmt "$(ss_now)" %Y-%m-%d; }
 ss_hhmm() { ss_epoch_fmt "$(ss_now)" %H:%M; }
+# ss_utc_offset: the UTC offset of the host at the send time, as +HHMM or -HHMM.
+ss_utc_offset() { ss_epoch_fmt "$(ss_now)" %z; }
+# ss_date_back <days>: the local date <days> days before the send date. The count starts at noon of
+# the send date, so that a clock change of the zone never moves the result to a different date.
+ss_date_back() {
+  local hms h m s noon
+  hms=$(ss_epoch_fmt "$(ss_now)" '%H %M %S')
+  read -r h m s <<< "$hms"
+  noon=$(($(ss_now) - (10#$h * 3600 + 10#$m * 60 + 10#$s) + 43200))
+  ss_epoch_fmt "$((noon - $1 * 86400))" %Y-%m-%d
+}
 
 # --- Log ---
 # ss_log <project-id|-> <job|-> <event> [k=v ...]

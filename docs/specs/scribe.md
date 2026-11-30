@@ -167,6 +167,10 @@ Serves intents 3, 4, 11 and 12.
 6. The sender sends one `user.message`. The header holds these lines, in this order:
    - `phase: scribe`.
    - `date:` and `time:`, the local date and the local time of the send.
+   - `utc-offset:`, the UTC offset of the host at the send, as `+HHMM` or `-HHMM`. An agent adds it
+     to a UTC event timestamp to find the local date of the event.
+   - `history-since:`, only when the lead sets `history-days`. The value is the local date
+     `history-days` days before the send date. An agent writes no note for an event before this date.
    - `branch:`, the checked-out branch of the project root. The value is empty when `HEAD` is
      detached or when the project has no repository.
    - `uploads:`, the list of the mount paths. After a failed turn, the list first names each upload

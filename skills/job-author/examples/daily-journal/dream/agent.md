@@ -36,7 +36,7 @@ Otherwise, do these steps for each date directory under `<store>/pending/`:
 2. Read each pending file of the date.
 3. Merge each pending bullet into the entry. The key of a bullet is its timestamp, its session ID and its text. When a journal file of the date already holds a bullet with the same key, do not add the bullet again.
 4. Sort the bullets by timestamp.
-5. Write the summary of the entry again, from all bullets of the entry.
+5. Write the summary of the entry again, from all bullets of the entry. Each date directory is its own entry. Never put the bullets of one date in the entry of a different date.
 6. Write the entry to the journal files of the date in the store. The first file holds the summary.
 7. Write a copy of each journal file of the date to `/mnt/session/outputs/journal--<date>.md` and `/mnt/session/outputs/journal--<date>-<n>.md`.
 8. Write `/mnt/session/outputs/journal--.gitignore` with the one line `*`.
@@ -54,7 +54,7 @@ A dream can stop after step 7 and run again with the same pending files. Step 3 
 - <timestamp> [<session-id>] <text>
 ```
 
-Copy each bullet with no change, because its text is a part of its key. Write the summary in ASD-STE100 Strict. Use the asd-ste100-skill skill and the asd-ste100-patches skill. Add no fact that a note does not state. Keep each hedge at its strength.
+Copy each bullet with no change, because its text is a part of its key. The summary covers only the bullets of the date of the entry. Name no other date in it. Write the summary in ASD-STE100 Strict. Use the asd-ste100-skill skill and the asd-ste100-patches skill. Add no fact that a note does not state. Keep each hedge at its strength.
 
 ## No questions
 

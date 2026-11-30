@@ -350,6 +350,8 @@ test_template_drift_reminder_copy_unchanged() {
   mk_skill_dirs
   local d t before after
   d=$(copy_tpl daily-journal)
+  # The copy is an old one: its template key names v1, whatever the shipped version is.
+  sed 's/^template: daily-journal@v.*/template: daily-journal@v1/' "$d/agent.md" > "$d/agent.md.new" && mv "$d/agent.md.new" "$d/agent.md"
   t=$(plugin_tree 2)
   before=$(cd "$d" && find . -type f | LC_ALL=C sort | xargs shasum -a 256)
   SS_JOB_AUTHOR_DIR="$t" jv "$d"

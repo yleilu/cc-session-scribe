@@ -449,11 +449,15 @@ if [ -z "$SID" ]; then _create; else _attach; fi
 
 # --- Step 10: the message ---
 _message() {
-  local j=0
+  local j=0 hdays
   printf 'phase: %s\n' "$S_PHASE"
   if [ "$S_PHASE" = dream ] && [ "$S_TRIGGER" = on-demand ]; then printf 'trigger: on-demand\n'; fi
   if [ "$S_NOTE_SET" = 1 ]; then printf 'note: %s\n' "$S_NOTE"; fi
   printf 'date: %s\ntime: %s\n' "$(ss_date)" "$(ss_hhmm)"
+  printf 'utc-offset: %s\n' "$(ss_utc_offset)"
+  # Only a job with history-days has the line. The key value is valid here: ss_sync_list checked it.
+  hdays=$(printf '%s' "$KEYS" | jq -r '."history-days" // empty | tostring' 2>/dev/null) || hdays=
+  [ -z "$hdays" ] || printf 'history-since: %s\n' "$(ss_date_back "$hdays")"
   # The checked-out branch of the project root. Empty when HEAD is detached or no repo exists.
   printf 'branch: %s\n' "$(git -C "$ROOT" symbolic-ref --quiet --short HEAD 2>/dev/null </dev/null || true)"
   if [ "$N" = 0 ] && [ -z "$OLD_MOUNTS" ]; then printf 'uploads: []\n'; else printf 'uploads:\n'; fi

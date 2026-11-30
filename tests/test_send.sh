@@ -74,6 +74,56 @@ test_send_scribe_header() {
   assert_not_contains "$t" 'note:'
 }
 
+# The header gives the UTC offset of the host, so that an agent reads the local date of an event.
+test_send_header_utc_offset() {
+  setup_send
+  TZ=UTC-8 send_r scribe
+  printf '%s\n' "$(msg_text 1)" | grep -qx 'utc-offset: +0800' || fail "no utc-offset line in [$(msg_text 1)]"
+}
+
+# A negative offset keeps its sign. Positive twin: test_send_header_utc_offset.
+test_send_header_utc_offset_negative() {
+  setup_send
+  TZ=UTC+5 send_r scribe
+  printf '%s\n' "$(msg_text 1)" | grep -qx 'utc-offset: -0500' || fail "no utc-offset line in [$(msg_text 1)]"
+}
+
+# history-days gives the line history-since: the local date that many days before the send date.
+test_send_header_history_since() {
+  setup_send
+  with_lead 'history-days: 7'
+  SS_FAKE_NOW=1764400000 TZ=UTC0 send_r scribe
+  printf '%s\n' "$(msg_text 1)" | grep -qx 'history-since: 2025-11-22' || fail "no history-since line in [$(msg_text 1)]"
+}
+
+# A string value gives the same date. The line sits after utc-offset and before branch.
+test_send_header_history_since_string_and_order() {
+  local t
+  setup_send
+  with_lead 'history-days: "30"'
+  SS_FAKE_NOW=1764400000 TZ=UTC0 send_r scribe
+  t=$(msg_text 1)
+  printf '%s\n' "$t" | grep -qx 'history-since: 2025-10-30' || fail "no history-since line in [$t]"
+  assert_eq 'time utc-offset history-since branch' "$(printf '%s\n' "$t" | sed -n 's/^\(time\|utc-offset\|history-since\|branch\):.*/\1/p' | tr '\n' ' ' | sed 's/ $//')"
+}
+
+# The date is the local date of the send, also at 00:30 after a clock change of the zone.
+test_send_header_history_since_across_dst() {
+  [ -e /usr/share/zoneinfo/America/New_York ] || return 0
+  setup_send
+  with_lead 'history-days: 7'
+  SS_FAKE_NOW=1773030600 TZ=America/New_York send_r scribe
+  printf '%s\n' "$(msg_text 1)" | grep -qx 'history-since: 2026-03-02' || fail "no history-since line in [$(msg_text 1)]"
+}
+
+# With no history-days key the header has no history-since line. Positive twin: test_send_header_history_since.
+test_send_header_no_history_since() {
+  setup_send
+  send_r scribe
+  assert_not_contains "$(msg_text 1)" 'history-since'
+  assert_contains "$(msg_text 1)" 'utc-offset: '
+}
+
 # The header names the checked-out branch of the project root.
 test_send_header_branch() {
   setup_send

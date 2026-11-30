@@ -120,6 +120,8 @@ The framework sends only two message kinds to the lead. Each message starts with
 - `trigger: on-demand`, on a dream that the user started early.
 - `note: <text>`, when the user gave a note.
 - `date:` and `time:`.
+- `utc-offset:`, the UTC offset of the host. With it, an agent finds the local date of a UTC event timestamp.
+- `history-since:`, only when the job sets `history-days`. It is the local date from which the history starts.
 - `branch:`, the checked-out branch of the project root. It is empty when HEAD is detached.
 - `uploads:`, the list of the mount paths of the uploads of the message, under `/mnt/session/uploads/`. After a failed turn, the next message lists the uploads of that turn again.
 

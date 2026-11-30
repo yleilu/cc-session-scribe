@@ -36,6 +36,8 @@ Each message starts with a header:
 - The line `phase:` is `scribe` or `dream`.
 - A dream header can also hold the line `trigger: on-demand` and the line `note:`.
 - The lines `date:` and `time:` give the local date and the local time of the send.
+- The line `utc-offset:` gives the UTC offset of the host. Its form is `+HHMM` or `-HHMM`.
+- The line `history-since:` is present only when the job sets `history-days`. It gives the local date from which the history starts.
 - The line `branch:` names the checked-out branch of the project. Its value is empty when HEAD is detached or when the project has no repository.
 - The list `uploads:` gives the mount path of each upload of the message. Each upload is read-only. After a turn with no error, the framework removes the uploads of that turn. After a failed turn, the next message lists them again.
 
@@ -86,6 +88,7 @@ Example of a scribe task:
 phase: scribe
 date: 2026-11-29
 time: 14:05
+utc-offset: +0000
 branch: main
 uploads:
   - /mnt/session/uploads/s3/transcript/.claude/projects/p/s1.jsonl.part-1404

@@ -172,7 +172,7 @@ daily-journal/
 # agent.md (the lead)
 ---
 cc-session-scribe: daily-journal      # framework key: identification
-template: daily-journal@v1            # framework key: the install writes it
+template: daily-journal@v2            # framework key: the install writes it
 scribe-cadence: 5msg                  # framework key: count form, the hook applies it
 dream-schedule: "02:00"               # framework key: one schedule entry
 write-back:                           # framework key: the only opt-in of this job
@@ -205,8 +205,10 @@ Pass each helper only the header, the task and the paths. Add no instruction of 
 
 The scribe helper (`model: claude-sonnet-5-5`) reads its cursor, reads the transcript lines after
 the cursor, and writes terse ISO-timestamped bullets to `pending/<date>/<cc-session-id>.md` in the
-store. Each bullet names the files, the decisions and the blockers of the session. Then the helper
-advances its cursor.
+store. `<date>` is the local date of the event of the bullet: the helper adds the `utc-offset:` line of
+the header to the UTC timestamp of the event. With a `history-since:` line in the header, the helper
+writes no bullet for an event before that date. Each bullet names the files, the decisions and the
+blockers of the session. Then the helper advances its cursor.
 
 The dream helper (`model: claude-opus-5-5`) does these steps for each date of the pending notes:
 
@@ -220,6 +222,8 @@ The dream helper (`model: claude-opus-5-5`) does these steps for each date of th
    to `<project-root>/daily-journal/.gitignore`, so that git ignores the journal directory with no
    edit of a file of the project.
 5. Remove the processed notes from `pending/`.
+
+The summary of an entry covers only the date of that entry.
 
 **Scribe trace.** A Claude Code session stops → `hook.sh` finds the project ID and the job set →
 the apply gate finds both hashes equal → the transcript has 5 or more new lines since the

@@ -83,7 +83,7 @@ test_template_keys() {
   assert_eq '<project-root>/daily-journal' "$(printf '%s' "$fm" | jq -r '."write-back"[0].to')"
   assert_eq asd-ste100-patches "$(printf '%s' "$fm" | jq -r '.skills[1].name')"
   assert_eq 5msg "$(printf '%s' "$fm" | jq -r '."scribe-cadence"')"
-  assert_eq daily-journal@v1 "$(printf '%s' "$fm" | jq -r '.template')"
+  assert_eq daily-journal@v2 "$(printf '%s' "$fm" | jq -r '.template')"
   fm=$(ss_fm_json "$EX/doc-updater/agent.md")
   assert_eq 6h "$(printf '%s' "$fm" | jq -r '."dream-schedule"')"
   assert_eq copy "$(printf '%s' "$fm" | jq -r '."write-back"[0].method')"
@@ -216,6 +216,41 @@ test_change_records() {
     assert_contains "$(cat "$f")" "## $j@v1"
     assert_eq 'First version.' "$(awk -v h="## $j@v1" '$0 == h { f = 1; next } f && /^## / { exit } f && NF { print; exit }' "$f")"
   done
+}
+
+# daily-journal at v2 records the event-date change. Positive twin: the v1 record stays.
+test_change_record_daily_journal_v2() {
+  local f="$REPO/skills/job-author/changes.md"
+  assert_contains "$(cat "$f")" '## daily-journal@v2'
+  assert_contains "$(awk '$0 == "## daily-journal@v2" { f = 1; next } f && /^## / { exit } f' "$f")" 'local date of the event'
+}
+
+# Each lead lists the two header lines that the sender adds. Positive twin: the same lead lists date.
+test_template_leads_list_date_lines() {
+  local j
+  for j in $TPL_JOBS; do
+    has_line "$EX/$j/agent.md" 'The lines `date:` and `time:` give'
+    has_line "$EX/$j/agent.md" 'The line `utc-offset:` gives the UTC offset of the host.'
+    has_line "$EX/$j/agent.md" 'The line `history-since:` is present only when the job sets `history-days`.'
+  done
+}
+
+# The daily-journal scribe files a note under the local date of the event, never under the date line.
+test_template_journal_scribe_event_date() {
+  local f="$EX/daily-journal/scribe/agent.md"
+  has_line "$f" '`<offset>` is the value of the `utc-offset:` line of the header.'
+  has_line "$f" 'Never use the `date:` line of the header for `<date>`.'
+  has_line "$f" 'When the header has a `<since>` and the `<date>` is before `<since>`, write no bullet for that event.'
+  has_line "$f" 'step 7 moves the cursor over it.'
+  has_line "$f" 'a summary of the instruction in about 20 words or fewer'
+  assert_not_contains "$(cat "$f")" '`<date>` is the value of the `date:` line'
+}
+
+# Each date directory is its own entry, and its summary covers only that date.
+test_template_journal_dream_entry_per_date() {
+  local f="$EX/daily-journal/dream/agent.md"
+  has_line "$f" 'Each date directory is its own entry.'
+  has_line "$f" 'The summary covers only the bullets of the date of the entry.'
 }
 
 # tpl_install <root>: copy each template into <root>/.claude/agents/, with the two skills of
