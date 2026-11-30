@@ -35,12 +35,12 @@ compaction. The sender and the sync in are in the scribe spec.
 9. *(proposed)* A job that appends output in its dream phase must write idempotently, so that a dream that runs again over the same notes never duplicates an entry.
 10. *(proposed)* The dream helper must run in one persistent thread of the job session, so that it keeps its understanding of the repository across dreams.
 12. *(proposed)* The framework must treat a turn as done only at `session.status_idle`, with each sent `user.message` processed. It must never read a completion line from the text of the agent.
-13. *(proposed)* A waiter that dies, or that reaches its wall-clock bound, must lose no result. The next waiter or the next scheduled trigger of the job pair must collect the results. The default bound is 30 minutes.
+13. *(proposed)* A waiter that dies, or that reaches its wall-clock bound, must lose no result. The next waiter or the next scheduled trigger of the job pair must collect the results. The default bound is 30 minutes. The one exception: when the download of one file fails 3 times, the collect skips that file, and writes a WARN line to the log and one notice line.
 14. *(proposed)* The waiter must write the raw session status, the `stop_reason` and each `session.error` event of each turn to the log.
 17. *(proposed)* Review helpers, review rounds and consensus must stay in the workflow of the job, never in the framework.
 19. *(proposed)* A clock time in `dream-schedule` must use the local time zone of the host.
 20. The write-back must do only what the job declares in `write-back`, and the job contract must decide where a merge happens. The framework must merge in the local repository only for a git entry that grants `allow: [merge]`. With no `allow`, it must only create or fast-forward the declared ref. It must never force a ref.
-21. *(proposed)* A rotation must lose no output and no cost of the old session. The rotation step must wait for the current turn of the old session, collect that session one time, and only then clear `session-id`.
+21. *(proposed)* A rotation must lose no output and no cost of the old session. The rotation step must wait for the current turn of the old session, collect that session one time, and only then clear `session-id`. The one exception: after 3 failed rotation tries for one session, the rotation step clears `session-id`, and writes a WARN line to the log and one notice line.
 22. *(proposed)* Each job pair must have one always-on job session, which its scribe messages and its dream messages share.
 23. *(proposed)* The framework must never start a new thread from a summary. It must only trigger the native compaction of a thread, as `compact-after-dream` and `compact-at` declare.
 24. The framework must catch each write-back error, for each method. On an error, it must undo its partial action, write nothing partial, write the error to the log and report it to the user. It must leave the result not written back, so that the next collect tries again. It must never guess a target and never invent a ref name.
@@ -79,7 +79,11 @@ dream*). The schedule entries are in [[cc-session-scribe/docs/specs/overview|ove
 5. The sender sends one dream `user.message`. The header holds the phase `dream`, the date, the
    time, the `branch:` line and the `uploads:` list, as the scribe header does (scribe → *The
    sender*). The header of an on-demand dream also holds the line `trigger: on-demand` and the
-   optional `note:` line. A dream send always sends its message, also with no new upload.
+   optional `note:` line. A dream send always sends its message, also with no new upload. After a
+   failed turn, the `uploads:` list first names each upload that the manifest still marks
+   `attached`, the same as a scribe resend (scribe → *A failed turn*). The lead copies each listed
+   upload in each turn, also in a dream turn. So the release after a good dream turn frees no
+   upload that no turn copied.
 6. The sender forks a waiter, with the session ID of the send as an argument.
 7. The lead checks whether the pending notes in the memory store are empty, as its prompt says.
    What the lead of each template does with empty notes is in
@@ -254,6 +258,11 @@ rules prevent most errors. The framework catches each error that still occurs.
 
 The target of a git entry must also be in the sync input. The waiter never forces a ref.
 
+**No `..` part in `to`.** A `to` path with a `..` part is a write-back error: the waiter writes
+nothing and appends one notice line. A `..` part can climb out of each check of the target. Two
+dots inside a name, for example `a..b`, are no `..` part. `job-verify` rejects an entry whose `to`
+has a `..` part (job-agent → *job-verify*).
+
 **The framework state is no target.** A write-back never writes into the state of the framework
 under `~/.cc-session-scribe/`. The waiter refuses a target in these cases. Each case is a write-back
 error:
@@ -295,6 +304,7 @@ The waiter catches each error of each method. Examples:
 - A failed fetch.
 - A missing path, for example a target repository that does not exist.
 - A target in the framework state (see *Write-back*).
+- A `to` path with a `..` part (see *Write-back*).
 
 On an error, the waiter does these steps:
 
@@ -352,9 +362,9 @@ A session that the API reports as not found counts as terminated. The rotation s
 are a failed retrieve of the old session, an `ant` error of the collect, and a failed resource
 delete. Then the rotation step clears nothing, counts the deferral in `rotate-fails` and writes it
 to the log. The next send runs the rotation step again. So a short outage loses no output. The
-third deferral of one session clears `session-id` anyway. The log then holds a warning: outputs,
-cost and uploads of the old session may be missed. So one error that always repeats never stops
-the job pair.
+third deferral of one session clears `session-id` anyway. The log then holds a warning, and the
+`notice` file of the job pair holds one line: outputs, cost and uploads of the old session may be
+missed. So one error that always repeats never stops the job pair.
 
 When the wait reaches the bound, the rotation step collects the outputs and the cost that exist,
 then clears `session-id` and `last-cost`. It writes to the log that outputs and cost that the old
@@ -452,7 +462,7 @@ host that runs the schedule entry. The `dream-schedule` grammar is in [[cc-sessi
 - [ ] Send a long dream task that writes one output at its end. While the turn runs, commit a change of `dream/agent.md` and run one `Stop` hook. The log shows that the rotation step waited for `session.status_idle` of the old session before the collect, and the manifest holds a `down` line for the output of that turn — intent 21.
 - [ ] Set the bound to one minute, and repeat the running-turn check with a turn that runs longer than one minute. The rotation step clears `session-id` and `last-cost` after one minute, and the log holds the warning that outputs and cost written after the clear may be missed — intent 21.
 - [ ] Run one dream turn, wait for `session.status_idle`, archive the test session, then commit a change of `dream/agent.md` and run one `Stop` hook. The log shows that the rotation step ended its wait at once. `jobs` holds an empty `session-id` and an empty `last-cost` — intent 21.
-- [ ] Make the resource delete of a rotation fail two times with a network error, and run two sends. `jobs` still holds the old `session-id`, and `rotate-fails` holds 2. Make it fail a third time. `jobs` holds an empty `session-id`, and the log holds the warning — intent 21.
+- [ ] Make the resource delete of a rotation fail two times with a network error, and run two sends. `jobs` still holds the old `session-id`, and `rotate-fails` holds 2. Make it fail a third time. `jobs` holds an empty `session-id`, the log holds the warning, and the `notice` file holds one line — intent 21.
 - [ ] Commit a change of `scribe/agent.md`, and run one `Stop` hook. The next send goes to a new session ID in `jobs`. Between rotations, each scribe message and each dream message of the job pair goes to the same session ID — intent 22.
 - [ ] Bring a test job session to the status `terminated`, and run one send. The log shows the rotation step before the send, and the `user.message` goes to a new session ID in `jobs` — intents 21 and 22.
 - [ ] Give a test job session 400 attached uploads that its turns processed, and run one send. The log shows no rotation step, and the `user.message` goes to the same session ID in `jobs` — intent 22.

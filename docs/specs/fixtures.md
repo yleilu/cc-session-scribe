@@ -110,8 +110,8 @@ These facts apply to each trace, so the traces do not repeat them:
   insight-observer lead also passes the text of a proposal and the reply of a helper with no change.
 - **The scribe end rule.** A header can list uploads with no transcript among them. Then the lead
   ends the scribe turn with `no new transcript` and calls no helper.
-  Otherwise it sends one task to the scribe helper, with the path of each transcript under
-  `/workspace/transcripts/`.
+  Otherwise it sends one task to the scribe helper, with the path of each `*.jsonl` file under
+  `/workspace/transcripts/`. The task never names `/workspace/transcripts/.parts`.
 - **No questions.** No person reads a reply during a turn, and no person answers a question. A
   helper never asks a question, never offers a choice and never waits for an answer. Its rules can
   leave a case open. Then it keeps the pending notes of that case and writes no output for it. It

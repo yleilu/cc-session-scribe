@@ -248,7 +248,7 @@ a session ID, a workspace ID or a key.
 
 Serves intent 8 and 19.
 
-Each lock is a `mkdir` directory under `~/.cc-session-scribe/locks/`. The four lock kinds:
+Each lock is a directory under `~/.cc-session-scribe/locks/`. The four lock kinds:
 
 - **The sender lock** of a job pair. The sender, the waiter and the rotation step take it before
   they write the manifest. A sender that finds the lock held waits a short time, then exits. The
@@ -294,18 +294,27 @@ that process. A process that finds a lock held reads that PID file. The lock is 
   (the PID was used again). The lock is stale only when the PID file still holds the same line
   after this check. A live process with no readable start time is in its exit, and its lock is not
   stale yet.
-- The lock directory holds no valid PID file and is older than 60 seconds.
+- The lock directory holds no valid PID file and is older than 60 seconds. A lock directory always
+  gets its PID file before it appears (see the takeover), so only a damaged directory has none.
 
 The takeover of a stale lock:
 
 1. A holder removes its lock in one atomic move of the lock directory out of the lock path, then
    removes the moved directory. So no reader sees a lock directory that is half removed.
 2. A process that finds a stale lock takes a claim directory next to the lock directory. Only one
-   process holds the claim.
-3. Under the claim, the process checks the lock again. When it is still stale, the process moves it
-   away, as step 1 says.
-4. The process removes the claim, then takes the lock with `mkdir`, the same as a free lock. It
-   never writes into a lock directory that it did not make.
+   process holds the claim. The claim holds the PID file of its claimer, in the form of a lock.
+3. A claim is stale by the same rules as a lock. A claimer that stalls is alive, so its claim is
+   not stale, whatever its age. A process removes a stale claim with one move to a private name.
+   When the moved directory holds a different PID line than the stale one, a new claimer made it
+   after the check, and the process moves it back.
+4. Under the claim, the process checks the lock again. When it is still stale, the process moves it
+   away in the same way.
+5. The process removes the claim, then takes the lock the same way as a free lock.
+
+A process takes a free lock or a claim in one step. It writes its PID file into a new private
+directory, then renames that directory to the lock path. `mv` never replaces a directory that
+exists: it moves the new directory into it. The loser of a race then removes its directory from
+there. So no process ever writes into a lock directory that it did not make.
 
 So two processes never hold one lock at the same time, also when a holder exits during the check.
 The builder picks the form of the PID file and the short wait of each lock.
@@ -527,8 +536,9 @@ job-agent spec]].
 **The background apply** runs under the apply lock:
 
 1. Export each job file to the export dir of the job pair, `~/.cc-session-scribe/export/<project-id>/<job>/`:
-   `git show HEAD:<path>` for the `git` source, a copy for the `disk` source. Read the job hash and
-   the skill hash of the exported files at this step.
+   `git show HEAD:<path>` for the `git` source, a copy for the `disk` source. Read the job hash of
+   the exported files at this step. Read the skill hash of the declared skill files before step 4
+   copies them. A change during the apply then shows as a change at the next `Stop` hook.
 2. Write the project ID in place of the placeholder in each exported `agent.md`,
    `environment.yaml` and `memory_store.yaml`.
 3. Read the framework keys from the exported lead. Then remove each framework key from the
@@ -538,6 +548,9 @@ job-agent spec]].
 6. Run `ant apply --yes --lock-file ~/.cc-session-scribe/<project-id>/claude-lock.json` on each
    exported file by name, under the project file lock. Leave `memory_store.yaml` out when the lock
    file holds no memory store of the job pair and the cloud already holds a store with its name.
+   Before the call, under the same lock, remove each entry of the job pair whose key is under an
+   export root other than the current one. Such an entry holds the ID of a piece of the current
+   root with an old version, and `ant apply` then refuses the update as an edit outside the config.
 7. Write the hashes of step 1 to the `jobs` row, under the file lock. List the credentials of the
    vault, minus the archived credentials. When each declared credential is set, write the state
    `applied`. Otherwise write `needs-credential`.
@@ -552,7 +565,10 @@ When the lock file holds no lead agent of the job pair, the background apply app
 writes the skip to the log. Only the `apply` program runs the recovery. A failed background apply
 keeps the old row. The log holds the `ant apply` output. The next `Stop`
 hook tries again, and the old session stays in use. When `ant apply` refuses after a Console edit,
-the framework writes the refusal to the log and reports it. It never adds `--force`.
+the framework writes the refusal to the log and appends one line to the `notice` file of the job
+pair. The line names the cause and the next step: check the change, or move the lock file of the
+project aside and run the apply again, so that the recovery finds each piece by its name. It never
+adds `--force`.
 
 **The `apply <job>` program** does steps 1 to 5. When `claude-lock.json` holds no lead agent of
 the job pair, it runs the recovery. Then it runs `ant apply --dry-run` on each exported file by name and reports the plan. It
@@ -584,7 +600,8 @@ piece, the `apply` program searches for the existing pieces of the job pair:
    piece.
 6. After the yes of the user, merge the new lock file into
    `~/.cc-session-scribe/<project-id>/claude-lock.json`, under the project file lock. The merge
-   keeps each entry of the other job pairs of the project and replaces each entry of this job pair.
+   keeps each entry of the other job pairs of the project and replaces each entry of this job pair,
+   also an entry under an earlier export root.
    When the project has no lock file, the new lock file becomes it. Then continue the apply.
 
 A recovered memory store keeps its data, so the agent continues from its cursor and its pending

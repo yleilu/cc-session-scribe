@@ -460,7 +460,7 @@ Errors:
 | Deny list | No `deny` entry removes a base pattern |
 | Redaction | No key tries to turn the redaction off |
 | Services | Each `credential` has one of the three forms. A `mcp_oauth` or `static_bearer` form has an `mcp` URL. An `env:` form has at least one host. No two entries have the same `name` |
-| Write-back | Each entry has `from`, `to` and a `method` of `copy` or `git`. A `git` entry has `ref`. Only a `git` entry holds `allow`, and its only value is `merge`. No `to` is in the framework state (dream → *Write-back*) |
+| Write-back | Each entry has `from`, `to` and a `method` of `copy` or `git`. A `git` entry has `ref`. Only a `git` entry holds `allow`, and its only value is `merge`. No `to` is in the framework state, and no `to` has a `..` part (dream → *Write-back*) |
 
 Flags, one for each opt-in that widens the safety envelope:
 

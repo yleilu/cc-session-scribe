@@ -234,7 +234,7 @@ and each download of the job pair:
 |---|---|---|
 | `up` | `attached` | The session resource of the upload exists. The upload holds one slot of the session |
 | `up` | `released` | The waiter or the rotation step deleted the session resource (see *Resource lifecycle*) |
-| `up` | `orphan` | A session resource of a send that failed, which the sender could not delete or could not record in a normal line. The line has no path. The next release and the rotation step delete it. The change check ignores it |
+| `up` | `orphan` | A session resource of a send that failed, which the sender could not delete or could not record in a normal line. The line has no path. The next release and the rotation step delete it. The next successful send of the job pair deletes each `orphan` line of a session other than the current one, because no release of the current session reaches it. The change check ignores it |
 | `down` | empty | The waiter downloaded the output and its write-back succeeded |
 | `down` | `failed` | One download of the output failed. The next collect downloads it again |
 | `down` | `skipped` | The download of the output failed three times. The collect no longer downloads it (dream → *Collect*) |
@@ -428,7 +428,8 @@ A failed turn needs no other handling:
 4. The message lists again each upload of the session that the manifest still marks `attached`,
    because the agent may not have copied it before the failure. The text says that the last turn
    failed. The job prompts skip a listed part that the agent already appended (fixtures → *Shared
-   facts*).
+   facts*). A dream message after a failed turn also lists them, because the release after a good
+   dream turn frees each attached upload (dream → *The dream turn*).
 5. The agent processes the same content again, together with any new content.
 
 The platform reschedules a failed turn by itself. The framework adds no retry and no outcome
