@@ -38,6 +38,8 @@ test_readme_template_key_and_login_profile() {
   if grep -Fq 'Write `template:' "$README"; then fail 'README says to write the template key'; fi
   grep -Fq '`~/.zprofile` for zsh' "$README" || fail 'README does not name ~/.zprofile'
   grep -Fq '`~/.bash_profile` or `~/.profile` for bash' "$README" || fail 'README does not name the bash profiles'
+  grep -Fq '`~/.zshenv`' "$README" || fail 'README does not name ~/.zshenv'
+  grep -Fq 'runs itself one time again in a login shell' "$README" || fail 'README does not say that a send re-runs in a login shell'
 }
 
 test_manifests_say_jobs() {

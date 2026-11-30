@@ -10,6 +10,17 @@ set -uo pipefail
 SS_SELF_DIR="$(cd "$(dirname "$0")" && pwd)"
 . "$SS_SELF_DIR/lib.sh"
 
+# The Stop hook gives send the environment of Claude Code, which can lack a key that a login
+# profile exports. With no key, send runs itself one time in a login shell, with the same
+# arguments, stdin and stdout. SS_LOGIN_ENV stops a second run. The workspace comes with the key.
+if [ -z "${ANTHROPIC_API_KEY:-}" ] && [ -z "${SS_LOGIN_ENV:-}" ]; then
+  SS_LOGIN_ENV=1
+  export SS_LOGIN_ENV
+  ss_log - - send-login-env
+  shopt -s execfail
+  exec "${SHELL:-/bin/sh}" -lc 'exec "$0" "$@"' "$0" "$@"
+fi
+
 usage() {
   echo 'usage: send <project-root> <job> <scribe|dream> [--cc-session <id> --lines <n>] [--trigger on-demand] [--note <text>] [--continue]' >&2
   exit 2
@@ -71,7 +82,7 @@ S_TMP=$(mktemp -d "${TMPDIR:-/tmp}/ss-send.XXXXXX") || skip tmp-failed
 # With no key, each cloud call fails. A schedule entry runs a login shell, so the usual cause is
 # an export that no login profile holds. The notice line reaches the user at the next Stop.
 if [ -z "${ANTHROPIC_API_KEY:-}" ]; then
-  ss_wb_error "$PID" "$S_JOB" "ANTHROPIC_API_KEY is empty for the send, so it sent nothing. Export the key in a file that a login shell reads: ~/.zprofile for zsh, ~/.bash_profile or ~/.profile for bash."
+  ss_wb_error "$PID" "$S_JOB" "A login shell found no ANTHROPIC_API_KEY for the send, so it sent nothing. Export the key in a file that every zsh reads, ~/.zshenv or ~/.zprofile, or for bash in ~/.bash_profile or ~/.profile."
   skip no-api-key
 fi
 KEYS=$(ss_fm_json "$JD/agent.md" 2>/dev/null) || skip lead-unreadable

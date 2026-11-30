@@ -119,9 +119,14 @@ Serves intents 4 and 5.
 
    A schedule entry runs a login shell of the user (overview → *Schedule entries*). So the export
    goes into a file that a login shell reads: `~/.zprofile` for zsh, and `~/.bash_profile` or
-   `~/.profile` for bash. A zsh login shell with no terminal does not read `~/.zshrc`, so an export
-   there does not reach a schedule entry. A send that finds no key sends nothing and writes a notice
-   line, and the next `Stop` hook reports it.
+   `~/.profile` for bash. For zsh, `~/.zshenv` works too. A zsh login shell with no terminal does
+   not read `~/.zshrc`, so an export there does not reach a schedule entry.
+
+   A `Stop` hook gives the send the environment of Claude Code. A session that started before the
+   export has no key. So a send with no key runs itself one time again in a login shell, and the
+   login profile files supply the key (overview → *The sender*). The login shell is a second read of
+   the environment, not a read of the Keychain. A send that still finds no key sends nothing and
+   writes a notice line, and the next `Stop` hook reports it.
 3. Copy a template into the project, and commit it.
 4. Stop one turn. The apply gate finds a new job and asks. Claude shows the apply plan.
 5. Answer yes. Claude runs the apply by its path, from the project root:

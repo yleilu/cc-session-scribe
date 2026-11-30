@@ -70,7 +70,8 @@ Terms of this spec:
 
 No local `claude` process runs for a turn. The sender and the waiter are bash plus the `ant` CLI.
 They read the API key only from `ANTHROPIC_API_KEY`, and the workspace only from
-`ANTHROPIC_WORKSPACE_ID`. They never read the Keychain and never read a key from a file.
+`ANTHROPIC_WORKSPACE_ID`. The login shell of the sender (see overview → *The sender*) is a second
+read of the environment. They never read the Keychain and never read a key from a file.
 
 ### Triggers and the hook
 
@@ -145,8 +146,9 @@ Serves intents 3, 4, 11 and 12.
 
 1. The sender takes the sender lock of the job pair and runs the housekeeping (see *The `dispatch`
    files*). The lock rules are in [[cc-session-scribe/docs/specs/overview|overview]] → *Locks*.
-   When `ANTHROPIC_API_KEY` is empty, the sender writes the reason to the log and one notice line,
-   and exits.
+   When `ANTHROPIC_API_KEY` is empty, the sender first runs itself one time again in a login shell
+   (see *The sender* in overview). When the key is still empty, the sender writes the reason to the
+   log and one notice line, and exits.
 2. While the apply lock of the job pair is held, the sender waits a short time only. Then it runs
    the checks: the `jobs` row of the job is `applied`, and no budget layer is reached. On a failed
    check, the sender writes the reason to the log and exits. The `jobs` states and the budget

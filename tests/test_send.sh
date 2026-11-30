@@ -768,14 +768,78 @@ test_send_failed_send_keeps_orphans_of_other_sessions() {
 
 # --- No API key: a notice line, no send (final fix wave item 21) ---
 
+# fake_login_shell <exports>: a $SHELL stub. It records its arguments, runs <exports> (shell text)
+# as the login profile, then runs the -lc script like a login shell.
+fake_login_shell() {
+  cat > "$HOME/fake-shell" <<EOF
+#!/usr/bin/env bash
+printf '%s\n' "\$*" >> "$HOME/fake-shell.calls"
+$1
+shift
+s=\$1
+shift
+exec bash -c "\$s" "\$@"
+EOF
+  chmod +x "$HOME/fake-shell"
+  SHELL="$HOME/fake-shell"
+  export SHELL
+}
+shell_calls() { { cat "$HOME/fake-shell.calls" 2>/dev/null || true; } | wc -l | tr -d ' '; }
+login_env_count() { grep -c ' send-login-env' "$SS_LOG" 2>/dev/null || true; }
+
 test_send_no_api_key_writes_notice() {
   setup_send
+  fake_login_shell ':'
   ANTHROPIC_API_KEY='' send_r scribe
   assert_eq 0 "$(msg_count)"
   assert_eq 0 "$(stub_ant_count files.upload)"
-  assert_contains "$(cat "$SS_STATE_DIR/$PID/j/notice")" 'ANTHROPIC_API_KEY is empty'
+  assert_contains "$(cat "$SS_STATE_DIR/$PID/j/notice")" 'login shell found no ANTHROPIC_API_KEY'
+  assert_contains "$(cat "$SS_STATE_DIR/$PID/j/notice")" '~/.zshenv'
   assert_contains "$(log_text)" 'reason=no-api-key'
   # positive: with the key, the send goes out
   send_r scribe
   assert_eq 1 "$(msg_count)"
+}
+
+test_send_login_shell_supplies_key() {
+  setup_send
+  fake_login_shell 'export ANTHROPIC_API_KEY=from-profile'
+  ANTHROPIC_API_KEY='' send_r scribe
+  assert_eq 1 "$(msg_count)"
+  assert_eq 1 "$(shell_calls)"
+  assert_eq 1 "$(login_env_count)"
+  assert_contains "$(cat "$HOME/fake-shell.calls")" '-lc'
+  assert_not_contains "$(log_text)" 'reason=no-api-key'
+}
+
+test_send_login_shell_without_key_runs_once() {
+  setup_send
+  fake_login_shell ':'
+  ANTHROPIC_API_KEY='' send_r scribe
+  assert_eq 0 "$(msg_count)"
+  assert_eq 1 "$(shell_calls)"
+  assert_eq 1 "$(login_env_count)"
+  assert_eq 1 "$(grep -c 'reason=no-api-key' "$SS_LOG")"
+  assert_contains "$(cat "$SS_STATE_DIR/$PID/j/notice")" 'login shell found no ANTHROPIC_API_KEY'
+}
+
+test_send_login_env_guard_stops_rerun() {
+  setup_send
+  fake_login_shell 'export ANTHROPIC_API_KEY=from-profile'
+  ANTHROPIC_API_KEY='' SS_LOGIN_ENV=1 send_r scribe
+  assert_eq 0 "$(shell_calls)"
+  assert_eq 0 "$(msg_count)"
+  assert_contains "$(log_text)" 'reason=no-api-key'
+  # positive: a key in the environment never starts the login shell
+  send_r scribe
+  assert_eq 0 "$(shell_calls)"
+  assert_eq 1 "$(msg_count)"
+}
+
+test_send_login_shell_keeps_arguments() {
+  setup_send
+  fake_login_shell 'export ANTHROPIC_API_KEY=from-profile'
+  ANTHROPIC_API_KEY='' send_r scribe --note "a b \"c\" 'd'"
+  assert_eq 1 "$(msg_count)"
+  assert_contains "$(msg_text 1)" "a b \"c\" 'd'"
 }

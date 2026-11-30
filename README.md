@@ -121,8 +121,13 @@ With no Keychain, set the variable by any means. Never put a key into a reposito
 Schedule entries run your login shell. So put the export in a file that a login shell reads:
 `~/.zprofile` for zsh, and `~/.bash_profile` or `~/.profile` for bash. A zsh login shell with no
 terminal does not read `~/.zshrc`, so an export there does not reach a schedule entry. A key that
-only a running terminal holds does not reach a schedule entry either. When a send finds no key,
-it sends nothing and writes a notice line. The next `Stop` hook reports it.
+only a running terminal holds does not reach a schedule entry either. For zsh, `~/.zshenv` works
+too.
+
+The `Stop` hook runs a send with the environment of Claude Code. A session that started before you
+exported the key has no key. So a send with no key runs itself one time again in a login shell, and
+the same profile files supply the key. When the login shell finds no key either, the send sends
+nothing and writes a notice line. The next `Stop` hook reports it.
 
 ## Service credentials
 
