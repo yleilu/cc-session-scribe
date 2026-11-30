@@ -191,7 +191,7 @@ that only the user can read them.
     <job>/
       manifest                             # TSV: direction  path  size  hash  file-id
                                            #      copy-id  resource-id  session-id  state  mount
-      dispatch/<cc-session-id>             # one integer: transcript line count at the last send
+      dispatch/<cc-session-id>             # <lines> <bytes> <unread>: the count cadence state
       notice                               # one line for each error to report to the user
       bundles/                             # the repository bundles of the next upload
 ```
@@ -206,7 +206,7 @@ that only the user can read them.
 | `claude-lock.json` | Maps each job file to its cloud ID | Without it, `ant apply` creates a second copy of each piece |
 | `jobs` | Holds the apply state and the session of each job | The apply gate and the sender need them on each turn |
 | `manifest` | Records each upload and download of the job pair, with the IDs and the state of each attach | The sender uploads only changes, the waiter downloads only changes, and the release of an upload needs its session resource ID |
-| `dispatch/` | Names each Claude Code session that the job observes, with its transcript line count at the last send | The count-form cadence needs a count inside the time budget of the hook. A send of a global job needs the list of the sessions to sync |
+| `dispatch/` | Names each Claude Code session that the job observes, with the transcript lines that the hook counted and the unread messages | The count-form cadence needs a count inside the time budget of the hook. A send of a global job needs the list of the sessions to sync |
 | `notice` | Holds each error that a background process must report to the user, for example a write-back error | The sender, the waiter and the background apply run with no user in front of them. The next `Stop` hook of the project is the only path to the user |
 | `bundles/` | Holds each repository bundle until its upload | The sender makes a bundle before the upload, and removes each bundle after the send |
 
@@ -332,7 +332,8 @@ So two processes never hold one lock at the same time, also when a holder exits 
 The builder picks the form of the PID file and the short wait of each lock.
 
 A `dispatch` file needs no lock. The hook and the sender write it with an atomic rename, and each
-Claude Code session has its own `dispatch` file.
+Claude Code session has its own `dispatch` file. The hook writes only when the file holds the line
+that it read (scribe → *The `dispatch` files*).
 
 ### Per-job tree
 

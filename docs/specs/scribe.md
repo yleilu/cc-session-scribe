@@ -96,8 +96,9 @@ The hook steps:
    apply gate. The notices and the apply gate are in
    [[cc-session-scribe/docs/specs/overview|overview]] → *Local state* and *Apply gate*.
 4. For each job, `hook.sh` reads the `dispatch` file of the session (see *The `dispatch` files*).
-   For each job with a count-form cadence, `hook.sh` also reads the line count of the transcript.
-   When the count minus the value of the `dispatch` file reaches the cadence, the job is due.
+   For each job with a count-form cadence, `hook.sh` counts the messages in the new transcript
+   lines and adds them to the unread count of the file. When the unread count reaches the
+   cadence, the job is due.
 5. `hook.sh` forks one sender for each due job, with the new line count as an argument. Then
    `hook.sh` exits 0.
 
@@ -120,17 +121,38 @@ event that `hook.sh` gets comes from a session of the user.
 Serves intents 3, 18 and 20.
 
 Each job has one `dispatch` file for each Claude Code session that it observes:
-`~/.cc-session-scribe/<project-id>/<job>/dispatch/<cc-session-id>`. The file holds one integer: the
-transcript line count at the last send that a hook started.
+`~/.cc-session-scribe/<project-id>/<job>/dispatch/<cc-session-id>`. The file holds one line of
+three integers: `<lines> <bytes> <unread>`. `<lines>` and `<bytes>` are the line count and the byte
+count of the transcript up to the last complete line that the hook counted. `<unread>` is the count
+of the messages in those lines after the last send that a hook started.
 
-- The hook creates a missing `dispatch` file with the value 0, for a count-form cadence and for a
-  time-form cadence.
-- A sender that the hook forked writes the new line count to the `dispatch` file of the triggering
-  session, after it sent the message.
-- A sender that skips the job, exits at a held lock or sends no message keeps the old count. So a
-  skipped trigger loses no transcript lines.
-- The hook and the sender each write the file with an atomic rename. Each Claude Code session has
-  its own file, so two hooks never write the same file, and the file needs no lock.
+A message is one transcript line of a prompt that the person typed. The hook counts a line with
+`"type":"user"` as a message, except a line with one of these:
+
+- a `tool_result` block
+- `"isMeta":true`
+- `"isSidechain":true`
+- `"isCompactSummary":true`
+- an `origin` kind that is not `human`, for example a task notification.
+
+The rules of the file:
+
+- The hook creates a missing `dispatch` file with the value `0 0 0`, for a count-form cadence and
+  for a time-form cadence.
+- At each `Stop` event, the hook reads only the bytes after `<bytes>`, with one `awk` pass and no
+  `jq`. It writes the new line before it forks a sender. A line with no newline at the end is not
+  complete, so the hook counts it at a later event.
+- A sender that the hook forked writes one integer to the `dispatch` file of the triggering
+  session, after it sent the message: the line count of the send. One integer means that no
+  message up to that line is unread. The hook reads the old lines past that line count with
+  `tail`, and gets their byte count from the size of the file. Then it writes the three integers.
+  An older `dispatch` file with one integer reads the same way.
+- A sender that skips the job, exits at a held lock or sends no message keeps the old line. So a
+  skipped trigger loses no unread message.
+- The hook and the sender each write the file with an atomic rename. Before its rename, the hook
+  reads the file again. When a sender changed the file after the hook read it, the hook writes
+  nothing and forks no sender. Each Claude Code session has its own file, so two hooks never write
+  the same file, and the file needs no lock.
 - The scribe message does not name the triggering session.
 
 The `dispatch` cleanup. At its start, the sender checks each `dispatch` file of a Claude Code
@@ -471,13 +493,13 @@ reading of output opacity is in [[cc-session-scribe/docs/core|core]] → *Princi
 
 - [ ] A `Stop` hook in a project with three jobs and one global job exits 0 in less than 250 ms on the "both hashes equal" path: `time bash scripts/hook.sh < stop-event.json` prints less than 0.25 s — intent 1.
 - [ ] Run one `Stop` hook, then a second one with no change of a synced file. The event list holds one new `user.message`, and the manifest holds no new `up` line — intent 3.
-- [ ] Hold the sender lock of the job pair, and run one `Stop` hook that makes a count-form job due. The `dispatch` file holds the old count. Remove the lock, and run one `Stop` hook. The sender sends one message, and the `dispatch` file holds the new count — intent 3.
+- [ ] Hold the sender lock of the job pair, and run one `Stop` hook that makes a count-form job due. The `dispatch` file still holds the unread count. Remove the lock, and run one `Stop` hook. The sender sends one message, and the `dispatch` file holds the line count of the send — intent 3.
 - [ ] Run one scribe send while a turn of the job session runs. The event list holds no `user.interrupt` event, and the new `user.message` gets its `processed_at` after the running turn ends — intent 12.
 - [ ] Record the size `S` of a synced transcript, append one line of `N` bytes, and run one scribe send. The last `up` line of the transcript ends in `.part-<S>` with the size `N` — intent 4.
 - [ ] Cut a synced transcript to half, and run one scribe send. The manifest holds a new base with the full current size, and the log holds the reason — intent 4.
 - [ ] Under `worktrees: merge`, run `git worktree add`, run one Claude Code session there, and run one `Stop` hook. The manifest holds an `up` line from the `~/.claude/projects/` directory of the new worktree — intent 4.
 - [ ] Under `worktrees: separate`, a hook in a linked worktree gives a manifest that holds only transcripts from the `~/.claude/projects/` directory of that worktree — intent 4.
-- [ ] Run one `Stop` hook in each of two Claude Code sessions of one project. The event list of the one job session of the job pair holds both scribe messages, and `ls ~/.cc-session-scribe/<project-id>/<job>/dispatch/` prints the two session IDs, each file with one integer — intents 5 and 20.
+- [ ] Run one `Stop` hook in each of two Claude Code sessions of one project. The event list of the one job session of the job pair holds both scribe messages, and `ls ~/.cc-session-scribe/<project-id>/<job>/dispatch/` prints the two session IDs — intents 5 and 20.
 - [ ] Use a test scribe helper that never writes to the store, and run one scribe send with new bytes. The log holds the advance warning, and the waiter made no memory retrieve call — intent 8.
 - [ ] Interrupt a scribe turn, change no synced file, and run one trigger. The event list holds one new scribe `user.message`, and the manifest holds no new `up` line — intent 11.
 - [ ] Interrupt a scribe turn, append one transcript line, and run one scribe send. The notes of the second turn cover the lines of the interrupted turn and the new line. The test may read the store. The framework never does — intent 11.

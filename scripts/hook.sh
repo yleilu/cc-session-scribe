@@ -16,7 +16,6 @@ H_SCHED="$SS_PLUGIN_ROOT/scripts/schedule"
 H_MSG=''          # the message, one line for each item
 H_ASK=false       # true when the message holds an ask line
 H_ACTIVE=false    # stop_hook_active of the event
-H_LINES=''        # the transcript line count, read once when a job needs it
 H_TMP=''          # the temp dir of this run
 
 _say() { H_MSG="$H_MSG${H_MSG:+$SS_NL}$1"; }
@@ -33,6 +32,60 @@ _field() {
   local l="$1$SS_TAB" i=1
   while [ "$i" -lt "$2" ]; do l=${l#*"$SS_TAB"}; i=$((i + 1)); done
   _f=${l%%"$SS_TAB"*}
+}
+
+# --- The count cadence: the unread typed prompts of the session ---
+# A typed prompt is a "user" line with no tool_result block, not meta, not a sidechain, not a
+# compact summary, and with no origin kind other than "human". The field names come from the
+# transcript lines of Claude Code. A quoted field name in a prompt text holds a backslash, so it
+# never matches. One awk pass over the new bytes. The newline after the stream makes the last
+# record the part after the last complete line: the pass counts no line of that record.
+H_PROMPT_AWK='{ z = length($0); b += z + 1 }
+index($0, "\"type\":\"user\"") && !index($0, "\"type\":\"tool_result\"") &&
+  !index($0, "\"isMeta\":true") && !index($0, "\"isSidechain\":true") &&
+  !index($0, "\"isCompactSummary\":true") &&
+  (!index($0, "\"origin\":{\"kind\":\"") || index($0, "\"origin\":{\"kind\":\"human\"")) { m++; k = NR }
+END { if (k == NR) m--; print NR - 1, b - z - 1, m + 0, b - 1 }'
+
+# _unread <transcript> <dispatch-line>: sets _ul, _ub and _um, the line count, the byte count
+# and the unread prompts up to the last complete line, and _un, the count of new lines. The
+# dispatch line is "<lines> <bytes> <unread>", or one integer from the sender or an older hook:
+# the line count at the last send. A wrong line counts from the start. The full form reads only
+# the new bytes. The one-integer form skips the old lines with tail, and the size of the file
+# gives their byte count.
+_unread() {
+  local l b m x r sz='' sz2
+  read -r l b m x <<< "$2"
+  [[ $l =~ ^[0-9]+$ ]] || l=0 b='' m=''
+  if [ -z "$b$m" ]; then
+    sz=$(wc -c < "$1" 2>/dev/null) sz=${sz//[[:space:]]/}
+    r=$({ tail -n +$((l + 1)) "$1" 2>/dev/null; printf '\n'; } | LC_ALL=C awk "$H_PROMPT_AWK") || r='0 0 0 0'
+    b=0 m=0
+  elif [[ $b =~ ^[0-9]+$ ]] && [[ $m =~ ^[0-9]+$ ]]; then
+    r=$({ tail -c +$((b + 1)) "$1" 2>/dev/null; printf '\n'; } | LC_ALL=C awk "$H_PROMPT_AWK") || r='0 0 0 0'
+  else
+    l=0 b=0 m=0
+    r=$({ cat "$1" 2>/dev/null; printf '\n'; } | LC_ALL=C awk "$H_PROMPT_AWK") || r='0 0 0 0'
+  fi
+  read -r _un x r sz2 <<< "$r"
+  # The bytes before the first new line: the size minus the bytes that tail gave.
+  [ -z "$sz" ] || { b=$((sz - sz2)); [ "$b" -ge 0 ] || b=0; }
+  _ul=$((l + _un)) _ub=$((b + x)) _um=$((m + r))
+}
+
+# _dispatch_put <file> <old-line> <new-line>: replace the dispatch line with an atomic rename,
+# only when the file still holds the old line. Exit 2 when it changed (a sender wrote it), 1 on
+# a failed write. A dot name, so a list of the dispatch dir never shows the temp file.
+_dispatch_put() {
+  local t="${1%/*}/.${1##*/}.$$" cur
+  printf '%s\n' "$3" > "$t" 2>/dev/null || { rm -f "$t"; return 1; }
+  # A missing file (a failed create, or a cleanup of the sender) holds no newer line.
+  cur=$2
+  [ ! -f "$1" ] || read -r cur < "$1" || true
+  if [ "$cur" != "$2" ]; then rm -f "$t"; return 2; fi
+  mv "$t" "$1" 2>/dev/null && return 0
+  rm -f "$t"
+  return 1
 }
 
 # --- Facts of each root and project, read one time ---
@@ -250,7 +303,7 @@ _unreadable() {
 _job() {
   local i="$1" sid="$2" tp="$3" job="${J_JOB[$1]}" pid="${J_PID[$1]}" root="${J_ROOT[$1]}"
   local jh="${J_JH[$1]}" src="${J_SRC[$1]}" fm="${J_FM[$1]}" keys cad nsk svcs state ojh osh
-  local sh='' ar gcase n c count df d
+  local sh='' ar gcase n c count df d _ul _ub _um _un
   keys=${J_KEYS[$1]:-}
   [ -n "$keys" ] || return 0
   [ -n "$jh" ] || { ss_log "$pid" "$job" hook-skip "job=$job" reason=no-hash; return 0; }
@@ -302,24 +355,28 @@ _job() {
   c=$(ss_cadence_parse "$cad") || { ss_log "$pid" "$job" hook-skip "job=$job" reason=cadence; return 0; }
   [ "$c" != off ] || return 0
   df="$SS_STATE_DIR/$pid/$job/dispatch/$sid"
-  d=0
+  d=''
   if [ -f "$df" ]; then
     read -r d < "$df" || true
   else
-    printf '0\n' | ss_atomic_write "$df" || ss_log "$pid" "$job" dispatch-write-failed "cc-session=$sid"
+    d='0 0 0'
+    printf '%s\n' "$d" | ss_atomic_write "$df" || ss_log "$pid" "$job" dispatch-write-failed "cc-session=$sid"
   fi
-  [[ $d =~ ^[0-9]+$ ]] || d=0
   count=${c#count=}
   count=${count%% *}
-  [ "$count" != - ] || return 0
-  if [ -z "$H_LINES" ]; then
-    H_LINES=$(wc -l < "$tp" 2>/dev/null) || H_LINES=''
-    H_LINES=${H_LINES//[[:space:]]/}
+  [ "$count" != - ] && [ -f "$tp" ] || return 0
+  _unread "$tp" "$d"
+  # Keep the count before the fork, so a sender that sends nothing loses no unread prompt.
+  if [ "$_ul $_ub $_um" != "$d" ]; then
+    _dispatch_put "$df" "$d" "$_ul $_ub $_um"
+    case $? in
+      2) return 0 ;;
+      1) ss_log "$pid" "$job" dispatch-write-failed "cc-session=$sid" ;;
+    esac
   fi
-  [[ $H_LINES =~ ^[0-9]+$ ]] || return 0
-  [ $((H_LINES - d)) -ge "$count" ] || return 0
-  _fork "$SS_SEND_CMD" "$root" "$job" scribe --cc-session "$sid" --lines "$H_LINES"
-  ss_log "$pid" "$job" hook-send "cc-session=$sid" "lines=$H_LINES"
+  [ "$_um" -ge "$count" ] || return 0
+  _fork "$SS_SEND_CMD" "$root" "$job" scribe --cc-session "$sid" --lines "$_ul"
+  ss_log "$pid" "$job" hook-send "cc-session=$sid" "lines=$_ul" "unread=$_um"
 }
 
 hook_main() {

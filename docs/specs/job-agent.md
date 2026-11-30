@@ -289,9 +289,11 @@ How often the scribe pipeline sends a scribe message. How much to spend is the c
 A lower threshold gives more coverage, and a higher threshold spends less. With no `scribe-cadence`
 key, the value is `5msg`. One of these forms:
 
-- `<n>msg`: the count form. `n` counts transcript lines: the line count of the transcript file that
-  the hook reads. The job is due when the transcript of the Claude Code session has `n` new lines
-  since the last send that a hook started. The `Stop` hook applies it. For example `5msg`.
+- `<n>msg`: the count form. `n` counts the unread messages of the Claude Code session: the prompts
+  that the person typed after the last send that a hook started. A tool call, a tool result and a
+  line of Claude is not a message. The job is due when the session has `n` unread messages. The
+  `Stop` hook applies it. For example `5msg`. Scribe → *The `dispatch` files* tells which transcript
+  line is a message.
 - `<n>m` or `<n>h`: the time form. A schedule entry of the job pair runs a scribe send at each
   interval of minutes or hours. For example `30m` or `2h`.
 - `<n>msg | <interval>`: the union form. Both triggers apply. The first trigger uploads the
@@ -498,7 +500,7 @@ default models, its write-back and its trace through the two pipelines are in
 
 ## Acceptance criteria
 
-- [ ] `job-verify` rejects a lead with `scribe-cadence: off` and no `dream-schedule`. A lead with no `scribe-cadence` key and a 5-line transcript growth gets one scribe `user.message` from one `Stop` hook (intent 1).
+- [ ] `job-verify` rejects a lead with `scribe-cadence: off` and no `dream-schedule`. A lead with no `scribe-cadence` key gets one scribe `user.message` from one `Stop` hook after five typed prompts, and none after four typed prompts with many tool lines (intent 1).
 - [ ] A job with `scribe-cadence: off` and a `dream-schedule` gets no scribe message. Run 10 `Stop` hooks in one Claude Code session. The event list of its job session holds no scribe `user.message` (intent 1).
 - [ ] `/cc-session-scribe:run <job> review` fails, and the event list of the job session holds no new `user.message` (intent 1).
 - [ ] A dir `.claude/agents/<name>/` with an `environment.yaml` and no `agent.md` is not a job. One `Stop` hook returns no message, and `jobs` holds no row for `<name>`. `job-verify` warns about the dir (intents 5 and 7).

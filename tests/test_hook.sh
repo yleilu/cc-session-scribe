@@ -262,24 +262,184 @@ test_hook_active_keeps_notice() {
   assert_file "$SS_STATE_DIR/$PID/j/notice"
 }
 
-test_hook_count_due_forks_sender() {
+# --- The count cadence: unread typed prompts (scribe -> The dispatch files) ---
+# Hand-built transcript lines in the field shape of Claude Code. No real transcript content.
+# t_add <kind> [<n>]: append n lines of one kind to $T.
+t_add() {
+  local i=0 l
+  case $1 in
+    prompt) l='{"parentUuid":null,"isSidechain":false,"promptId":"p1","type":"user","message":{"role":"user","content":"do the task"},"uuid":"u1","origin":{"kind":"human"},"promptSource":"typed"}' ;;
+    oldprompt) l='{"parentUuid":null,"isSidechain":false,"type":"user","message":{"role":"user","content":[{"type":"text","text":"do it"}]},"uuid":"u2"}' ;;
+    tool) l='{"parentUuid":"a","isSidechain":false,"type":"assistant","message":{"role":"assistant","content":[{"type":"tool_use","id":"t1","name":"Bash","input":{"command":"ls"}}]}}
+{"parentUuid":"a","isSidechain":false,"promptId":"p1","type":"user","message":{"role":"user","content":[{"tool_use_id":"t1","type":"tool_result","content":"ok"}]},"toolUseResult":{"stdout":"ok"}}' ;;
+    meta) l='{"parentUuid":"a","isSidechain":false,"type":"user","message":{"role":"user","content":"<system-reminder>x</system-reminder>"},"isMeta":true}' ;;
+    side) l='{"parentUuid":"a","isSidechain":true,"type":"user","message":{"role":"user","content":"sub task"}}' ;;
+    compact) l='{"parentUuid":"a","isSidechain":false,"type":"user","message":{"role":"user","content":"This session is continued"},"isCompactSummary":true}' ;;
+    notify) l='{"parentUuid":"a","isSidechain":false,"type":"user","message":{"role":"user","content":"<task-notification>x</task-notification>"},"origin":{"kind":"task-notification"}}' ;;
+    quoted) l='{"parentUuid":null,"isSidechain":false,"type":"user","message":{"role":"user","content":"why is \"isMeta\":true and \"type\":\"tool_result\" here"},"origin":{"kind":"human"}}' ;;
+  esac
+  mkdir -p "$(dirname "$T")"
+  while [ "$i" -lt "${2:-1}" ]; do
+    i=$((i + 1))
+    printf '%s\n' "$l" >> "$T"
+  done
+}
+
+# t_bytes: the byte size of $T.
+t_bytes() { wc -c < "$T" | tr -d ' '; }
+
+# sends: the hook-send lines of the log. The hook writes them before it exits.
+sends() {
+  if [ -f "$SS_LOG" ]; then grep -c 'hook-send' "$SS_LOG"; else echo 0; fi
+}
+
+# setup_count: setup_hook with an applied job (default 5msg) and an empty transcript.
+setup_count() {
   setup_hook
   mk_applied_row "$PID" j "$JD"
-  mk_transcript "$T" 5
+  : > "$T"
+}
+
+test_hook_count_due_forks_sender() {
+  setup_count
+  t_add prompt 5
   ev | hook > "$HOME/out"
   wait_for_path "$HOME/.stub/send.log"
   assert_eq "$(_ss_canon "$HOME/r") j scribe --cc-session s1 --lines 5" "$(cat "$HOME/.stub/send.log")"
-  assert_eq 0 "$(cat "$(dispatch_file "$PID" j s1)")"
+  assert_eq 1 "$(sends)"
 }
 
-test_hook_not_due_no_fork() {
-  setup_hook
-  mk_applied_row "$PID" j "$JD"
+test_hook_count_four_prompts_not_due() {
+  setup_count
+  t_add prompt 4
+  ev | hook > /dev/null
+  assert_eq 0 "$(sends)"
+  assert_eq "4 $(t_bytes) 4" "$(cat "$(dispatch_file "$PID" j s1)")"
+}
+
+# Tool calls and tool results are many lines, but no message.
+test_hook_count_tool_lines_never_due() {
+  setup_count
+  t_add prompt 1
+  t_add tool 40
+  ev | hook > /dev/null
+  assert_eq 0 "$(sends)"
+  assert_eq "81 $(t_bytes) 1" "$(cat "$(dispatch_file "$PID" j s1)")"
+}
+
+# Positive twin: the same tool lines with five typed prompts make the job due.
+test_hook_count_prompts_between_tool_lines_due() {
+  setup_count
+  local i=0
+  while [ "$i" -lt 5 ]; do
+    i=$((i + 1))
+    t_add prompt 1
+    t_add tool 8
+  done
+  ev | hook > /dev/null
+  assert_eq 1 "$(sends)"
+  assert_contains "$(cat "$SS_LOG")" 'lines=85'
+}
+
+# Meta, sidechain, compact-summary and task-notification lines are not typed prompts.
+test_hook_count_skips_non_prompts() {
+  setup_count
+  t_add prompt 4
+  t_add meta 3
+  t_add side 3
+  t_add compact 1
+  t_add notify 2
+  ev | hook > /dev/null
+  assert_eq 0 "$(sends)"
+  assert_eq "13 $(t_bytes) 4" "$(cat "$(dispatch_file "$PID" j s1)")"
+}
+
+# Positive twin: one more typed prompt makes the job due. An old prompt line with no origin
+# and a prompt whose text quotes field names count as typed prompts.
+test_hook_count_prompt_forms_due() {
+  setup_count
+  t_add prompt 3
+  t_add meta 3
+  t_add oldprompt 1
+  t_add quoted 1
+  ev | hook > /dev/null
+  assert_eq 1 "$(sends)"
+}
+
+# The unread count adds up over hooks. Each hook reads only the bytes after the last count.
+test_hook_count_adds_over_hooks() {
+  setup_count
+  t_add prompt 3
+  ev | hook > /dev/null
+  assert_eq "3 $(t_bytes) 3" "$(cat "$(dispatch_file "$PID" j s1)")"
+  t_add tool 5
+  t_add prompt 1
+  ev | hook > /dev/null
+  assert_eq 0 "$(sends)"
+  assert_eq "14 $(t_bytes) 4" "$(cat "$(dispatch_file "$PID" j s1)")"
+  t_add prompt 1
+  ev | hook > /dev/null
+  assert_eq 1 "$(sends)"
+  assert_contains "$(cat "$SS_LOG")" 'lines=15'
+}
+
+# A last line with no newline is not complete. The hook counts it at the next hook.
+test_hook_count_partial_last_line() {
+  setup_count
+  t_add prompt 4
+  printf '%s' '{"isSidechain":false,"type":"user","message":{"role":"user","content":"x"}' >> "$T"
+  local b
+  b=$(t_bytes)
+  ev | hook > /dev/null
+  assert_eq 0 "$(sends)"
+  assert_eq "4 $((b - 74)) 4" "$(cat "$(dispatch_file "$PID" j s1)")"
+  printf '}\n' >> "$T"
+  ev | hook > /dev/null
+  assert_eq 1 "$(sends)"
+  assert_contains "$(cat "$SS_LOG")" 'lines=5'
+}
+
+# After a send, the sender writes the line count of the send. Only later prompts are unread.
+test_hook_count_resets_after_send() {
+  setup_count
+  t_add prompt 5
+  ev | hook > /dev/null
+  assert_eq 1 "$(sends)"
+  printf '5\n' > "$(dispatch_file "$PID" j s1)"
+  t_add tool 3
+  t_add prompt 4
+  ev | hook > /dev/null
+  assert_eq 1 "$(sends)"
+  assert_eq "15 $(t_bytes) 4" "$(cat "$(dispatch_file "$PID" j s1)")"
+  t_add prompt 1
+  ev | hook > /dev/null
+  assert_eq 2 "$(sends)"
+  assert_contains "$(cat "$SS_LOG")" 'lines=16'
+}
+
+# An old dispatch file holds one integer: the line count at the last send. The hook reads it
+# and writes the new form.
+test_hook_count_old_dispatch_file() {
+  setup_count
+  t_add prompt 6
   mkdir -p "$(dirname "$(dispatch_file "$PID" j s1)")"
   echo 6 > "$(dispatch_file "$PID" j s1)"
-  mk_transcript "$T" 10
+  t_add prompt 4
   ev | hook > /dev/null
-  assert_no_file "$HOME/.stub/send.log"
+  assert_eq 0 "$(sends)"
+  assert_eq "10 $(t_bytes) 4" "$(cat "$(dispatch_file "$PID" j s1)")"
+}
+
+# Positive twin: five prompts after the old count make the job due.
+test_hook_count_old_dispatch_file_due() {
+  setup_count
+  t_add prompt 6
+  mkdir -p "$(dirname "$(dispatch_file "$PID" j s1)")"
+  echo 6 > "$(dispatch_file "$PID" j s1)"
+  t_add prompt 5
+  ev | hook > /dev/null
+  assert_eq 1 "$(sends)"
+  assert_contains "$(cat "$SS_LOG")" 'lines=11'
 }
 
 test_hook_creates_dispatch_zero() {
@@ -288,7 +448,7 @@ test_hook_creates_dispatch_zero() {
   mk_applied_row "$PID" j "$JD"
   mk_transcript "$T" 50
   ev | hook > /dev/null
-  assert_eq 0 "$(cat "$(dispatch_file "$PID" j s1)")"
+  assert_eq '0 0 0' "$(cat "$(dispatch_file "$PID" j s1)")"
   assert_no_file "$HOME/.stub/send.log"
 }
 
@@ -312,7 +472,7 @@ test_hook_global_dispatch_in_claude_dir() {
   mk_applied_row "$PID" j "$JD"
   ev | hook > "$HOME/out"
   assert_eq '' "$(cat "$HOME/out")"
-  assert_eq 0 "$(cat "$(dispatch_file "$(cpid)" g s1)")"
+  assert_eq "3 $(wc -c < "$T" | tr -d ' ') 3" "$(cat "$(dispatch_file "$(cpid)" g s1)")"
   assert_no_file "$(dispatch_file "$PID" g s1)"
 }
 
