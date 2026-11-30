@@ -126,7 +126,7 @@ A scribe message ends with the text that new files are synced, or that no new fi
 
 Each upload mounts read-only. The framework releases the uploads of a turn after the collect of a turn with no error. An upload that no prompt copies is gone after that turn. So the lead prompt must copy each upload of the header into `/workspace` first, in each turn. Tell the user this rule when they write a lead prompt.
 
-After a failed turn, the next message lists the uploads of that turn again. The lead can have copied some of them before the failure. So the copy must skip a transcript part that it appended before. The templates keep the mount path of each copied part in `/workspace/transcripts/.parts`. A scribe step that ends the turn must not depend on new uploads only: the templates end the scribe turn only when the header lists uploads and none is a transcript.
+After a failed turn, the next message lists the uploads of that turn again. The lead can have copied some of them before the failure. So the copy must skip a transcript part that it appended before. The templates keep the mount path of each copied part in `/workspace/transcripts/.parts`. So the scribe task of the templates names each `*.jsonl` file under `/workspace/transcripts/`, and never `.parts`. A scribe step that ends the turn must not depend on new uploads only: the templates end the scribe turn only when the header lists uploads and none is a transcript.
 
 A dream header can hold the line `note: <text>`. Tell each dream helper how a note applies. The templates treat it as an extra request of the user for this dream only, inside the rules of the helper.
 

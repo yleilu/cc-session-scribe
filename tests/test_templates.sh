@@ -301,10 +301,11 @@ test_template_resend_rules() {
   local j
   for j in $TPL_JOBS; do
     has_line "$EX/$j/agent.md" 'When the header lists at least one upload and no upload is a transcript, end the turn with the line `no new transcript`.'
-    has_line "$EX/$j/agent.md" 'the path of each transcript under `/workspace/transcripts/`.'
+    has_line "$EX/$j/agent.md" 'the path of each `*.jsonl` file under `/workspace/transcripts/`. Never name `/workspace/transcripts/.parts`.'
     has_line "$EX/$j/agent.md" 'After a failed turn, the next message lists them again.'
     has_line "$EX/$j/agent.md" 'When the file holds the mount path of the part, skip the part.'
     assert_eq '' "$(grep -F 'When step 1 changed no transcript' "$EX/$j/agent.md" || true)" "$j old scribe rule"
+    assert_eq '' "$(grep -F 'the path of each transcript under' "$EX/$j/agent.md" || true)" "$j old transcript path rule"
   done
 }
 

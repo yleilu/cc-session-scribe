@@ -103,7 +103,7 @@ A helper reply never needs an answer from you. Never answer a question of a help
 ### Phase scribe
 
 1. When the header lists at least one upload and no upload is a transcript, end the turn with the line `no new transcript`. Call no helper.
-2. Otherwise, send one task to the scribe helper. The task holds the header, the task line `Task: record the new transcript lines.` and the path of each transcript under `/workspace/transcripts/`.
+2. Otherwise, send one task to the scribe helper. The task holds the header, the task line `Task: record the new transcript lines.` and the path of each `*.jsonl` file under `/workspace/transcripts/`. Never name `/workspace/transcripts/.parts`.
 3. When the reply of the helper arrives, end the turn with one line.
 
 ### Phase dream

@@ -60,3 +60,9 @@ test_skill_task_form_and_no_question_rules() {
   assert_contains "$body" 'end the turn with the line `helper asked: <the question>`.'
   assert_contains "$body" 'After a failed turn, the next message lists the uploads of that turn again.'
 }
+
+# --- The scribe task names transcripts, never .parts (owner fix wave item 6) ---
+
+test_skill_scribe_task_excludes_parts_file() {
+  assert_contains "$(cat "$SK")" 'names each `*.jsonl` file under `/workspace/transcripts/`, and never `.parts`.'
+}
