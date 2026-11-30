@@ -303,6 +303,10 @@ if [ "$lead_ok" = 1 ]; then
     | select((.value | type) == "object" and (.value.to | type) == "string") | "\(.key + 1)\t\(.value.to)" else empty end' 2> /dev/null) || out2=''
   while IFS= read -r line; do
     [ -n "$line" ] || continue
+    if ss_wb_dotdot "${line#*"$SS_TAB"}"; then
+      _jv_say ERROR write-back "entry ${line%%"$SS_TAB"*} has a .. part in to. Write the target path with no .. part"
+      continue
+    fi
     if ss_wb_state_target "$(ss_wb_expand "${line#*"$SS_TAB"}" "$root" "$wpid")"; then
       _jv_say ERROR write-back "entry ${line%%"$SS_TAB"*} writes into the framework state dir. Use a sub dir that the framework does not use, for example <project-id>/<job>/patches"
     fi

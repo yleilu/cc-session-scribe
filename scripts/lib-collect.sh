@@ -102,6 +102,13 @@ ss_wb_entry() {
   printf '%s\t%s\n' "$idx" "$name"
 }
 
+# ss_wb_dotdot <to>: exit 0 when the to path has a ".." part. The framework refuses such a
+# target, because a ".." part can climb out of each check of the target.
+ss_wb_dotdot() {
+  case "/$1/" in */../*) return 0 ;; esac
+  return 1
+}
+
 # ss_wb_state_target <to-dir> [<name>]: exit 0 when a write-back to the dir would write into the
 # framework state: the state dir itself, a dir less than three levels below it (the project dir
 # and the job dir hold the manifest, the notice and the dispatch files), a path with a part that
@@ -131,14 +138,19 @@ ss_wb_copy() {
   ss_atomic_write "$dir/$name" < "$file"
 }
 
-# ss_wb_error <project-id> <job> <text>: one ERROR log line and one notice line (D11).
-ss_wb_error() {
+# ss_notice <project-id> <job> <text>: one notice line (D11). The next Stop hook shows it.
+ss_notice() {
   local text dir
   text=$(printf '%s' "$3" | tr '\t\n' '  ')
-  ss_log "$1" "$2" ERROR "$text"
   dir="$SS_STATE_DIR/$1/$2"
   mkdir -p "$dir" 2>/dev/null || return 0
   printf '%s %s\n' "$(ss_epoch_fmt "$(ss_now)" '%Y-%m-%dT%H:%M:%S%z')" "$text" >> "$dir/notice" 2>/dev/null || true
+}
+
+# ss_wb_error <project-id> <job> <text>: one ERROR log line and one notice line (D11).
+ss_wb_error() {
+  ss_log "$1" "$2" ERROR "$(printf '%s' "$3" | tr '\t\n' '  ')"
+  ss_notice "$1" "$2" "$3"
 }
 
 # --- Git write-back (dream -> Write-back) ---
@@ -295,6 +307,28 @@ ss_release_turn() {
   return "$rc"
 }
 
+# ss_release_orphans <project-id> <job> <sid>: delete each orphan upload of a session other than
+# <sid>. A send that could not write a new session-id leaves orphan rows of a session that the
+# jobs row never holds, so no release and no rotation of that session reaches them. The
+# successful send of the job pair deletes them. It never archives that session.
+ss_release_orphans() {
+  local m rows line osid rid copy
+  m=$(ss_manifest "$1" "$2")
+  [ -f "$m" ] || return 0
+  rows=$(SS_SID="$3" awk -F'\t' -v OFS='\t' '$1 == "up" && $9 == "orphan" && ($8 "") != (ENVIRON["SS_SID"] "") { print $8, $7, $6 }' "$m")
+  while IFS= read -r line; do
+    [ -n "$line" ] || continue
+    osid=$(printf '%s\n' "$line" | cut -f1)
+    rid=$(printf '%s\n' "$line" | cut -f2)
+    copy=$(printf '%s\n' "$line" | cut -f3)
+    if ss_resource_delete "$osid" "$rid" "$copy" && ss_manifest_set_state "$1" "$2" "$rid" released; then
+      ss_log "$1" "$2" orphan-released "session=$osid" "resource=$rid"
+    else
+      ss_log "$1" "$2" release-failed "resource=$rid"
+    fi
+  done <<< "$rows"
+}
+
 # ss_release_all <project-id> <job> <sid>: delete each attached upload of the session, with no
 # turn check (the rotation step). Prints the count. Exit 1 when one delete failed.
 ss_release_all() {
@@ -364,7 +398,7 @@ _ss_download_failed() {
   fi
   ss_manifest_add "$1" "$2" down "$4" "$5" '' "$6" '' '' "$7" skipped || return 1
   ss_log "$1" "$2" WARN "download of $4 ($6) failed $n times, skipped"
-  ss_wb_error "$1" "$2" "download of $4 ($6) failed $n times and is skipped"
+  ss_notice "$1" "$2" "download of $4 ($6) failed $n times and is skipped"
 }
 
 # _ss_write_back <file> <filename> <wb-json> <project-root> <project-id> <sync-roots>:
@@ -378,6 +412,10 @@ _ss_write_back() {
   method=$(printf '%s' "$e" | jq -r '.method // empty')
   to=$(printf '%s' "$e" | jq -r '.to // empty')
   [ -n "$to" ] || { echo "entry has no to"; return 1; }
+  if ss_wb_dotdot "$to"; then
+    echo "the target $to has a .. part"
+    return 1
+  fi
   to=$(ss_wb_expand "$to" "$4" "$5")
   if ss_wb_state_target "$to" "$name"; then
     echo "the target $to/$name is in the framework state"

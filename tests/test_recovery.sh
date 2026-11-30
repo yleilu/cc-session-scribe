@@ -288,3 +288,24 @@ test_recovery_keys_dot_with_export_under_state_dir() {
   assert_eq agent_01TEST1 "$(jq -r '.resources["./exp/'"$PID"'/j/src/agent.md"].id' "$lock")"
   assert_not_contains "$(apply_cmd j)" 'recovered'
 }
+
+# --- Old-root keys of the job pair go at the merge (owner fix wave item 7) ---
+
+test_recovery_merge_drops_old_root_keys() {
+  local lock rel
+  setup_apply
+  stub_lists_with_names "$PID" j
+  lock=$(ss_lockfile "$PID")
+  rel=$(ss_export_dir_rel "$PID" j)
+  # the lock file holds the job pair only under an earlier export root, and a different job
+  jq --arg p "$rel/" --arg o "../../../../tmp/old-root/export/$PID/j/" '
+    .resources = ([.resources | to_entries[] | select(.key | startswith($p))
+      | {key: ($o + (.key | ltrimstr($p))), value: .value}] | from_entries)
+    | .resources["./other/k/src/agent.md"] = {kind: "agent", id: "agent_01TESTk", version: "1"}' "$lock" > "$lock.new"
+  mv "$lock.new" "$lock"
+  apply_cmd j --yes > /dev/null
+  assert_eq 0 "$(jq '[.resources | keys[] | select(contains("old-root"))] | length' "$lock")"
+  # positive: the recovered entries of the current root and the different job are there
+  assert_eq agent_01TEST1 "$(jq -r --arg k "$rel/src/agent.md" '.resources[$k].id' "$lock")"
+  assert_eq agent_01TESTk "$(jq -r '.resources["./other/k/src/agent.md"].id' "$lock")"
+}

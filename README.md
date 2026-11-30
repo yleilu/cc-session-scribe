@@ -132,8 +132,8 @@ When a job declares a service, set each credential from the project root:
 cd '<project-root>' && '<plugin-root>/scripts/credential' set <job> <service>
 ```
 
-The specs name this command `cc-session-scribe credential set <job> <service>`. The plugin puts no
-program on your `PATH`, so you run it by its path.
+The plugin puts no program on your `PATH`, so you run each command by its path, from the project
+root.
 
 The command reads the secret from stdin, or from an environment variable that you name with
 `--from-env <VAR>`. It puts the secret into the vault of the job. It never reads the Keychain.

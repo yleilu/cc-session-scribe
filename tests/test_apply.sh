@@ -377,6 +377,91 @@ test_yes_records_hash_of_export_time() {
   assert_ne "$before" "$(ss_job_hash "$JD" git)"
 }
 
+# --- The skill hash comes from before the skill copy (owner fix wave item 4) ---
+
+# stub_skill_change_during_copy: the first cp of a SKILL.md changes the source skill first.
+stub_skill_change_during_copy() {
+  local w="$HOME/.stub/bin/cp" real
+  real=$(command -v cp)
+  mkdir -p "$HOME/.stub/bin"
+  cat > "$w" <<EOS
+#!/usr/bin/env bash
+case "\$1" in */SKILL.md)
+  if [ ! -e "$HOME/.stub/cp-done" ]; then
+    : > "$HOME/.stub/cp-done"
+    printf 'late change\n' >> "\$1"
+  fi ;;
+esac
+exec "$real" "\$@"
+EOS
+  chmod +x "$w"
+  PATH="$HOME/.stub/bin:$PATH"
+  export PATH
+}
+
+test_yes_records_skill_hash_before_skill_copy() {
+  local before
+  setup_apply
+  mkdir -p "$HOME/.claude/skills/s"
+  printf 'v1\n' > "$HOME/.claude/skills/s/SKILL.md"
+  recommit_job 'skills: [s]'
+  before=$(ss_skill_hash "$HOME/r" '{"skills":["s"]}')
+  stub_skill_change_during_copy
+  apply_cmd j --yes > /dev/null
+  [ -e "$HOME/.stub/cp-done" ] || fail "the stub cp did not run"
+  assert_eq "$before" "$(row_col 3)"
+  # positive: the change during the copy changed the hash, so the hook sees a change
+  assert_ne "$before" "$(ss_skill_hash "$HOME/r" '{"skills":["s"]}')"
+}
+
+# --- Lock entries of an earlier export root (owner fix wave item 7) ---
+
+# add_old_root_keys <job>: a copy of each entry of the job pair under an earlier export root
+# (the same IDs, version 1), and one entry of a different job under that root.
+add_old_root_keys() {
+  local lock rel
+  lock=$(ss_lockfile "$PID")
+  rel=$(ss_export_dir_rel "$PID" "$1")
+  jq --arg p "$rel/" --arg o "../../../../tmp/old-root/export/$PID/$1/" --arg k "../../../../tmp/old-root/export/$PID/k/src/agent.md" '
+    .resources += ([.resources | to_entries[] | select(.key | startswith($p))
+      | {key: ($o + (.key | ltrimstr($p))), value: (.value + (if .value.kind == "agent" then {version: "1"} else {} end))}] | from_entries)
+    | .resources[$k] = {kind: "agent", id: "agent_01TESTk", version: "1"}' "$lock" > "$lock.new" && mv "$lock.new" "$lock"
+}
+
+test_apply_drops_old_root_keys_of_job() {
+  local lock
+  setup_apply
+  add_old_root_keys j
+  lock=$(ss_lockfile "$PID")
+  assert_ne 0 "$(jq '[.resources | keys[] | select(contains("old-root/export/'"$PID"'/j/"))] | length' "$lock")"
+  apply_cmd j --yes > /dev/null
+  assert_eq 0 "$(jq '[.resources | keys[] | select(contains("old-root/export/'"$PID"'/j/"))] | length' "$lock")"
+  # positive: the entries of the current root and of a different job stay
+  assert_ne null "$(jq -r --arg k "$(ss_export_dir_rel "$PID" j)/src/agent.md" '.resources[$k].id' "$lock")"
+  assert_eq agent_01TESTk "$(jq -r '.resources["../../../../tmp/old-root/export/'"$PID"'/k/src/agent.md"].id' "$lock")"
+  assert_contains "$(cat "$SS_LOG")" 'lock-stale-keys'
+}
+
+test_plan_drops_old_root_keys_of_job() {
+  setup_apply
+  add_old_root_keys j
+  apply_cmd j > /dev/null
+  assert_eq 0 "$(jq '[.resources | keys[] | select(contains("old-root/export/'"$PID"'/j/"))] | length' "$(ss_lockfile "$PID")")"
+}
+
+test_refusal_writes_notice_with_next_step() {
+  setup_apply
+  stub_ant_reply apply - 1 <<< 'ant apply refused: update agent_01TEST1 ! edited outside this config'
+  assert_exit 1 apply_cmd j --yes
+  assert_contains "$(cat "$SS_STATE_DIR/$PID/j/notice")" 'changed outside this lock file'
+  assert_contains "$(cat "$SS_STATE_DIR/$PID/j/notice")" 'claude-lock.json'
+  # positive: a different failure writes no such notice
+  rm -f "$SS_STATE_DIR/$PID/j/notice"
+  stub_ant_reply apply - 1 <<< 'boom'
+  assert_exit 1 apply_cmd j --yes
+  assert_eq '' "$(grep -F 'outside this lock file' "$SS_STATE_DIR/$PID/j/notice" 2>/dev/null || true)"
+}
+
 # --- Printed commands quote the job name (final fix wave item 18) ---
 
 test_plan_yes_line_quotes_job() {

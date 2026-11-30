@@ -41,6 +41,10 @@ _export() {
   AP_SOURCE=$(ss_job_source "$AP_JD")
   AP_JH=$(ss_job_hash "$AP_JD" "$AP_SOURCE") || { err "hash of the job files failed"; return 1; }
   AP_FILES=$(ss_export "$AP_PID" "$AP_JOB" "$AP_JD" "$AP_SOURCE") || { err "export of the job files failed"; return 1; }
+  AP_ED=$(ss_export_dir "$AP_PID" "$AP_JOB") || return 1
+  AP_KEYS=$(cat "$AP_ED/keys.json") || return 1
+  # The skill hash reads the skill files before their copy, the same as the job hash.
+  AP_SH=$(ss_skill_hash "$AP_ROOT" "$AP_KEYS") || { err "hash of the declared skills failed"; return 1; }
   ss_export_skills "$AP_PID" "$AP_JOB" "$AP_ROOT" || rc=$?
   case $rc in
     0) ;;
@@ -49,9 +53,6 @@ _export() {
   esac
   vault=$(ss_export_services "$AP_PID" "$AP_JOB") || { err "export of the services failed (exit $?)"; return 1; }
   [ -z "$vault" ] || AP_FILES="$AP_FILES$SS_NL$vault"
-  AP_ED=$(ss_export_dir "$AP_PID" "$AP_JOB") || return 1
-  AP_KEYS=$(cat "$AP_ED/keys.json") || return 1
-  AP_SH=$(ss_skill_hash "$AP_ROOT" "$AP_KEYS") || { err "hash of the declared skills failed"; return 1; }
 }
 
 # _kept_store: when the lock file holds no memory store of the job pair, print the ID of a
@@ -77,9 +78,30 @@ _ant_apply() {
     pl="file.claude-lock.$AP_PID"
     ss_lock_take "$pl" "$SS_PROJECT_LOCK_WAIT" || { echo "the project lock file is busy"; return 1; }
   fi
+  [ -z "$pl" ] || _prune_stale_keys "$1" || { ss_lock_drop "$pl"; echo "the prune of the lock file failed"; return 1; }
   _ant_apply_run "$@" || rc=$?
   [ -z "$pl" ] || ss_lock_drop "$pl"
   return "$rc"
+}
+
+# SS_JQ_STALE: jq function stale($c; $o): true for a key of the job pair under an export root
+# other than the current one. $c is the current key prefix, $o is "/export/<project-id>/<job>/".
+SS_JQ_STALE='def stale($c; $o): (startswith($c) | not) and (("/" + .) | contains($o));'
+
+# _prune_stale_keys <lock>: remove each entry of the job pair under an earlier export root. Such
+# an entry holds the ID of a piece of the current root with an old version, and ant apply then
+# refuses the update as an edit outside the config. The caller holds the project file lock.
+_prune_stale_keys() {
+  local c o n out
+  [ -f "$1" ] || return 0
+  c="$(ss_export_dir_rel "$AP_PID" "$AP_JOB")/" || return 1
+  o="/export/$AP_PID/$AP_JOB/"
+  n=$(jq --arg c "$c" --arg o "$o" "$SS_JQ_STALE"' [.resources // {} | keys[] | select(stale($c; $o))] | length' "$1") || return 1
+  [ "$n" != 0 ] || return 0
+  out=$(jq --arg c "$c" --arg o "$o" "$SS_JQ_STALE"' .resources |= with_entries(select(.key | stale($c; $o) | not))' "$1") \
+    && [ -n "$out" ] || return 1
+  printf '%s\n' "$out" | ss_atomic_write "$1" || return 1
+  ss_log "$AP_PID" "$AP_JOB" lock-stale-keys "removed=$n"
 }
 
 _ant_apply_run() {
@@ -217,8 +239,9 @@ _merge_lock_run() {
   [ -f "$2" ] || { mv "$1" "$2"; return; }
   p="$(ss_export_dir_rel "$AP_PID" "$AP_JOB")/" || return 1
   # The jq result goes to a variable first: a failed jq never writes an empty lock file.
-  out=$(jq -s --arg p "$p" '.[0] as $old | .[1]
-    | .resources = (($old.resources // {} | with_entries(select(.key | startswith($p) | not))) + .resources)' \
+  # The old entries of this job pair go, also the ones under an earlier export root.
+  out=$(jq -s --arg p "$p" --arg o "/export/$AP_PID/$AP_JOB/" "$SS_JQ_STALE"' .[0] as $old | .[1]
+    | .resources = (($old.resources // {} | with_entries(select((.key | startswith($p)) or (.key | stale($p; $o)) | not))) + .resources)' \
     "$2" "$1") && [ -n "$out" ] || return 1
   printf '%s\n' "$out" | ss_atomic_write "$2" || return 1
   rm -f "$1"
@@ -307,6 +330,7 @@ do_yes() {
     ss_log "$AP_PID" "$AP_JOB" apply-failed "rc=$rc" "output=$out"
     if printf '%s\n' "$out" | grep -qi 'outside this config'; then
       err "ant apply refused: $(printf '%s\n' "$out" | grep -i 'outside this config' | head -n 1)"
+      ss_wb_error "$AP_PID" "$AP_JOB" "ant apply refused the job $AP_JOB: a cloud piece changed outside this lock file, for example by a manual edit or by an apply with a different lock file. Check the change. To take the cloud state, move $(ss_lockfile "$AP_PID") aside, then run the apply again: it finds the pieces of each job by name."
     else
       say "$out"
       err "ant apply failed (exit $rc)"

@@ -204,11 +204,13 @@ test_rotate_clears_after_three_deferrals() {
     ss_rotate "$CP" "$J" "$CR" sesn_01TEST2 || rc=$?
     assert_eq 2 "$rc" "try $i"
     assert_eq sesn_01TEST2 "$(sid_now)"
+    [ ! -s "$SS_STATE_DIR/$CP/$J/notice" ] || fail "a notice line before the third try"
   done
   rc=0
   ss_rotate "$CP" "$J" "$CR" sesn_01TEST2 || rc=$?
   assert_eq 0 "$rc"
   assert_eq '' "$(sid_now)"
   assert_contains "$(log_text)" 'WARN rotation cleared after 3 failed tries'
+  assert_contains "$(cat "$SS_STATE_DIR/$CP/$J/notice")" 'rotation of sesn_01TEST2 cleared after 3 failed tries'
   assert_eq '' "$(ss_jobs_get "$CP" "$J" | cut -f8)"
 }

@@ -377,7 +377,7 @@ test_hook_path_with_space() {
   assert_eq asked "$(row_col "$(ss_encode "$(_ss_canon "$r")")" j 4)"
 }
 
-# Smoke test only: it catches a large slowdown. Task 24 measures the 100 ms rule on the VM.
+# Smoke test only: it catches a large slowdown. Task 24 measures the 250 ms rule on the VM.
 # The stubs add time, so the bound is 0.3 s. On the VM (2026-11-29), 3 project jobs and 1
 # global job take 0.20 s under bash 5 and bash 3.2.
 test_hook_fast_path_smoke() {

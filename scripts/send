@@ -250,7 +250,9 @@ _turn_failed() {
     && ss_last_turn_failed "$S_TMP/events" "$STATUS"
 }
 # After a failed turn, the message lists again each upload that is still attached: the lead may
-# not have copied it (scribe intent 11). Only a session with attached uploads costs the check.
+# not have copied it (scribe intent 11). A dream message lists them too, because the release
+# after a good dream turn frees each attached upload, and the lead copies each listed upload in
+# each turn. Only a session with attached uploads costs the check.
 OLD_MOUNTS='' FAILED=''
 if [ "$N" = 0 ]; then
   why=no-change
@@ -261,7 +263,7 @@ if [ "$N" = 0 ]; then
     FAILED=1
   fi
 fi
-if [ -n "$SID" ] && [ "$S_PHASE" = scribe ] && [ "$att" -gt 0 ]; then
+if [ -n "$SID" ] && [ "$att" -gt 0 ]; then
   [ -n "$FAILED" ] || ! _turn_failed || FAILED=1
   [ -z "$FAILED" ] || OLD_MOUNTS=$(ss_attached_mounts "$PID" "$S_JOB" "$SID")
 fi
@@ -458,6 +460,9 @@ while [ "$i" -lt "$N" ]; do
   }
   i=$((i + 1))
 done
+
+# The orphan rows of a different session: no release of the current session reaches them.
+ss_release_orphans "$PID" "$S_JOB" "$SID"
 
 # --- Step 12: the dispatch file of the triggering session ---
 if [ -n "$S_CC" ]; then

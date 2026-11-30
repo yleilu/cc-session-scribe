@@ -604,6 +604,45 @@ test_send_resend_lists_attached_uploads_of_failed_turn() {
   assert_eq 0 "$(up_count attached)"
 }
 
+# --- A dream after a failed scribe turn lists the attached uploads (owner fix wave item 1) ---
+
+test_send_dream_after_failed_turn_lists_attached_uploads() {
+  local t m
+  setup_send
+  send_r scribe
+  m=$(awk -F'\t' '$1 == "up" && $2 ~ /s1\.jsonl\.part-0$/ { print $10 }' "$(man)")
+  [ -n "$m" ] || fail "the manifest holds no mount path"
+  # the scribe turn failed before the lead copied the parts
+  stub_ant_default beta:sessions:events.list "$(fixture events-s6.jsonl)"
+  send_r dream
+  assert_eq 2 "$(msg_count)"
+  t=$(msg_text 2)
+  assert_contains "$t" 'phase: dream'
+  assert_contains "$t" "  - /mnt/session/uploads$m"
+  assert_contains "$t" 'The last turn failed.'
+  # the collect of the dream send released nothing, because the last turn failed
+  assert_eq "$(up_count)" "$(up_count attached)"
+  # the dream turn that lists the parts succeeds, and only then the release frees them
+  stub_ant_default beta:sessions:events.list "$(fixture events-s2.jsonl)"
+  ss_release_turn "$PID" j "$(sid_now)" > /dev/null
+  assert_eq 0 "$(up_count attached)"
+}
+
+test_send_dream_after_good_turn_lists_no_old_uploads() {
+  local t m
+  setup_send
+  send_r scribe
+  m=$(awk -F'\t' '$1 == "up" && $2 ~ /s1\.jsonl\.part-0$/ { print $10 }' "$(man)")
+  [ -n "$m" ] || fail "the manifest holds no mount path"
+  # positive: the scribe turn succeeded, so the dream lists no old upload
+  stub_ant_default beta:sessions:events.list "$(fixture events-s2.jsonl)"
+  ss_release_turn "$PID" j "$(sid_now)" > /dev/null
+  send_r dream
+  t=$(msg_text 2)
+  assert_not_contains "$t" "/mnt/session/uploads$m"
+  assert_not_contains "$t" 'The last turn failed.'
+}
+
 test_send_after_good_turn_lists_only_new_uploads() {
   local t m
   setup_send
@@ -683,6 +722,32 @@ test_send_fail_records_orphan_resource() {
   ss_release_all "$PID" j sesn_01TEST1 > /dev/null
   assert_eq 0 "$(up_count orphan)"
   assert_eq 1 "$(up_count released)"
+}
+
+# --- Orphan rows of a session that jobs never holds (owner fix wave item 5) ---
+
+test_send_releases_orphans_of_other_sessions() {
+  setup_send
+  ss_jobs_set "$PID" j session-id=sesn_01TEST1
+  # a failed write of session-id left an orphan row of a session that jobs never held
+  ss_manifest_add "$PID" j up - 10 - file_01TESTo file_01TESTc sesrsc_01TESTo sesn_01TESTlost orphan
+  send_r scribe --cc-session s1 --lines 10
+  assert_eq 1 "$(msg_count)"
+  assert_eq 1 "$(jq -s '[.[] | select(.key == "beta:sessions:resources.delete") | select(tostring | contains("sesn_01TESTlost")) | select(tostring | contains("sesrsc_01TESTo"))] | length' "$STUB_ANT_LOG")"
+  assert_eq released "$(awk -F'\t' '$7 == "sesrsc_01TESTo" { print $9 }' "$(man)")"
+  assert_eq 0 "$(up_count orphan)"
+  assert_eq 0 "$(stub_ant_count beta:sessions.archive)"
+}
+
+test_send_failed_send_keeps_orphans_of_other_sessions() {
+  setup_send
+  ss_jobs_set "$PID" j session-id=sesn_01TEST1
+  ss_manifest_add "$PID" j up - 10 - file_01TESTo file_01TESTc sesrsc_01TESTo sesn_01TESTlost orphan
+  # positive: a send whose message fails deletes no orphan of a different session
+  stub_ant_reply beta:sessions:events.send - 1 <<< '{}'
+  send_r scribe
+  assert_eq 0 "$(jq -s '[.[] | select(.key == "beta:sessions:resources.delete") | select(tostring | contains("sesn_01TESTlost"))] | length' "$STUB_ANT_LOG")"
+  assert_eq orphan "$(awk -F'\t' '$7 == "sesrsc_01TESTo" { print $9 }' "$(man)")"
 }
 
 # --- No API key: a notice line, no send (final fix wave item 21) ---

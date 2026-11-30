@@ -83,7 +83,8 @@ ss_rotate() {
 }
 
 # _ss_rotate_defer <project-id> <job> <sid> <reason> <waited>: count one deferral. Exit 1 while
-# the count is under SS_ROTATE_MAX_TRIES. At the limit, clear the session with a WARN line.
+# the count is under SS_ROTATE_MAX_TRIES. At the limit, clear the session with a WARN line and a
+# notice line.
 _ss_rotate_defer() {
   local n
   n=$(ss_jobs_get "$1" "$2" | cut -f8)
@@ -96,6 +97,7 @@ _ss_rotate_defer() {
   fi
   ss_jobs_set "$1" "$2" session-id= last-cost= rotate-pending= rotate-fails= || return 1
   ss_log "$1" "$2" WARN "rotation cleared after $n failed tries: outputs, cost and uploads of $3 may be missed"
+  ss_notice "$1" "$2" "rotation of $3 cleared after $n failed tries: outputs, cost and uploads of that session may be missed"
   ss_log "$1" "$2" rotate "waited=$5 reason=$4-failed-$n"
 }
 

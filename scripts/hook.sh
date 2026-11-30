@@ -4,7 +4,7 @@
 # Reads the Stop event on stdin. Always exits 0. Its only stdout is
 # {"decision":"block","reason":<message>} (D1), when the message is not empty.
 # It never waits for a send, a collect or an apply: it forks them with no stdin.
-# The fast path must stay inside 100 ms: each git command runs one time for each root, one
+# The fast path must stay inside 250 ms (scribe intent 1): each git command runs one time for each root, one
 # shasum call hashes all git jobs, and a field split uses parameter expansion, not a fork.
 set -u
 SS_SELF_DIR="$(cd "$(dirname "$0")" && pwd)"

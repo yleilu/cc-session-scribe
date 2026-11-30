@@ -452,6 +452,18 @@ test_writeback_into_state_dir_is_error() {
   assert_eq 0 "$(jv_n 'ERROR')"
 }
 
+# --- A .. part in to (owner fix wave item 3) ---
+
+test_writeback_dotdot_part_is_error() {
+  jv_repo
+  jv "$(jv_job 'write-back:' '  - {from: d, to: "<project-root>/../x", method: copy}')"
+  assert_eq 1 "$JV_RC"
+  assert_eq 1 "$(jv_n 'ERROR write-back: entry 1 has a .. part in to')"
+  # positive: two dots inside a name are no .. part
+  jv "$(jv_job 'write-back:' '  - {from: d, to: "<project-root>/a..b", method: copy}')"
+  assert_eq 0 "$(jv_n 'ERROR')"
+}
+
 # --- Job names and roster paths (final fix wave items 17, 18) ---
 
 test_job_name_with_bad_characters_is_error() {

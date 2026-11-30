@@ -389,6 +389,25 @@ test_collect_refuses_reserved_name_in_state_sub_dir() {
   assert_no_file "$(notice_file)"
 }
 
+# --- A .. part in to is a write-back error (owner fix wave item 3) ---
+
+test_collect_refuses_dotdot_part_in_to() {
+  local rc=0
+  setup_collect
+  collect_to "<project-root>/../escape"
+  list_with 'if .downloadable then .filename = "journal--a.md" else . end' | stub_ant_default beta:files.list -
+  ss_collect "$CP" "$J" "$CR" sesn_01TEST2 >/dev/null || rc=$?
+  assert_eq 1 "$rc"
+  assert_no_file "$(dirname "$CR")/escape/a.md"
+  assert_contains "$(cat "$(notice_file)")" 'has a .. part'
+  # positive: two dots inside a name are no .. part
+  rm -f "$(notice_file)"
+  collect_to "<project-root>/a..b"
+  ss_collect "$CP" "$J" "$CR" sesn_01TEST2 >/dev/null
+  assert_eq entry "$(cat "$CR/a..b/a.md")"
+  assert_no_file "$(notice_file)"
+}
+
 # --- A gone resource counts as released, a download that keeps failing is skipped (item 7) ---
 
 test_release_not_found_counts_as_released() {

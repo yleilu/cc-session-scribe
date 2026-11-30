@@ -254,6 +254,7 @@ test_value_tables() {
   assert_eq 86400 "$SS_UPLOAD_EXPIRY_SECS"
   assert_eq 10 "$SS_LOCK_WAIT"
   assert_eq 0.05 "$SS_HOOK_FILE_LOCK_WAIT"
+  assert_eq 250 "$SS_HOOK_MAX_MS"
   assert_eq 523239424 "$SS_UPLOAD_MAX"
   assert_eq 1800 "$SS_WAIT_BOUND_SECS"
   assert_eq end_turn "$SS_OK_STOP_REASONS"
@@ -341,4 +342,96 @@ test_lock_contention_two_stale_takeovers() {
   assert_eq '' "$(cat "$HOME/overlap")"
   assert_eq 2 "$(cat "$HOME/count")"
   assert_no_file "$SS_LOCKS_DIR/s.claim"
+}
+
+# --- Claims name their claimer, and a publish never lands in a different dir (owner fix wave
+# item 2). SS_TEST_LOCK_HOOK=<point>:<secs> pauses at a point and writes the marker .at.<point>.
+
+# live_line: a live background sleeper, as a PID file line.
+live_line() {
+  local p
+  ( sleep 6 ) >/dev/null 2>&1 &
+  p=$!
+  printf "%s %s\n" "$p" "$(_ss_lstart "$p")"
+}
+
+# (a) A claimer stalls inside the claim, and its claim looks old. No contender takes it by age.
+test_lock_stalled_claimer_keeps_claim() {
+  load_lib
+  echo 0 > "$HOME/count"
+  : > "$HOME/overlap"
+  mkdir -p "$SS_LOCKS_DIR/s"
+  printf '%s Thu Jan  1 00:00:00 1970\n' "$(dead_pid)" > "$SS_LOCKS_DIR/s/pid"
+  ( SS_TEST_LOCK_HOOK=claim-held:2 _contend s 1 ) &
+  wait_for_path "$SS_LOCKS_DIR/.at.claim-held"
+  case "$(cat "$SS_LOCKS_DIR/s.claim/pid")" in
+    [0-9]*' '*) ;;
+    *) fail "the claim names no claimer: $(cat "$SS_LOCKS_DIR/s.claim/pid")" ;;
+  esac
+  touch -t 202001010000 "$SS_LOCKS_DIR/s.claim"
+  _contend s 2
+  wait
+  assert_eq '' "$(cat "$HOME/overlap")"
+  assert_eq 2 "$(cat "$HOME/count")"
+  assert_no_file "$SS_LOCKS_DIR/s.claim"
+}
+
+# positive: a claim of a dead claimer is stale at once, with no age rule
+test_lock_dead_claimer_claim_removed() {
+  load_lib
+  mkdir -p "$SS_LOCKS_DIR/s" "$SS_LOCKS_DIR/s.claim"
+  printf '%s Thu Jan  1 00:00:00 1970\n' "$(dead_pid)" > "$SS_LOCKS_DIR/s/pid"
+  printf '%s Thu Jan  1 00:00:00 1970\n' "$(dead_pid)" > "$SS_LOCKS_DIR/s.claim/pid"
+  ss_lock_take s 2
+  assert_eq "$(ss_mypid)" "$(cut -d' ' -f1 "$SS_LOCKS_DIR/s/pid")"
+  assert_no_file "$SS_LOCKS_DIR/s.claim"
+}
+
+# A claim with no PID file: kept while it is young, removed when older than 60 s.
+test_lock_claim_with_no_pid_file_age() {
+  load_lib
+  mkdir -p "$SS_LOCKS_DIR/s" "$SS_LOCKS_DIR/s.claim"
+  printf '%s Thu Jan  1 00:00:00 1970\n' "$(dead_pid)" > "$SS_LOCKS_DIR/s/pid"
+  assert_exit 1 ss_lock_take s 0.3
+  [ -d "$SS_LOCKS_DIR/s.claim" ] || fail "a young claim with no PID file was removed"
+  # positive: an old one goes
+  touch -t 202001010000 "$SS_LOCKS_DIR/s.claim"
+  ss_lock_take s 2
+}
+
+# (b) A contender reads a stale claim and stalls. Meanwhile a fresh claim replaces it. The stale
+# removal must not remove the fresh claim.
+test_lock_stale_claim_removal_spares_fresh_claim() {
+  local line
+  load_lib
+  mkdir -p "$SS_LOCKS_DIR/s" "$SS_LOCKS_DIR/s.claim"
+  printf '%s Thu Jan  1 00:00:00 1970\n' "$(dead_pid)" > "$SS_LOCKS_DIR/s/pid"
+  printf '%s Thu Jan  1 00:00:00 1970\n' "$(dead_pid)" > "$SS_LOCKS_DIR/s.claim/pid"
+  ( SS_TEST_LOCK_HOOK=remove-stale:1 ss_lock_take s 0 ) &
+  wait_for_path "$SS_LOCKS_DIR/.at.remove-stale"
+  line=$(live_line)
+  rm -rf "$SS_LOCKS_DIR/s.claim"
+  mkdir "$SS_LOCKS_DIR/s.claim"
+  printf '%s\n' "$line" > "$SS_LOCKS_DIR/s.claim/pid"
+  wait
+  assert_eq "$line" "$(cat "$SS_LOCKS_DIR/s.claim/pid" 2>/dev/null)"
+  # positive: the stale lock itself stays until the live claimer ends
+  [ -d "$SS_LOCKS_DIR/s" ] || fail "the lock went away under a live claim of a different process"
+}
+
+# A contender that stalls before its lock dir appears never writes into the dir of a new holder.
+test_lock_publish_never_writes_into_other_dir() {
+  local line rc=0 q
+  load_lib
+  ( SS_TEST_LOCK_HOOK=publish:1 ss_lock_take p 0 ) &
+  q=$!
+  wait_for_path "$SS_LOCKS_DIR/.at.publish"
+  hold_lock p 3
+  line=$(cat "$SS_LOCKS_DIR/p/pid")
+  wait "$q" || rc=$?
+  assert_eq 1 "$rc"
+  assert_eq "$line" "$(cat "$SS_LOCKS_DIR/p/pid")"
+  assert_eq pid "$(ls -A "$SS_LOCKS_DIR/p")"
+  # positive: with no holder, the publish takes the lock
+  ( SS_TEST_LOCK_HOOK=publish:0 ss_lock_take q 0 ) || fail "the publish did not take a free lock"
 }

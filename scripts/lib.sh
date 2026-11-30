@@ -28,11 +28,9 @@ SS_THREAD_LIMIT=25                 # child threads of a session
 SS_UPLOAD_MAX="${SS_UPLOAD_MAX:-523239424}"        # 499 MiB, the largest upload
 SS_UPLOAD_EXPIRY_MIN=3600
 SS_UPLOAD_EXPIRY_MAX=7776000
-# WIP not final: docs/specs/scribe.md "Upload safety" base deny list, tracked in M3 — the spec lists only the first six patterns; the spec batch adds the rest
 SS_DENY_BASE='.env* *.pem *.key credentials* id_rsa* *.p12 .credentials* id_ed25519* id_ecdsa* id_dsa* .netrc .pgpass *.pfx'   # base deny list (globs)
-# WIP end: docs/specs/scribe.md "Upload safety" base deny list
 SS_ROSTER_MAX=20                   # helpers in a roster
-SS_HOOK_MAX_MS=100                 # the hook exits in less time
+SS_HOOK_MAX_MS=250                 # the hook exits in less time (scribe intent 1)
 
 # --- Values that this plan picks. A runner or a test may override each one. ---
 SS_RESOURCE_MARGIN="${SS_RESOURCE_MARGIN:-20}"     # free slots kept below 500
@@ -140,6 +138,37 @@ _ss_lock_write_pid() {
   mv "$dir/.pid.new" "$dir/pid" 2>/dev/null || return 1
 }
 
+# _ss_lock_pause <point>: a test hook. With SS_TEST_LOCK_HOOK=<point>:<secs>, write the marker
+# <locks>/.at.<point> and sleep. It does nothing in normal use.
+_ss_lock_pause() {
+  case "${SS_TEST_LOCK_HOOK:-}" in
+    "$1":*) : > "$SS_LOCKS_DIR/.at.$1"; sleep "${SS_TEST_LOCK_HOOK#*:}" ;;
+  esac
+}
+
+# _ss_lock_publish <dir>: make <dir> with the PID file of the calling shell in one step. The PID
+# file goes into a new private dir first, and one rename puts that dir at the path. mv never
+# replaces a dir that exists: it moves the new dir into it. So a lost race leaves the new dir
+# inside the dir of the winner, and the loser removes it. No PID write ever lands in the dir of a
+# different holder, and no lock dir is ever without its PID file.
+_ss_lock_publish() {
+  local dir="$1" t
+  t=$(mktemp -d "$SS_LOCKS_DIR/.new.XXXXXX" 2>/dev/null) || return 1
+  _ss_lock_write_pid "$t" || { rm -rf "$t"; return 1; }
+  _ss_lock_pause publish
+  _ss_dir_put "$t" "$dir" || { rm -rf "$t"; return 1; }
+}
+
+# _ss_dir_put <src-dir> <path>: rename the dir to the path, only when no dir is at the path.
+# When a different dir took the path first, mv puts the source inside it: remove it from there.
+_ss_dir_put() {
+  local b=${1##*/}
+  [ ! -e "$2" ] && mv "$1" "$2" 2>/dev/null || return 1
+  [ -e "$2/$b" ] || return 0
+  rm -rf "$2/$b"
+  return 1
+}
+
 # ss_lock_is_stale <dir>: exit 0 when no live process holds the lock.
 # With a PID file: stale when the PID is not alive, or its start time differs (the PID was
 # reused), and the PID file still holds the same line after that check. With no valid PID file:
@@ -167,23 +196,53 @@ ss_lock_is_stale() {
   [ "$(head -n 1 "$dir/pid" 2>/dev/null)" = "$line" ]
 }
 
-# _ss_lock_takeover <dir>: exit 0 when this shell now owns a stale lock.
-# The claim dir <dir>.claim is outside the lock dir, so that it does not change the age of the
-# lock dir. Only one contender holds the claim. A live holder drops its lock with one atomic move
-# (ss_lock_drop), so a lock dir that stays stale under the claim belongs to a holder that died
-# with no drop, and nothing else changes it. The contender moves it away, then takes the lock
-# with mkdir, the same as a free lock. It never writes into a lock dir that it did not make.
-_ss_lock_takeover() {
-  local dir="$1" claim="$1.claim"
+# _ss_remove_stale <dir>: remove a stale lock dir or claim dir, and only that one. Exit 0 when
+# it went. The dir moves to a private name in one step. When the moved dir holds a different PID
+# line than the stale one, a new holder made it after the check: it goes back to its path.
+_ss_remove_stale() {
+  local dir="$1" line t b moved
+  line=$(head -n 1 "$dir/pid" 2>/dev/null) || line=''
   ss_lock_is_stale "$dir" || return 1
-  if ! mkdir "$claim" 2>/dev/null; then
-    [ -n "$(find "$claim" -maxdepth 0 -mmin +1 2>/dev/null)" ] && rm -rf "$claim"
+  _ss_lock_pause remove-stale
+  t=$(mktemp -d "$SS_LOCKS_DIR/.gone.XXXXXX" 2>/dev/null) || return 1
+  b=${dir##*/}
+  if ! mv "$dir" "$t/" 2>/dev/null || [ ! -d "$t/$b" ]; then
+    rm -rf "$t"
     return 1
   fi
-  ss_lock_is_stale "$dir" && _ss_lock_remove "$dir"
-  rmdir "$claim" 2>/dev/null
-  mkdir "$dir" 2>/dev/null || return 1
-  _ss_lock_write_pid "$dir" || { _ss_lock_remove "$dir"; return 1; }
+  moved=$(head -n 1 "$t/$b/pid" 2>/dev/null) || moved=''
+  if [ "$moved" != "$line" ]; then
+    _ss_dir_put "$t/$b" "$dir" || ss_log - - lock-claim-lost "dir=$b"
+    rm -rf "$t"
+    return 1
+  fi
+  rm -rf "$t"
+  return 0
+}
+
+# _ss_lock_takeover <dir>: exit 0 when this shell now owns a stale lock.
+# The claim dir <dir>.claim is outside the lock dir, so that it does not change the age of the
+# lock dir. The claim holds the PID file of its claimer, so only one contender holds it, and a
+# claim is stale only when its claimer is dead (a claim with no PID file: after 60 s). A live
+# holder drops its lock with one atomic move (ss_lock_drop), so a lock dir that stays stale under
+# the claim belongs to a holder that died with no drop. The contender moves it away, then
+# publishes the lock, the same as a free lock.
+_ss_lock_takeover() {
+  local dir="$1" claim="$1.claim" mine
+  ss_lock_is_stale "$dir" || return 1
+  if ! _ss_lock_publish "$claim"; then
+    _ss_remove_stale "$claim"
+    return 1
+  fi
+  mine=$(head -n 1 "$claim/pid" 2>/dev/null)
+  _ss_lock_pause claim-held
+  # Only the holder of the claim removes the lock. A claim that is no longer this one means that
+  # a different contender holds it now.
+  if [ "$(head -n 1 "$claim/pid" 2>/dev/null)" = "$mine" ]; then
+    _ss_remove_stale "$dir"
+    [ "$(head -n 1 "$claim/pid" 2>/dev/null)" != "$mine" ] || _ss_lock_remove "$claim"
+  fi
+  _ss_lock_publish "$dir"
 }
 
 # _ss_lock_remove <dir>: move the dir out of the lock path in one step, then remove it. A reader
@@ -197,12 +256,8 @@ _ss_lock_remove() {
 }
 
 _ss_lock_try() {
-  local dir="$1"
-  if mkdir "$dir" 2>/dev/null; then
-    _ss_lock_write_pid "$dir" || { _ss_lock_remove "$dir"; return 1; }
-    return 0
-  fi
-  _ss_lock_takeover "$dir"
+  _ss_lock_publish "$1" && return 0
+  _ss_lock_takeover "$1"
 }
 
 # ss_lock_take <name> <wait-secs>: exit 0 held, 1 not held.

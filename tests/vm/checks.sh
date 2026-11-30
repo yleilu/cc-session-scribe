@@ -18,7 +18,7 @@ OUT="$HOME/checks-out"
 REAL_HOME=$(getent passwd "$(id -un)" | cut -d: -f6)
 export GIT_AUTHOR_NAME=test GIT_AUTHOR_EMAIL=test@example.invalid
 export GIT_COMMITTER_NAME=test GIT_COMMITTER_EMAIL=test@example.invalid
-HOOK_MAX=0.25   # the ruling of Task 17 accepts about 0.2 s (scribe intent 1 states 100 ms)
+HOOK_MAX=0.25   # scribe intent 1: less than 250 ms
 HOOK_RUNS=5
 
 if [ -z "$REAL_HOME" ] || [ "$HOME" = "$REAL_HOME" ]; then
