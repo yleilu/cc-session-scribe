@@ -523,6 +523,76 @@ test_hook_nested_repo_job_dir_agrees_with_apply() {
   gate_follows_lib "$PID" n "$jd"
 }
 
+# mk_nested_claude <root>: a root repo that ignores .claude, and a .claude dir that is its own
+# repository and commits the job j (the live layout of a project whose .claude is a worktree
+# of a config repository).
+mk_nested_claude() {
+  local root="$1"
+  mk_repo "$root"
+  printf '.claude\n' > "$root/.gitignore"
+  git -C "$root" add .gitignore
+  git -C "$root" commit -q -m ignore
+  mkdir -p "$root/.claude"
+  git -C "$root/.claude" init -q
+  mk_job_files "$root/.claude/agents/j"
+  _commit_in "$root/.claude" "job"
+}
+
+# The root repository ignores .claude, and .claude is its own repository that commits the job
+# dir. The hook gives the source and the hash of apply, so an applied row stays quiet and the
+# Stop reaches the cadence step.
+test_hook_nested_claude_repo_agrees_with_apply() {
+  setup_hook
+  local d="$HOME/n" jd dp
+  mk_nested_claude "$d"
+  jd="$d/.claude/agents/j"
+  dp=$(ss_encode "$(_ss_canon "$d")")
+  assert_eq git "$(ss_job_source "$jd")"
+  mk_applied_row "$dp" j "$jd"
+  mk_transcript "$T" 5
+  stop_event "$d" s1 "$T" | hook > "$HOME/out"
+  assert_eq '' "$(cat "$HOME/out")"
+  assert_eq applied "$(row_col "$dp" j 4)"
+  assert_eq "$(ss_job_hash "$jd" git)" "$(row_col "$dp" j 2)"
+  assert_no_file "$HOME/.stub/apply.log"
+  wait_for_path "$HOME/.stub/send.log"
+  assert_eq "$(_ss_canon "$d") j scribe --cc-session s1 --lines 5" "$(cat "$HOME/.stub/send.log")"
+}
+
+# Positive twin: a commit in the nested repository starts the background apply.
+test_hook_nested_claude_repo_change_applies() {
+  setup_hook
+  local d="$HOME/n" jd dp
+  mk_nested_claude "$d"
+  jd="$d/.claude/agents/j"
+  dp=$(ss_encode "$(_ss_canon "$d")")
+  mk_applied_row "$dp" j "$jd"
+  echo 'changed' >> "$jd/scribe/agent.md"
+  _commit_in "$d/.claude" "change"
+  stop_event "$d" s1 "$T" | hook > "$HOME/out"
+  assert_eq '' "$(cat "$HOME/out")"
+  wait_for_path "$HOME/.stub/apply.log"
+}
+
+# A worktree of the root repository whose .claude is a symlink to the .claude of the main
+# checkout. The job dir resolves to the main checkout, so its root and project are those of the
+# main checkout, and the hook and apply use the same source and hash.
+test_hook_symlinked_claude_in_worktree_agrees_with_apply() {
+  setup_hook
+  local d="$HOME/n" w="$HOME/nw" jd dp
+  mk_nested_claude "$d"
+  git -C "$d" worktree add -q "$w" -b w
+  ln -s "$d/.claude" "$w/.claude"
+  jd="$w/.claude/agents/j"
+  dp=$(ss_encode "$(_ss_canon "$d")")
+  mk_applied_row "$dp" j "$jd"
+  stop_event "$w" s1 "$T" | hook > "$HOME/out"
+  assert_eq '' "$(cat "$HOME/out")"
+  assert_eq applied "$(row_col "$dp" j 4)"
+  assert_eq "$(ss_job_hash "$jd" "$(ss_job_source "$jd")")" "$(row_col "$dp" j 2)"
+  assert_no_file "$HOME/.stub/apply.log"
+}
+
 # A root that is not a repository, with a job dir that is a repository.
 test_hook_repo_job_dir_in_plain_root_agrees_with_apply() {
   setup_hook
