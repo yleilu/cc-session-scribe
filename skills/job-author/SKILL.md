@@ -52,6 +52,7 @@ Bash reads only the framework keys of the lead frontmatter. It ignores each othe
 - `scribe-cadence`: the scribe trigger. The default is `5msg`. The value `off` removes the job from the scribe pipeline.
 - `dream-schedule`: the dream schedule. A job takes part in the dream pipeline only with this key. A lead with `scribe-cadence: off` and no `dream-schedule` fails `job-verify`.
 - `worktrees`: `merge` (default) or `separate`. It sets the project root.
+- `history-days`: a positive integer, for example `7`. The sender leaves out each file of the Claude Code data of the project that is that many days old or older. See below.
 - `sync`: extra local paths to upload. Each path is an opt-in.
 - `write-back`: a list of `{from, to, method}` entries. Each entry is an opt-in.
 - `skills`: the declared skills, by name.
@@ -62,6 +63,8 @@ Bash reads only the framework keys of the lead frontmatter. It ignores each othe
 - `monthly-budget-usd`: the monthly budget of the job pair. No default.
 - `template`: the source template and its version.
 - `deny`: extra deny-list patterns. A job can add a pattern. It can never remove one.
+
+The first sync of a new job session uploads the Claude Code data of the whole project. A project with a long history can hold thousands of transcript files and gigabytes of data. Set `history-days` on the lead of such a project, so that the first sync uploads only the recent files. The key never deletes a file. An old file that changes again goes up at the next sync. The key does not apply to the repository bundle or to a `sync` path.
 
 The total monthly cap is not a job key. It is `monthly-cap-usd` in `~/.cc-session-scribe/config`. No key turns the redaction off.
 

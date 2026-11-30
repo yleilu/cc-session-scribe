@@ -196,7 +196,7 @@ test_schedule_grammar() {
 
 test_fw_keys_list() {
   load_lib
-  assert_eq 'cc-session-scribe scribe-cadence dream-schedule worktrees sync write-back skills services compact-after-dream compact-at session-budget-usd monthly-budget-usd template deny' "$SS_FW_KEYS"
+  assert_eq 'cc-session-scribe scribe-cadence dream-schedule worktrees history-days sync write-back skills services compact-after-dream compact-at session-budget-usd monthly-budget-usd template deny' "$SS_FW_KEYS"
 }
 
 test_fm_noframework_key_forms_end_block() {

@@ -40,6 +40,7 @@ are in other specs, and this spec does not repeat them.
 21. *(proposed)* The sender must never upload a file of the Claude Code data or of a `sync` path that matches the deny list. A job can add a deny-list pattern, but it can never remove one.
 22. *(proposed)* Before each upload, the sender must replace each secret-like string in a transcript with `[REDACTED]`. No job can turn the redaction off.
 23. *(proposed)* The framework must keep the file resources of a job session below the limit of 500 with a resource lifecycle, not with a session rotation at a resource count. An upload must stay attached only until the collect of the turn that processed its message, and the sender must never attach a file past the limit.
+24. *(proposed)* A job that sets `history-days` must give the sender a time window. The sender must leave out of the sync list each file of the Claude Code data of the project that is older than the window, so that a new session of a project with a long history uploads only the recent files. The window must never delete a file, release an upload, or apply to the repository bundle or to a `sync` path.
 
 ## Design
 
@@ -186,7 +187,7 @@ and processes them in order, and it can merge queued messages into one turn.
 
 ### Sync in
 
-Serves intents 4, 20 and 23.
+Serves intents 4, 20, 23 and 24.
 
 The sync input of a job pair holds these inputs, and nothing else:
 
@@ -201,7 +202,15 @@ The sync input of a job pair holds these inputs, and nothing else:
    `~/.claude/projects/`, minus the deny list. Under `worktrees: merge`, that is the directory of the
    main repository root and of each worktree that `git worktree list` shows. Under
    `worktrees: separate`, it is only the directory of that worktree. The sender computes this list
-   at each sync, so a new worktree joins with no user step.
+   at each sync, so a new worktree joins with no user step. When the lead sets `history-days: <n>`,
+   the sender also leaves out each file of this data, of each kind, whose modification time is
+   `<n>` days old or older at the time of the send. The test is `find -mtime`, so that it works
+   with the BSD tools and the GNU tools. The rule does not apply to the bundle, to item 3 or to a
+   `sync` path. It never deletes a file and never releases an upload. It only stops a new upload.
+   A file that it leaves out and that changes later has a new modification time, so the normal
+   change check uploads it. The sender logs one line for each sync,
+   `sync-history-skip days=<n> count=<k>`, with the count of files that it left out. With no key,
+   the list holds each file.
 3. **For a global job, the transcript of each observed session**: each Claude Code session that
    has a `dispatch` file of the job, the triggering session included, from each project. The input
    holds the transcript file of the session and each file of the session directory next to it, in
@@ -282,7 +291,7 @@ and the agent uses only the newest base.
 
 ### Resource lifecycle
 
-Serves intents 4 and 23.
+Serves intents 4, 23 and 24.
 
 A job session holds at most 500 file resources, at create and through `resources.add()`. The API
 refuses the 501st with `400`. A delete of a session resource frees one slot. The framework keeps
@@ -325,7 +334,8 @@ the count low with a lifecycle, so it needs no rotation at a resource count:
 7. **A new session or a lost `/workspace`.** A new job session starts with an empty `/workspace`.
    The change check counts only the `up` lines of the current session, so the first sends of a new
    session upload the whole sync input again, in batches: a full bundle, and each transcript as a
-   new base. When the agent finds its `/workspace` copy missing, for example after a full rebuild
+   new base. With `history-days`, the sync input holds only the files inside the window, so a new
+   session uploads again only those files. When the agent finds its `/workspace` copy missing, for example after a full rebuild
    of the container, it reports it. The sender then counts the session as new for the change check,
    and uploads a full base again.
 8. **The size limit.** One upload holds at most 499 MiB. The Files API refuses a request of
@@ -477,6 +487,7 @@ reading of output opacity is in [[cc-session-scribe/docs/core|core]] → *Princi
 - [ ] Give the sync list 600 new files, and run one send. At each send of the batches, `ant beta:sessions:resources list` holds at most 500 file resources, and the log holds no `400` of an attach. After the last batch, the manifest holds one `up` line for each of the 600 files — intent 23.
 - [ ] Interrupt a scribe turn with new uploads. After its collect, the uploads of that turn are still attached and marked `attached`. The next message lists each of them under `uploads:`. After the next turn succeeds, they are released — intents 11 and 23.
 - [ ] Commit a change of `scribe/agent.md` while uploads are attached, and run one `Stop` hook. Before `jobs` holds an empty `session-id`, `ant beta:sessions:resources list` of the old session is empty — intent 23.
+- [ ] Set `history-days: 7` on a job. Give the Claude Code data of the project one transcript that is 10 days old and one that is 1 day old. Run one send. The manifest holds an `up` line for the new transcript and none for the old one, and the log holds `sync-history-skip days=7 count=1`. Append one line to the old transcript and run one send. The manifest then holds an `up` line for it — intent 24.
 - [ ] Add a file of 500 MiB to a `sync` path, and run one send. The manifest holds no `up` line for it, and the log holds its path and its size — intent 23.
 
 ## Open questions

@@ -40,15 +40,17 @@ _ss_list_emit() {
   printf '%s\t%s\n' "$k" "$1"
 }
 
-# _ss_list_tree <file-or-dir>: each file of the tree, in sorted order.
+# _ss_list_tree <file-or-dir> [<days>]: each file of the tree, in sorted order. With <days>, a
+# file whose modification time is <days> days old or older stays out (find -mtime, on BSD and GNU).
 _ss_list_tree() {
   local top="$1" f
+  set -- ${2:+-mtime "-$2"}
   if [ -f "$top" ]; then
     _ss_list_emit "$top" "${top##*/}"
     return 0
   fi
   [ -d "$top" ] || return 0
-  find "$top" -type f -print0 2>/dev/null | LC_ALL=C sort -z | while IFS= read -r -d '' f; do
+  find "$top" -type f ${1+"$@"} -print0 2>/dev/null | LC_ALL=C sort -z | while IFS= read -r -d '' f; do
     _ss_list_emit "$f" "${f#"$top"/}"
   done
 }
@@ -66,22 +68,45 @@ _ss_list_global() {
   done
 }
 
+# _ss_history_skip <days> <dirs>: the count of files under the dirs (one for each line) that the
+# history-days rule leaves out: the files that are <days> days old or older.
+_ss_history_skip() {
+  local d n=0 c
+  while IFS= read -r d; do
+    [ -n "$d" ] || continue
+    c=$(find "$d" -type f ! -mtime "-$1" -print0 2>/dev/null | tr -dc '\0' | wc -c | tr -d ' ')
+    n=$((n + c))
+  done <<< "$2"
+  printf '%s\n' "$n"
+}
+
 # ss_sync_list <project-id> <job> <project-root> <keys-json>: TSV "<kind>\t<abs-path>", with
 # kind bundle, transcript, text or file. Each path once. Exit 1 with no list when the keys do
-# not parse (fail closed: a lost deny pattern must never widen the upload).
+# not parse (fail closed: a lost deny pattern must never widen the upload). The key history-days
+# leaves out each old file of the Claude Code data, and logs the count (docs/specs/scribe.md ->
+# Sync in). It never touches the bundle or a sync path.
 ss_sync_list() {
-  local pid="$1" job="$2" root="$3" keys="$4" wt p extras syncs
+  local pid="$1" job="$2" root="$3" keys="$4" wt p extras syncs days dirs
   if ! extras=$(_ss_deny_extras "$keys" 2>/dev/null) ||
     ! syncs=$(printf '%s' "$keys" | jq -r '(.sync // [])[] | strings' 2>/dev/null) ||
-    ! wt=$(printf '%s' "$keys" | jq -r '.worktrees // "merge"' 2>/dev/null); then
+    ! wt=$(printf '%s' "$keys" | jq -r '.worktrees // "merge"' 2>/dev/null) ||
+    ! days=$(printf '%s' "$keys" | jq -r '
+      if has("history-days") | not then ""
+      else ."history-days" as $h
+        | if ($h | type) == "number" and $h == ($h | floor) and $h > 0 then $h | tostring
+          elif ($h | type) == "string" and ($h | test("^[1-9][0-9]*$")) then $h
+          else error("history-days") end
+      end' 2>/dev/null); then
     ss_log "$pid" "$job" sync-list-failed reason=bad-keys
     return 1
   fi
   SS_SYNC_PID=$pid SS_SYNC_JOB=$job SS_DENY_X=()
   while IFS= read -r p; do [ -n "$p" ] && SS_DENY_X+=("$p"); done <<< "$extras"
+  dirs=$(ss_cc_dirs "$root" "$wt")
+  [ -z "$days" ] || ss_log "$pid" "$job" sync-history-skip "days=$days" "count=$(_ss_history_skip "$days" "$dirs")"
   {
     git -C "$root" rev-parse --git-dir >/dev/null 2>&1 </dev/null && printf 'bundle\t%s\n' "$root"
-    ss_cc_dirs "$root" "$wt" | while IFS= read -r p; do _ss_list_tree "$p"; done
+    printf '%s\n' "$dirs" | while IFS= read -r p; do [ -n "$p" ] && _ss_list_tree "$p" "$days"; done
     [ "$root" != "$(ss_claude_root)" ] || _ss_list_global "$pid" "$job"
     printf '%s\n' "$syncs" | while IFS= read -r p; do
       [ -n "$p" ] || continue

@@ -495,3 +495,15 @@ test_roster_path_outside_helper_form_is_error() {
   jv "$d"
   assert_eq 0 "$(jv_n 'ERROR roster')"
 }
+
+test_history_days_value_errors() {
+  jv_repo
+  local bad
+  for bad in 0 -3 7.5 abc '"x"' true ''; do
+    jv "$(jv_job "history-days: $bad")"
+    assert_eq 1 "$JV_RC" "history-days: $bad $JV_OUT"
+    assert_eq 1 "$(jv_n 'ERROR grammar')" "history-days: $bad $JV_OUT"
+  done
+  jv_clean "$(jv_job 'history-days: 7')"
+  jv_clean "$(jv_job 'history-days: 365')"
+}

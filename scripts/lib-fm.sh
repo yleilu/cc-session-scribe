@@ -5,7 +5,7 @@
 # docs/specs/job-agent.md (framework keys). The awk programs use only POSIX awk.
 # They hold no single quote: a single quote in awk text is written as \047.
 
-SS_FW_KEYS="cc-session-scribe scribe-cadence dream-schedule worktrees sync write-back skills services compact-after-dream compact-at session-budget-usd monthly-budget-usd template deny"
+SS_FW_KEYS="cc-session-scribe scribe-cadence dream-schedule worktrees history-days sync write-back skills services compact-after-dream compact-at session-budget-usd monthly-budget-usd template deny"
 
 # The reader. Input: the frontmatter block on stdin. Output: one JSON object per
 # framework key. On an unreadable form: "ERR: <reason>" on stdout and exit 3.

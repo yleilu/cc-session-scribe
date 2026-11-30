@@ -227,6 +227,12 @@ if [ "$lead_ok" = 1 ]; then
       _jv_say ERROR grammar "dream-schedule \"$ds\" does not follow its grammar"
     fi
   fi
+  if [ "$(printf '%s' "$fm" | jq -r 'has("history-days")')" = true ] &&
+    ! printf '%s' "$fm" | jq -e '."history-days" as $h
+      | (($h | type) == "number" and $h == ($h | floor) and $h > 0)
+        or (($h | type) == "string" and ($h | test("^[1-9][0-9]*$")))' > /dev/null 2>&1; then
+    _jv_say ERROR grammar "history-days is not a positive integer"
+  fi
   if [ "$cad_off" = 1 ] && [ "$has_ds" != true ]; then
     _jv_say ERROR pipelines "scribe-cadence is off and the lead has no dream-schedule"
   fi

@@ -77,6 +77,82 @@ test_sync_project_job_no_dispatch_sessions() {
   assert_not_contains "$(ss_sync_list "$P" "$J" "$R" '{}')" s9.jsonl
 }
 
+# age_days <days> <file>...: set the file time to that many days ago.
+age_days() {
+  local d="$1"
+  shift
+  touch -t "$(ss_epoch_fmt $(($(ss_now) - d * 86400)) %Y%m%d%H%M)" "$@"
+}
+
+# mk_history_dir: repo $HOME/r with its projects dir $HD. One old and one new transcript, one old
+# and one new text file. Sets R and HD.
+mk_history_dir() {
+  load_lib
+  mk_repo "$HOME/r"
+  R=$(_ss_canon "$HOME/r")
+  HD="$HOME/.claude/projects/$(ss_encode "$R")"
+  mkdir -p "$HD/old-s"
+  mk_transcript "$HD/old.jsonl" 1
+  mk_transcript "$HD/new.jsonl" 1
+  echo a > "$HD/old-s/tool.txt"
+  echo b > "$HD/new.txt"
+  age_days 10 "$HD/old.jsonl" "$HD/old-s/tool.txt"
+  age_days 1 "$HD/new.jsonl" "$HD/new.txt"
+}
+
+test_sync_history_days_leaves_out_old_files() {
+  mk_history_dir
+  out=$(ss_sync_list "$P" "$J" "$R" '{"history-days":7}')
+  assert_contains "$out" "transcript	$HD/new.jsonl"
+  assert_contains "$out" "text	$HD/new.txt"
+  assert_not_contains "$out" old.jsonl
+  assert_not_contains "$out" tool.txt
+  assert_contains "$(log_text)" 'sync-history-skip days=7 count=2'
+}
+
+test_sync_history_days_absent_lists_each_file() {
+  mk_history_dir
+  out=$(ss_sync_list "$P" "$J" "$R" '{}')
+  assert_contains "$out" "$HD/old.jsonl"
+  assert_contains "$out" "$HD/old-s/tool.txt"
+  assert_contains "$out" "$HD/new.jsonl"
+  assert_not_contains "$(log_text)" sync-history-skip
+}
+
+test_sync_history_days_old_file_that_changes_goes_up() {
+  mk_history_dir
+  assert_not_contains "$(ss_sync_list "$P" "$J" "$R" '{"history-days":7}')" old.jsonl
+  echo '{"type":"user","n":2}' >> "$HD/old.jsonl"
+  out=$(ss_sync_list "$P" "$J" "$R" '{"history-days":7}')
+  assert_contains "$out" "transcript	$HD/old.jsonl"
+  list_of transcript "$HD/old.jsonl"
+  plan_of s1 "$HOME/list"
+  assert_eq 1 "$(wc -l < "$HOME/plan" | tr -d ' ')"
+  assert_contains "$(col 3)" "old.jsonl.part-0"
+}
+
+test_sync_history_days_spares_sync_paths_and_bundle() {
+  mk_history_dir
+  mkdir "$HOME/extra"
+  echo x > "$HOME/extra/old.md"
+  age_days 30 "$HOME/extra/old.md"
+  out=$(ss_sync_list "$P" "$J" "$R" '{"history-days":7,"sync":["~/extra"]}')
+  assert_contains "$out" "$HOME/extra/old.md"
+  assert_contains "$out" "bundle	$R"
+}
+
+test_sync_history_days_bad_value_fails_closed() {
+  mk_history_dir
+  local bad rc
+  for bad in 0 -3 7.5 '"x"' true; do
+    rc=0
+    ss_sync_list "$P" "$J" "$R" "{\"history-days\":$bad}" > "$HOME/out" || rc=$?
+    assert_eq 1 "$rc" "history-days $bad"
+    assert_eq '' "$(cat "$HOME/out")"
+  done
+  assert_contains "$(log_text)" sync-list-failed
+}
+
 test_deny_base_patterns() {
   load_lib
   for f in .env .env.local x.pem x.key credentials.json id_rsa id_rsa.pub a.p12; do

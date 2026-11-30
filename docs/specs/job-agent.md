@@ -260,6 +260,7 @@ reads only these keys. A user can add extra keys for the own use of the user. Ba
 | `scribe-cadence` | no | The scribe trigger (grammar below). The default is `5msg`. `off` takes the job out of the scribe pipeline |
 | `dream-schedule` | for the dream pipeline | The dream schedule (grammar below) |
 | `worktrees` | no | `merge` (default) or `separate`. It sets the project root of the job ([[cc-session-scribe/docs/specs/overview\|overview]] → *Project identity and job set*) |
+| `history-days` | no | A positive integer. The sender leaves out of the sync list each file of the Claude Code data of the project that is that many days old or older ([[cc-session-scribe/docs/specs/scribe\|scribe]] → *Sync in*). No default: with no key, the sender lists each file |
 | `sync` | no | Extra local paths to upload, for example `["~/.claude"]`. Each path is an opt-in that `job-verify` flags ([[cc-session-scribe/docs/specs/scribe\|scribe]] → *Sync in*) |
 | `write-back` | no | A list of `{from, to, method}` entries. `from` is a name prefix: the agent writes each output of the entry as `/mnt/session/outputs/<from>--<name>`. `method` is `copy` or `git`. A `git` entry also holds `ref`, and can hold `allow: [merge]`, the permission for a merge in the local repository ([[cc-session-scribe/docs/specs/dream\|dream]] → *Write-back*) |
 | `skills` | no | The declared skills, by name, and the helpers that get each one (see *Declared skills*) |
@@ -452,7 +453,7 @@ Errors:
 | Check | Rule |
 |---|---|
 | Pipelines | A lead with `scribe-cadence: off` also declares `dream-schedule` |
-| Grammar | `scribe-cadence` and `dream-schedule` follow their grammars |
+| Grammar | `scribe-cadence` and `dream-schedule` follow their grammars. `history-days` is a positive integer |
 | Identification | The lead holds `cc-session-scribe`, and its value follows the job name rule of *The job dir*. No helper `agent.md` holds the key |
 | Registration | No cloud `agent.md` holds `description` |
 | Roster | The roster holds at most 20 helpers. Each `predefined_agents` entry has the form `./<helper>/agent.md`. No helper `agent.md` holds `multiagent` |
