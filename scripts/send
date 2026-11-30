@@ -10,6 +10,10 @@ set -uo pipefail
 SS_SELF_DIR="$(cd "$(dirname "$0")" && pwd)"
 . "$SS_SELF_DIR/lib.sh"
 
+# A schedule entry records the PATH of the install in SS_PATH. Prepend it before any other work:
+# a login shell can lack the directories of ant, jq and git, and path_helper can reorder PATH.
+[ -z "${SS_PATH:-}" ] || PATH="$SS_PATH:$PATH"
+
 # The Stop hook gives send the environment of Claude Code, which can lack a key that a login
 # profile exports. With no key, send runs itself one time in a login shell, with the same
 # arguments, stdin and stdout. SS_LOGIN_ENV stops a second run. The workspace comes with the key.

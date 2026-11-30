@@ -3,7 +3,9 @@
 #   schedule install <project-id> <job> <scribe|dream> <value> <project-root>
 #   schedule remove  <project-id> <job> [<scribe|dream>]
 #   schedule list    <project-id> <job>     one line each: <kind> TAB <schedule text>
-# Each entry runs: <login shell> -lc 'exec <plugin-root>/scripts/send <project-root> <job> <kind>'.
+# Each entry runs: <login shell> -lc 'SS_PATH=<PATH> exec <plugin-root>/scripts/send <project-root> <job> <kind>'.
+# SS_PATH is the PATH of the installing process. send prepends it, because a login shell can
+# lack the directories that only an interactive profile adds. A launchd plist also holds that PATH.
 # The shell is $SHELL at install time, else /bin/sh (D3). A missed slot is the
 # business of the scheduler (D4). Only this script calls launchctl or crontab.
 set -euo pipefail
@@ -28,7 +30,7 @@ die() { echo "schedule: $*" >&2; exit "${2:-1}"; }
 
 # _inner <project-root> <job> <kind>: the shell text that runs send. Both backends use it.
 _inner() {
-  printf 'exec %s %s %s %s' "$(_q "$SS_PLUGIN_ROOT/scripts/send")" "$(_q "$1")" "$(_q "$2")" "$3"
+  printf 'SS_PATH=%s exec %s %s %s %s' "$(_q "$PATH")" "$(_q "$SS_PLUGIN_ROOT/scripts/send")" "$(_q "$1")" "$(_q "$2")" "$3"
 }
 
 # _command <project-root> <job> <kind>: the cron command.
@@ -215,6 +217,7 @@ launchd_install() { # pid job kind spec root
     printf '<!-- cc-session-scribe-schedule: %s -->\n' "$(_text "$4")"
     printf '<plist version="1.0">\n<dict>\n'
     printf '  <key>Label</key>\n  <string>%s</string>\n' "$(_xml "$label")"
+    printf '  <key>EnvironmentVariables</key>\n  <dict>\n    <key>PATH</key>\n    <string>%s</string>\n  </dict>\n' "$(_xml "$PATH")"
     printf '  <key>ProgramArguments</key>\n  <array>\n'
     printf '    <string>%s</string>\n    <string>-lc</string>\n    <string>%s</string>\n  </array>\n' "$(_xml "$sh")" "$(_xml "$inner")"
     case $4 in
@@ -261,6 +264,7 @@ case $cmd in
     _kind_ok "$3" || die "bad kind: $3" 2
     _arg_ok "$1"; _arg_ok "$2"; _arg_ok "$5"
     [ -z "${SHELL:-}" ] || _ss_plain "$SHELL" || die 'SHELL holds a tab or a newline' 2
+    _ss_plain "$PATH" || die 'PATH holds a tab or a newline' 2
     _ss_plain "$SS_PLUGIN_ROOT" || die 'the plugin root holds a tab or a newline' 2
     spec=$(_spec "$3" "$4") || die "malformed value: $4" 2
     "${SS_SCHED_BACKEND}_install" "$1" "$2" "$3" "$spec" "$5"

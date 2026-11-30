@@ -877,3 +877,38 @@ test_send_preset_guard_notice_says_no_login_shell() {
   ANTHROPIC_API_KEY='' SS_LOGIN_ENV=1 send_r scribe
   assert_contains "$(cat "$SS_STATE_DIR/$PID/j/notice")" 'no login shell ran'
 }
+
+# --- SS_PATH: the PATH that the schedule entry recorded ---
+
+# mk_ant_wrap: a dir with an ant that marks its run, then runs the ant that setup_send put on PATH.
+mk_ant_wrap() {
+  mkdir -p "$HOME/sspathbin"
+  printf '#!/bin/sh\n: > "%s/ant-wrap.ran"\nexec "%s/.stub/bin/ant" "$@"\n' "$HOME" "$HOME" > "$HOME/sspathbin/ant"
+  chmod +x "$HOME/sspathbin/ant"
+}
+
+test_send_prepends_ss_path() {
+  setup_send
+  mk_ant_wrap
+  SS_PATH="$HOME/sspathbin" send_r scribe
+  assert_file "$HOME/ant-wrap.ran"
+  assert_eq 1 "$(msg_count)"
+}
+
+test_send_without_ss_path_leaves_path() {
+  setup_send
+  mk_ant_wrap
+  send_r scribe
+  assert_no_file "$HOME/ant-wrap.ran"
+  assert_eq 1 "$(msg_count)"
+}
+
+test_send_ss_path_survives_login_shell_reorder() {
+  setup_send
+  mk_ant_wrap
+  # The profile drops the dir from PATH, like path_helper can reorder it.
+  fake_login_shell 'export ANTHROPIC_API_KEY=from-profile; PATH=$(printf %s "$PATH" | tr : "\n" | grep -vxF "$HOME/sspathbin" | paste -sd: -)'
+  ANTHROPIC_API_KEY='' SS_PATH="$HOME/sspathbin" send_r scribe
+  assert_eq 1 "$(shell_calls)"
+  assert_file "$HOME/ant-wrap.ran"
+}

@@ -261,3 +261,53 @@ test_unknown_backend_is_usage_error() {
   assert_exit 2 env SS_SCHED_BACKEND=systemd "$REPO/scripts/schedule" list P j
   assert_exit 2 env SS_SCHED_BACKEND=systemd "$REPO/scripts/schedule" install P j scribe 2h /r
 }
+
+# --- The entry carries the PATH of the install ---
+
+# mk_env_stub <root>: a scripts/send that prints SS_PATH.
+mk_env_stub() {
+  mkdir -p "$1/scripts"
+  printf '#!/bin/sh\nprintf "%%s" "$SS_PATH"\n' > "$1/scripts/send"
+  chmod +x "$1/scripts/send"
+}
+
+test_cron_entry_carries_ss_path() {
+  local root="$HOME/plug" line cmd want="$PATH:/opt/my bin:/x&y"
+  mk_env_stub "$root"
+  PATH="$want" SHELL=/bin/sh SS_PLUGIN_ROOT="$root" cron_sched install P j scribe 2h /r
+  line=$(cat "$(CT)")
+  cmd=$(printf '%s\n' "$line" | sed -E 's/^([^ ]+ ){5}//')
+  cmd=${cmd%% # cc-session-scribe*}
+  cmd=$(printf '%s' "$cmd" | sed 's/\\%/%/g')
+  assert_eq "$want" "$(env -u SS_PATH /bin/sh -c "$cmd")"
+}
+
+test_cron_entry_ss_path_percent_survives() {
+  local root="$HOME/plug" line cmd want="$PATH:/a%b"
+  mk_env_stub "$root"
+  PATH="$want" SHELL=/bin/sh SS_PLUGIN_ROOT="$root" cron_sched install P j scribe 2h /r
+  line=$(cat "$(CT)")
+  assert_contains "$line" 'a\%b'
+  cmd=$(printf '%s\n' "$line" | sed -E 's/^([^ ]+ ){5}//')
+  cmd=${cmd%% # cc-session-scribe*}
+  cmd=$(printf '%s' "$cmd" | sed 's/\\%/%/g')
+  assert_eq "$want" "$(/bin/sh -c "$cmd")"
+}
+
+test_launchd_plist_holds_path() {
+  local root="$HOME/plug" p inner want="$PATH:/opt/my bin:/x&y"
+  mk_env_stub "$root"
+  PATH="$want" SHELL=/bin/sh SS_PLUGIN_ROOT="$root" SS_SCHED_BACKEND=launchd sched install P j dream 6h /r
+  p="$HOME/Library/LaunchAgents/cc-session-scribe.P.j.dream.plist"
+  assert_contains "$(cat "$p")" '<key>EnvironmentVariables</key>'
+  assert_contains "$(cat "$p")" '<key>PATH</key>'
+  assert_contains "$(cat "$p")" ':/opt/my bin:/x&amp;y</string>'
+  inner=$(sed -n '/<string>-lc<\/string>/{n;s/^ *<string>\(.*\)<\/string>$/\1/p;}' "$p" \
+    | sed -e 's/&lt;/</g' -e 's/&gt;/>/g' -e 's/&amp;/\&/g')
+  assert_eq "$want" "$(env -u SS_PATH /bin/sh -c "$inner")"
+}
+
+test_install_logs_no_path_value() {
+  PATH="$PATH:/secret-dir-marker" SHELL=/bin/sh SS_SCHED_BACKEND=launchd sched install P j dream 6h /r
+  assert_not_contains "$(cat "$SS_LOG")" secret-dir-marker
+}

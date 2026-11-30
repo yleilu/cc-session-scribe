@@ -688,7 +688,18 @@ Each entry runs `send <project-root> <job> scribe|dream` in a login shell of the
 `<shell> -lc`. `<shell>` is the value of `$SHELL` when `schedule install` runs, else `/bin/sh`.
 A scheduler does not give an entry the environment of the shell of the user. The login shell reads
 the login profile, so the export of `ANTHROPIC_API_KEY` in that profile reaches the entry
-(distribution → *First run*). The framework writes the key to no file. The apply installs, updates
+(distribution → *First run*). The framework writes the key to no file.
+
+A login shell can lack the `PATH` directories that only an interactive profile adds, for example
+the Homebrew directory of `ant`. So `schedule install` records the `PATH` of its own process in
+each entry. The entry sets `SS_PATH` to that value before it runs `send`, and a launchd entry also
+holds it as the `PATH` of its `EnvironmentVariables`. At its start, `send` prepends `SS_PATH` to
+`PATH` when `SS_PATH` is set. This keeps the directories of `ant`, `jq`, `git` and `shasum` on
+`PATH` when a profile reorders it. A quote rule keeps a space, a quote or an `&` in the value safe.
+The framework logs no `PATH` value. Each apply installs the entries again, so it refreshes the
+recorded `PATH`.
+
+The apply installs, updates
 and removes the entries. The removal step of the hook removes the entries of a job that leaves the project.
 One framework scheduling command picks the scheduler of the platform: launchd on macOS, cron or a
 systemd timer on Linux. The scripts never call `launchctl` directly. A clock time of
