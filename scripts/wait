@@ -2,6 +2,9 @@
 # wait: the waiter. Serves docs/specs/dream.md -> Collect, Compaction, and
 # docs/specs/scribe.md -> The advance check, Resource lifecycle.
 #   wait <project-id> <project-root> <job> <sid> <scribe|dream> <fingerprint|-> <more 0|1>
+#        [--then-dream [--trigger on-demand] [--note <text>]]
+# --then-dream: the send was a flush (dream -> The flush). After the turn, the waiter starts the
+# dream send one time, also after a failed turn, at the bound or when the session is gone.
 # The sender forks it with stdin from /dev/null. It is bash plus ant, never a Claude process.
 # Exit: 0 after the collect, at the bound or on a skip. 2 a usage error.
 # The stream is the one ant call outside ss_ant: ss_ant would log the kill as an ant error.
@@ -10,12 +13,23 @@ SS_SELF_DIR="$(cd "$(dirname "$0")" && pwd)"
 . "$SS_SELF_DIR/lib.sh"
 
 usage() {
-  echo 'usage: wait <project-id> <project-root> <job> <sid> <scribe|dream> <fingerprint|-> <more 0|1>' >&2
+  echo 'usage: wait <project-id> <project-root> <job> <sid> <scribe|dream> <fingerprint|-> <more 0|1> [--then-dream [--trigger on-demand] [--note <text>]]' >&2
   exit 2
 }
 
-[ "$#" = 7 ] || usage
+[ "$#" -ge 7 ] || usage
 W_PID=$1 W_ROOT=$2 W_JOB=$3 W_SID=$4 W_PHASE=$5 W_FP=$6 W_MORE=$7
+shift 7
+W_THEN=0 W_DARGS=()
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --then-dream) W_THEN=1; shift ;;
+    --trigger) [ "${2:-}" = on-demand ] || usage; W_DARGS+=(--trigger on-demand); shift 2 ;;
+    --note) [ "$#" -ge 2 ] || usage; W_DARGS+=(--note "$2"); shift 2 ;;
+    *) usage ;;
+  esac
+done
+[ "$W_THEN" = 1 ] || [ "${#W_DARGS[@]}" = 0 ] || usage
 _ss_name_ok "$W_PID" && _ss_name_ok "$W_JOB" && _ss_name_ok "$W_SID" && _ss_plain "$W_ROOT" \
   && _ss_name_ok "$W_FP" || usage
 case "$W_PHASE" in scribe | dream) ;; *) usage ;; esac
@@ -38,8 +52,20 @@ _stop_stream() {
   W_STREAM=''
 }
 
+# _chain_dream <after>: start the dream send of a flush one time, with no wait for it. It takes
+# the sender lock itself. --after-flush stops a second flush, so the chain has no loop. Under
+# launchd, AbandonProcessGroup keeps the send alive after the waiter exits.
+_chain_dream() {
+  [ "$W_THEN" = 1 ] || return 0
+  W_THEN=0
+  ss_log "$W_PID" "$W_JOB" dream-chain "after=$1" "session=$W_SID"
+  "${SS_SEND_CMD:-$SS_PLUGIN_ROOT/scripts/send}" "$W_ROOT" "$W_JOB" dream --after-flush \
+    ${W_DARGS[@]+"${W_DARGS[@]}"} </dev/null >/dev/null 2>&1 &
+}
+
 cleanup() {
   _stop_stream
+  _chain_dream exit
   [ -z "$W_LOCK" ] || ss_lock_drop "$W_LOCK"
   [ -z "$W_TMP" ] || rm -rf "$W_TMP"
 }
@@ -109,6 +135,7 @@ while :; do
     status=$(ss_session_status "$json")
   elif grep -q not_found "$W_TMP/err"; then
     ss_log "$W_PID" "$W_JOB" wait-skip reason=session-gone "session=$W_SID"
+    _chain_dream session-gone
     exit 0
   else
     status=retrieve-failed
@@ -119,6 +146,7 @@ while :; do
   _done "$status" && break
   if [ $(($(date +%s) - start)) -ge "$SS_WAIT_BOUND_SECS" ]; then
     ss_log "$W_PID" "$W_JOB" wait-bound "status=$status" "session=$W_SID"
+    _chain_dream bound
     exit 0
   fi
   sleep "$SS_POLL_SECS"
@@ -159,8 +187,13 @@ if [ "$W_PHASE" = scribe ] && [ "$W_FP" != - ]; then
   fi
 fi
 
-# --- Step 7: the next batch. It is always a scribe batch. ---
-if [ "$W_MORE" = 1 ] && [ "$freed" -gt 0 ]; then
+# --- Step 7: the dream of a flush, else the next batch, which is always a scribe batch. ---
+# The dream send uploads the next batch itself.
+if [ "$W_THEN" = 1 ]; then
+  after=done
+  ! ss_last_turn_failed "$W_TMP/events" "$status" || after=failed
+  _chain_dream "$after"
+elif [ "$W_MORE" = 1 ] && [ "$freed" -gt 0 ]; then
   ss_log "$W_PID" "$W_JOB" next-batch "freed=$freed"
   "${SS_SEND_CMD:-$SS_PLUGIN_ROOT/scripts/send}" "$W_ROOT" "$W_JOB" scribe --continue \
     </dev/null >/dev/null 2>&1 &

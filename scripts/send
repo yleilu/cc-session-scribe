@@ -3,9 +3,10 @@
 # Resource lifecycle, A failed turn, docs/specs/dream.md -> The dream turn, Session lifecycle and
 # rotation, and docs/specs/overview.md -> Send and collect, Budgets and the ledger, Locks.
 #   send <project-root> <job> <scribe|dream> [--cc-session <id> --lines <n>]
-#        [--trigger on-demand] [--note <text>] [--continue]
+#        [--trigger on-demand] [--note <text>] [--continue] [--after-flush]
 # Exit: 0 sent or skipped (each skip writes "skip reason=<r>" to the log). 2 a usage error.
 # --continue sends the next scribe batch: no collect, and never a dream message.
+# --after-flush marks the dream send that a waiter starts after a flush: it never flushes again.
 set -uo pipefail
 SS_SELF_DIR="$(cd "$(dirname "$0")" && pwd)"
 . "$SS_SELF_DIR/lib.sh"
@@ -34,7 +35,7 @@ if [ -z "${ANTHROPIC_API_KEY:-}" ] && [ -z "${SS_LOGIN_ENV:-}" ]; then
 fi
 
 usage() {
-  echo 'usage: send <project-root> <job> <scribe|dream> [--cc-session <id> --lines <n>] [--trigger on-demand] [--note <text>] [--continue]' >&2
+  echo 'usage: send <project-root> <job> <scribe|dream> [--cc-session <id> --lines <n>] [--trigger on-demand] [--note <text>] [--continue] [--after-flush]' >&2
   exit 2
 }
 
@@ -42,7 +43,7 @@ usage() {
 S_ROOT=$1 S_JOB=$2 S_PHASE=$3
 shift 3
 case "$S_PHASE" in scribe | dream) ;; *) usage ;; esac
-S_CC='' S_LINES='' S_TRIGGER='' S_NOTE='' S_NOTE_SET=0 S_CONT=0
+S_CC='' S_LINES='' S_TRIGGER='' S_NOTE='' S_NOTE_SET=0 S_CONT=0 S_AFTER=0
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --cc-session) [ "$#" -ge 2 ] && _ss_name_ok "$2" || usage; S_CC=$2; shift 2 ;;
@@ -50,15 +51,17 @@ while [ "$#" -gt 0 ]; do
     --trigger) [ "${2:-}" = on-demand ] || usage; S_TRIGGER=on-demand; shift 2 ;;
     --note) [ "$#" -ge 2 ] || usage; S_NOTE=$(printf '%s' "$2" | tr '\r\n' '  '); S_NOTE_SET=1; shift 2 ;;
     --continue) S_CONT=1; shift ;;
+    --after-flush) S_AFTER=1; shift ;;
     *) usage ;;
   esac
 done
 { [ -z "$S_CC" ] && [ -z "$S_LINES" ]; } || { [ -n "$S_CC" ] && [ -n "$S_LINES" ]; } || usage
+[ "$S_AFTER" = 0 ] || { [ "$S_PHASE" = dream ] && [ "$S_CONT" = 0 ]; } || usage
 # A --continue send is the next scribe batch, whatever the phase argument.
 [ "$S_CONT" = 0 ] || S_PHASE=scribe
 
-PID=- S_LOCK='' S_TMP='' SID='' STATUS='' STORE='' VAULT='' FP=- MORE=0 N=0
-U_KIND=() U_ABS=() U_PATH=() U_OFF=() U_LEN=() U_HASH=() U_MOUNT=() U_FID=() U_COPY=() U_RID=() U_DEL=()
+PID=- S_LOCK='' S_TMP='' SID='' STATUS='' STORE='' VAULT='' FP=- MORE=0 N=0 FLUSH=0
+W_CHAIN=() U_KIND=() U_ABS=() U_PATH=() U_OFF=() U_LEN=() U_HASH=() U_MOUNT=() U_FID=() U_COPY=() U_RID=() U_DEL=()
 
 cleanup() {
   local f
@@ -107,45 +110,6 @@ BUDGET=$(ss_usd_to_cents "$BUDGET") || skip bad-session-budget
 SID=$(ss_jobs_get "$PID" "$S_JOB" | cut -f5)
 
 # --- Step 2: the housekeeping ---
-# _uploaded <manifest> <transcript>: the offset plus the size of the last part of the transcript.
-_uploaded() {
-  [ -f "$1" ] || { echo 0; return 0; }
-  SS_P="$2." awk -F'\t' '
-    BEGIN { p = ENVIRON["SS_P"]; u = 0 }
-    $1 == "up" && index($2, p) == 1 && substr($2, length(p) + 1) ~ /^(r[0-9]+\.)?part-[0-9]+$/ {
-      o = $2; sub(/.*\.part-/, "", o); u = o + $3 }
-    END { printf "%d\n", u }' "$1"
-}
-
-# _dispatch_cleanup: remove the dispatch file of each ended session (D8) whose transcript the
-# manifest covers up to its last complete line, and of each session with no transcript left.
-# Keep each other dispatch file.
-_dispatch_cleanup() {
-  local d="$SS_STATE_DIR/$PID/$S_JOB/dispatch" m f t end
-  [ -d "$d" ] || return 0
-  m=$(ss_manifest "$PID" "$S_JOB")
-  for f in "$d"/*; do
-    [ -f "$f" ] || continue
-    set -- "$HOME/.claude/projects"/*/"${f##*/}.jsonl"
-    if [ ! -f "$1" ]; then
-      # No transcript is left, so nothing is left to sync.
-      rm -f "$f"
-      ss_log "$PID" "$S_JOB" dispatch-removed "cc-session=${f##*/}" reason=no-transcript
-      continue
-    fi
-    for t in "$HOME/.claude/projects"/*/"${f##*/}.jsonl"; do
-      [ -f "$t" ] || continue
-      [ -n "$(find "$t" -mmin +$((SS_DISPATCH_IDLE_SECS / 60)) 2>/dev/null)" ] || break
-      end=$(ss_part_end "$t" 0 "$PID" "$S_JOB") || break
-      if [ "$(_uploaded "$m" "$t")" -ge "$end" ]; then
-        rm -f "$f"
-        ss_log "$PID" "$S_JOB" dispatch-removed "cc-session=${f##*/}"
-      fi
-      break
-    done
-  done
-}
-
 # _monthly_reset: the first send of the month raises the budget of a session at its budget to
 # the current cost plus session-budget-usd. The reset-month column records the month of the
 # check, so a ledger row that a waiter wrote after midnight never skips the reset (C11). It runs
@@ -165,7 +129,7 @@ _monthly_reset() {
   ss_jobs_set "$PID" "$S_JOB" "reset-month=$month" || ss_log "$PID" "$S_JOB" reset-month-write-failed
 }
 
-_dispatch_cleanup
+ss_dispatch_cleanup "$PID" "$S_JOB"
 _monthly_reset
 
 # --- Step 3: the collect of a schedule entry or a dream ---
@@ -268,6 +232,26 @@ while IFS= read -r line <&3; do
   U_DEL[N]=0
   N=$((N + 1))
 done 3< "$S_TMP/batch"
+
+# The flush (dream -> The flush): a dream send with content that no scribe message carried sends
+# it as a scribe send. The waiter then starts the dream send with --after-flush (no new flush).
+_flush_due() {
+  local c i=0
+  c=$(ss_cadence_parse "$(printf '%s' "$KEYS" | jq -r '."scribe-cadence" // "" | tostring')") || c=''
+  [ "$c" != off ] && [ "$N" -gt 0 ] || return 1
+  while [ "$i" -lt "$N" ]; do
+    [ "${U_KIND[$i]}" != transcript ] || return 0
+    i=$((i + 1))
+  done
+  ss_dispatch_unread_past "$PID" "$S_JOB"
+}
+if [ "$S_PHASE" = dream ] && [ "$S_AFTER" = 0 ] && _flush_due; then
+  # The trigger and the note go with the dream, not with the scribe message.
+  FLUSH=1 S_PHASE=scribe W_CHAIN=(--then-dream)
+  [ -z "$S_TRIGGER" ] || W_CHAIN+=(--trigger "$S_TRIGGER")
+  [ "$S_NOTE_SET" = 0 ] || W_CHAIN+=(--note "$S_NOTE")
+  S_TRIGGER='' S_NOTE_SET=0
+fi
 
 # With no item, a scribe send goes out only as the resend of a failed turn. A dream always goes
 # out (C7). With items that do not fit (MORE=1), the waiter forks the next send.
@@ -447,62 +431,12 @@ while [ "$i" -lt "$N" ]; do
 done
 if [ -z "$SID" ]; then _create; else _attach; fi
 
-# --- Step 10: the flush of a dream, then the message ---
-# _flush_due: exit 0 when a dream send must first send a scribe message (dream -> The dream
-# turn, The flush). The job has a scribe cadence, the batch has an item, and the batch holds a new
-# transcript part, or a dispatch file holds unread prompts past the uploaded end of its
-# transcript. The manifest has no line of this send yet, so the uploaded end is the end that an
-# earlier message carried.
-_flush_due() {
-  local c d f l b m t i=0
-  c=$(ss_cadence_parse "$(printf '%s' "$KEYS" | jq -r '."scribe-cadence" // "" | tostring')") || c=''
-  [ "$c" != off ] && [ "$N" -gt 0 ] || return 1
-  while [ "$i" -lt "$N" ]; do
-    [ "${U_KIND[$i]}" != transcript ] || return 0
-    i=$((i + 1))
-  done
-  d="$SS_STATE_DIR/$PID/$S_JOB/dispatch"
-  [ -d "$d" ] || return 1
-  for f in "$d"/*; do
-    [ -f "$f" ] || continue
-    read -r l b m < "$f" || continue
-    [[ ${b:-} =~ ^[0-9]+$ ]] && [[ ${m:-} =~ ^[0-9]+$ ]] && [ "$m" -gt 0 ] || continue
-    for t in "$HOME/.claude/projects"/*/"${f##*/}.jsonl"; do
-      [ -f "$t" ] || continue
-      [ "$b" -le "$(_uploaded "$(ss_manifest "$PID" "$S_JOB")" "$t")" ] || return 0
-      break
-    done
-  done
-  return 1
-}
-
-# _dispatch_reset: after a flush, each dispatch file of the job pair gets the line count and the
-# byte count of the uploaded end of its transcript, and unread 0. The hook counts each line after
-# that end again, so a line that the upload did not carry stays unread.
-_dispatch_reset() {
-  local d="$SS_STATE_DIR/$PID/$S_JOB/dispatch" m f t u n=0
-  m=$(ss_manifest "$PID" "$S_JOB")
-  for f in "$d"/*; do
-    [ -f "$f" ] || continue
-    for t in "$HOME/.claude/projects"/*/"${f##*/}.jsonl"; do
-      [ -f "$t" ] || continue
-      u=$(_uploaded "$m" "$t")
-      printf '%s %s 0\n' "$(head -c "$u" "$t" | wc -l | tr -d ' ')" "$u" | ss_atomic_write "$f" \
-        || ss_log "$PID" "$S_JOB" dispatch-write-failed "cc-session=${f##*/}"
-      n=$((n + 1))
-      break
-    done
-  done
-  ss_log "$PID" "$S_JOB" flush "cc-sessions=$n" "uploads=$N" "session=$SID"
-}
-
-# _message <phase>: the message text. A flush message has the phase scribe, no trigger line and
-# no note line, the same as a scribe send of the same content.
+# --- Step 10: the message ---
 _message() {
-  local j=0 hdays ph=$1
-  printf 'phase: %s\n' "$ph"
-  if [ "$ph" = dream ] && [ "$S_TRIGGER" = on-demand ]; then printf 'trigger: on-demand\n'; fi
-  if [ "$ph" = "$S_PHASE" ] && [ "$S_NOTE_SET" = 1 ]; then printf 'note: %s\n' "$S_NOTE"; fi
+  local j=0 hdays
+  printf 'phase: %s\n' "$S_PHASE"
+  if [ "$S_PHASE" = dream ] && [ "$S_TRIGGER" = on-demand ]; then printf 'trigger: on-demand\n'; fi
+  if [ "$S_NOTE_SET" = 1 ]; then printf 'note: %s\n' "$S_NOTE"; fi
   printf 'date: %s\ntime: %s\n' "$(ss_date)" "$(ss_hhmm)"
   printf 'utc-offset: %s\n' "$(ss_utc_offset)"
   # Only a job with history-days has the line. The key value is valid here: ss_sync_list checked it.
@@ -517,33 +451,19 @@ _message() {
     j=$((j + 1))
   done
   printf '\n'
-  if [ "$ph" = dream ]; then echo 'Run the dream of this job.'
+  if [ "$S_PHASE" = dream ]; then echo 'Run the dream of this job.'
   elif [ "$N" -gt 0 ]; then echo 'New files are synced.'
   else echo 'No new files are synced.'; fi
   [ -z "$OLD_MOUNTS" ] || echo 'The last turn failed. The uploads of that turn are listed again.'
 
 }
-_event() { _message "$1" | jq -Rsc '{type: "user.message", content: [{type: "text", text: .}]}'; }
-
-# The two messages go back to back. The session queues the dream message and starts it only
-# after the scribe turn ends, and the waiter waits until each user.message is processed.
-FLUSH=0
-if [ "$S_PHASE" = dream ] && _flush_due; then
-  # A failed scribe message sends no dream on top of the unsent content: the dream would not see
-  # it. The send fails as a whole, so each dispatch line stays and the next trigger tries again.
-  if ! ev=$(_event scribe) || ! ss_ant beta:sessions:events send --session-id "$SID" --event "$ev" --format json >/dev/null; then
-    ss_log "$PID" "$S_JOB" dream-skipped reason=flush-failed "session=$SID"
-    _fail flush-message
-  fi
-  FLUSH=1
-fi
-if ! ev=$(_event "$S_PHASE") || ! ss_ant beta:sessions:events send --session-id "$SID" --event "$ev" --format json >/dev/null; then
-  [ "$FLUSH" = 1 ] || _fail message
-  # The scribe message went out and its turn copies the uploads. So the send keeps them and
-  # finishes as a scribe send. The next dream trigger sends the dream.
-  ss_log "$PID" "$S_JOB" send-failed step=dream-message "session=$SID"
-  S_PHASE=scribe
-fi
+# A failed flush message sends no dream on top of the unsent content: the dream would not see it.
+_msg_fail() {
+  [ "$FLUSH" = 0 ] || ss_log "$PID" "$S_JOB" dream-skipped reason=flush-failed "session=${SID:--}"
+  _fail message
+}
+ev=$(_message | jq -Rsc '{type: "user.message", content: [{type: "text", text: .}]}') || _msg_fail
+ss_ant beta:sessions:events send --session-id "$SID" --event "$ev" --format json >/dev/null || _msg_fail
 
 # --- Step 11: the manifest ---
 # A line that does not write after one retry becomes an orphan row, so that a rotation still
@@ -569,10 +489,12 @@ if [ -n "$S_CC" ]; then
   printf '%s\n' "$S_LINES" | ss_atomic_write "$SS_STATE_DIR/$PID/$S_JOB/dispatch/$S_CC" \
     || ss_log "$PID" "$S_JOB" dispatch-write-failed "cc-session=$S_CC"
 fi
-[ "$FLUSH" = 0 ] || _dispatch_reset
+[ "$FLUSH" = 0 ] || ss_log "$PID" "$S_JOB" flush "cc-sessions=$(ss_dispatch_reset "$PID" "$S_JOB")" \
+  "uploads=$N" "session=$SID"
 
 # --- Step 13: the waiter ---
 ss_log "$PID" "$S_JOB" sent "phase=$S_PHASE" "uploads=$N" "session=$SID" "more=$MORE"
 "${SS_WAIT_CMD:-$SS_PLUGIN_ROOT/scripts/wait}" "$PID" "$ROOT" "$S_JOB" "$SID" "$S_PHASE" "$FP" "$MORE" \
+  ${W_CHAIN[@]+"${W_CHAIN[@]}"} \
   </dev/null >/dev/null 2>&1 &
 exit 0

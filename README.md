@@ -27,8 +27,8 @@ Each Claude Code turn, or a schedule entry
 
 On the dream schedule (or on demand)
   └─ schedule entry → sender → one dream message to the same job session
-       (first one scribe message, when the upload holds transcript lines
-       that no scribe message carried)
+       (first one scribe turn, when the upload holds transcript lines
+       that no scribe message carried; the dream follows that turn)
        The job reads its own notes and acts, as its prompts say.
        A waiter downloads the outputs and copies each one to the local
        path or git ref that the job declares.

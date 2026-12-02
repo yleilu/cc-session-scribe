@@ -125,7 +125,7 @@ The framework sends only two message kinds to the lead. Each message starts with
 - `branch:`, the checked-out branch of the project root. It is empty when HEAD is detached.
 - `uploads:`, the list of the mount paths of the uploads of the message, under `/mnt/session/uploads/`. After a failed turn, the next message lists the uploads of that turn again.
 
-A scribe message ends with the text that new files are synced, or that no new file is synced. A dream message ends with the text to run the dream of the job. Before a dream message, the framework can send one scribe message with the same uploads, when the uploads hold transcript lines that no scribe message carried. The dream message lists the same uploads again, so a second copy of an upload must change nothing. The lead routes by `phase`. The framework never names a cursor. Keep each cursor in the memory store, and give the instruction in the prompt.
+A scribe message ends with the text that new files are synced, or that no new file is synced. A dream message ends with the text to run the dream of the job. Before a dream message, the framework can send one scribe message in its own turn, when the uploads hold transcript lines that no scribe message carried. The dream message follows after that turn. The lead routes by `phase`. The framework never names a cursor. Keep each cursor in the memory store, and give the instruction in the prompt.
 
 ## The copy of the uploads into /workspace
 

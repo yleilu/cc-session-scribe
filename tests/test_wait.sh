@@ -259,19 +259,21 @@ test_no_compaction_field() {
   mk_job_files "$JD" 'compact-after-dream: true' 'compact-at: 50%'
   git -C "$HOME/r" add .claude
   git -C "$HOME/r" commit -q -m "compaction keys"
+  # the dream send has no unread content: a scribe send carried the transcript
+  "$REPO/scripts/send" "$HOME/r" j scribe
+  rm -f "$HOME/.stub/wait.log" "$STUB_ANT_LOG"
   "$REPO/scripts/send" "$HOME/r" j dream
   wait_for_path "$HOME/.stub/wait.log"
   args=$(cat "$HOME/.stub/wait.log")
   before=$(list_calls)
   # shellcheck disable=SC2086
   "$REPO/scripts/wait" $args
-  # Positive control: the flush message and the dream message went out, and the turn was collected.
-  assert_eq 2 "$(stub_ant_count beta:sessions:events.send)"
+  # Positive control: the dream turn went out and was collected.
+  assert_eq 1 "$(stub_ant_count beta:sessions:events.send)"
   assert_eq $((before + 1)) "$(list_calls)"
   assert_eq 0 "$(stub_ant_count beta:sessions:threads.archive)"
   assert_eq 0 "$(jq -r '.key, .argv[]' "$STUB_ANT_LOG" | grep -ci compact)"
   assert_not_contains "$(stub_ant_argv beta:sessions:events.send 1)" compact
-  assert_not_contains "$(stub_ant_argv beta:sessions:events.send 2)" compact
 }
 
 # stub_open_stream: a wrapper first on PATH keeps the event stream open, the same as the real
@@ -351,19 +353,139 @@ test_wait_lock_loop_sleeps() {
   assert_eq 1 "$(stub_ant_count beta:sessions.retrieve)"
 }
 
-# A flush send sends a scribe message, then a dream message. The idle after the scribe turn,
-# with the dream message not yet processed, is not the end: the waiter waits for both messages.
-test_wait_waits_for_dream_after_flush() {
+# --- The dream that follows a flush (dream -> The flush) ---
+
+# rec_send: the sends that the waiter forks go to record-send.
+rec_send() {
+  SS_SEND_CMD="$REPO/tests/stub/record-send"
+  export SS_SEND_CMD
+}
+# log_line <text>: the number of the first log line that holds the text, else 0.
+log_line() { grep -nF -- "$1" "$SS_LOG" | head -n 1 | cut -d: -f1 | grep . || echo 0; }
+
+# After the scribe turn is done and collected, the waiter starts the dream send one time. The
+# chained send has --after-flush, so it never flushes again.
+test_wait_then_dream_after_turn() {
+  setup_wait
+  rec_send
+  wait_r scribe - 0 --then-dream
+  wait_for_path "$HOME/.stub/send.log"
+  assert_eq "$HOME/r j dream --after-flush" "$(cat "$HOME/.stub/send.log")"
+  assert_eq empty "$(cat "$HOME/.stub/send.stdin")"
+  assert_eq 1 "$(list_calls)"
+  assert_contains "$(log_text)" 'dream-chain after=done'
+  # the order: the turn, then the collect, then the dream
+  [ "$(log_line 'turn status=idle')" -gt 0 ] || fail "no turn line"
+  [ "$(log_line 'turn status=idle')" -lt "$(log_line dream-chain)" ] || fail "the dream starts before the turn line"
+  assert_eq 0 "$(stub_ant_count beta:sessions:events.send)"
+}
+
+# With no marker, the waiter starts no dream. Positive twin: test_wait_then_dream_after_turn.
+test_wait_no_marker_no_dream() {
+  setup_wait
+  rec_send
+  wait_r scribe - 0
+  assert_no_file "$HOME/.stub/send.log"
+  assert_not_contains "$(log_text)" dream-chain
+}
+
+# An on-demand dream keeps its trigger and its note on the chained send.
+test_wait_then_dream_keeps_trigger_and_note() {
+  setup_wait
+  rec_send
+  wait_r scribe - 0 --then-dream --trigger on-demand --note 'a b'
+  wait_for_path "$HOME/.stub/send.log"
+  assert_eq "$HOME/r j dream --after-flush --trigger on-demand --note a b" "$(cat "$HOME/.stub/send.log")"
+}
+
+# A failed scribe turn still gets its dream, one time, with a log line.
+test_wait_then_dream_after_failed_turn() {
   setup_wait
   no_stream
-  printf '%s\n' \
-    '{"content":[{"text":"phase: scribe","type":"text"}],"id":"sevt_01TEST301","processed_at":"2026-11-28T21:30:00.100000Z","type":"user.message"}' \
-    '{"content":[{"text":"phase: dream","type":"text"}],"id":"sevt_01TEST302","processed_at":null,"type":"user.message"}' \
-    '{"id":"sevt_01TEST303","processed_at":"2026-11-28T21:30:00.200000Z","type":"session.status_running"}' \
-    '{"id":"sevt_01TEST304","processed_at":"2026-11-28T21:31:00.000000Z","stop_reason":{"type":"end_turn"},"type":"session.status_idle"}' |
-    stub_ant_reply beta:sessions:events.list -
-  wait_r dream - 0
-  assert_eq 2 "$(event_lists)"
-  assert_eq 1 "$(list_calls)"
-  assert_contains "$(log_text)" 'turn status=idle stop_reason=end_turn'
+  rec_send
+  stub_ant_default beta:sessions:events.list "$(fixture events-s6.jsonl)"
+  wait_r scribe - 0 --then-dream
+  wait_for_path "$HOME/.stub/send.log"
+  assert_eq 1 "$(wc -l < "$HOME/.stub/send.log" | tr -d ' ')"
+  assert_contains "$(log_text)" 'dream-chain after=failed'
+}
+
+# At the bound, the waiter collects nothing, but it still starts the dream one time.
+test_wait_then_dream_at_bound() {
+  setup_wait
+  no_stream
+  rec_send
+  SS_WAIT_BOUND_SECS=1
+  stub_ant_default beta:sessions.retrieve "$(fixture session-running.json)"
+  stub_ant_default beta:sessions:events.list "$(fixture events-unprocessed.jsonl)"
+  wait_r scribe - 0 --then-dream
+  wait_for_path "$HOME/.stub/send.log"
+  assert_eq "$HOME/r j dream --after-flush" "$(cat "$HOME/.stub/send.log")"
+  assert_contains "$(log_text)" 'wait-bound status=running'
+  assert_contains "$(log_text)" 'dream-chain after=bound'
+  assert_eq 0 "$(list_calls)"
+}
+
+# A session that is gone still gets its dream. The dream send then rotates.
+test_wait_then_dream_when_session_gone() {
+  setup_wait
+  no_stream
+  rec_send
+  # the real ant writes the error to stderr: a wrapper first on PATH does the same
+  mkdir -p "$HOME/.stub/bin"
+  cat > "$HOME/.stub/bin/ant" <<'EOS'
+#!/usr/bin/env bash
+case " $* " in *" beta:sessions retrieve "*)
+  echo 'Error: 404 {"type":"error","error":{"type":"not_found_error"}}' >&2
+  exit 1 ;;
+esac
+exec "$REPO/tests/stub/ant" "$@"
+EOS
+  chmod +x "$HOME/.stub/bin/ant"
+  PATH="$HOME/.stub/bin:$PATH"
+  export PATH
+  wait_r scribe - 0 --then-dream
+  wait_for_path "$HOME/.stub/send.log"
+  assert_contains "$(log_text)" 'reason=session-gone'
+  assert_contains "$(log_text)" 'dream-chain after=session-gone'
+}
+
+# With more batches, the dream send takes the place of the next scribe batch: the dream send
+# uploads the next batch itself. So only one send follows.
+test_wait_then_dream_replaces_next_batch() {
+  setup_wait
+  attach_one
+  rec_send
+  wait_r scribe - 1 --then-dream
+  wait_for_path "$HOME/.stub/send.log"
+  assert_eq "$HOME/r j dream --after-flush" "$(cat "$HOME/.stub/send.log")"
+  assert_not_contains "$(log_text)" next-batch
+}
+
+# The waiter does not wait for the chained send. The send outlives the waiter, as under launchd
+# with AbandonProcessGroup.
+test_wait_chained_send_outlives_waiter() {
+  setup_wait
+  cat > "$HOME/slow-send" <<'EOS'
+#!/usr/bin/env bash
+: > "$HOME/send.started"
+until [ -f "$HOME/send.release" ]; do sleep 0.05; done
+: > "$HOME/send.done"
+EOS
+  chmod +x "$HOME/slow-send"
+  SS_SEND_CMD="$HOME/slow-send"
+  export SS_SEND_CMD
+  wait_r scribe - 0 --then-dream
+  wait_for_path "$HOME/send.started"
+  assert_no_file "$HOME/send.done"
+  : > "$HOME/send.release"
+  wait_for_path "$HOME/send.done"
+}
+
+# A bad extra argument is a usage error.
+test_wait_rejects_bad_extra_argument() {
+  local rc=0
+  setup_wait
+  wait_r scribe - 0 --then-dreams 2>/dev/null || rc=$?
+  assert_eq 2 "$rc"
 }

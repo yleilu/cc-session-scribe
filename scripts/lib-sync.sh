@@ -375,3 +375,84 @@ ss_batch() {
   _ss_batch_sort < "$1" | awk -v n="$free" 'NR <= n'
   [ "$total" -le "$free" ] || return 3
 }
+
+# --- The dispatch files (scribe -> The `dispatch` files, dream -> The flush) ---
+# The caller holds the sender lock of the job pair.
+
+# ss_uploaded_end <manifest> <transcript>: the offset plus the size of the last part of the
+# transcript in the manifest, or 0.
+ss_uploaded_end() {
+  [ -f "$1" ] || { echo 0; return 0; }
+  SS_P="$2." awk -F'\t' '
+    BEGIN { p = ENVIRON["SS_P"]; u = 0 }
+    $1 == "up" && index($2, p) == 1 && substr($2, length(p) + 1) ~ /^(r[0-9]+\.)?part-[0-9]+$/ {
+      o = $2; sub(/.*\.part-/, "", o); u = o + $3 }
+    END { printf "%d\n", u }' "$1"
+}
+
+# _ss_dispatch_transcript <dispatch-file>: the first transcript of the Claude Code session of the
+# file, under ~/.claude/projects/. Exit 1 when none exists.
+_ss_dispatch_transcript() {
+  local t
+  for t in "$HOME/.claude/projects"/*/"${1##*/}.jsonl"; do
+    [ -f "$t" ] && { printf '%s\n' "$t"; return 0; }
+  done
+  return 1
+}
+
+# ss_dispatch_cleanup <project-id> <job>: remove the dispatch file of each ended session (D8)
+# whose transcript the manifest covers up to its last complete line, and of each session with no
+# transcript left. Keep each other dispatch file.
+ss_dispatch_cleanup() {
+  local d="$SS_STATE_DIR/$1/$2/dispatch" m f t end
+  [ -d "$d" ] || return 0
+  m=$(ss_manifest "$1" "$2")
+  for f in "$d"/*; do
+    [ -f "$f" ] || continue
+    if ! t=$(_ss_dispatch_transcript "$f"); then
+      # No transcript is left, so nothing is left to sync.
+      rm -f "$f"
+      ss_log "$1" "$2" dispatch-removed "cc-session=${f##*/}" reason=no-transcript
+      continue
+    fi
+    [ -n "$(find "$t" -mmin +$((SS_DISPATCH_IDLE_SECS / 60)) 2>/dev/null)" ] || continue
+    end=$(ss_part_end "$t" 0 "$1" "$2") || continue
+    if [ "$(ss_uploaded_end "$m" "$t")" -ge "$end" ]; then
+      rm -f "$f"
+      ss_log "$1" "$2" dispatch-removed "cc-session=${f##*/}"
+    fi
+  done
+}
+
+# ss_dispatch_unread_past <project-id> <job>: exit 0 when a dispatch file of the job pair holds
+# unread messages in lines past the uploaded end of its transcript: lines that no upload carried.
+ss_dispatch_unread_past() {
+  local d="$SS_STATE_DIR/$1/$2/dispatch" m f t l b u
+  [ -d "$d" ] || return 1
+  m=$(ss_manifest "$1" "$2")
+  for f in "$d"/*; do
+    [ -f "$f" ] || continue
+    read -r l b u < "$f" || continue
+    [[ ${b:-} =~ ^[0-9]+$ ]] && [[ ${u:-} =~ ^[0-9]+$ ]] && [ "$u" -gt 0 ] || continue
+    t=$(_ss_dispatch_transcript "$f") || continue
+    [ "$b" -le "$(ss_uploaded_end "$m" "$t")" ] || return 0
+  done
+  return 1
+}
+
+# ss_dispatch_reset <project-id> <job>: each dispatch file of the job pair gets the line count and
+# the byte count of the uploaded end of its transcript, and unread 0. The hook counts each line
+# after that end again, so a line that no upload carried stays unread. Prints the file count.
+ss_dispatch_reset() {
+  local d="$SS_STATE_DIR/$1/$2/dispatch" m f t u n=0
+  m=$(ss_manifest "$1" "$2")
+  for f in "$d"/*; do
+    [ -f "$f" ] || continue
+    t=$(_ss_dispatch_transcript "$f") || continue
+    u=$(ss_uploaded_end "$m" "$t")
+    printf '%s %s 0\n' "$(head -c "$u" "$t" | wc -l | tr -d ' ')" "$u" | ss_atomic_write "$f" \
+      || ss_log "$1" "$2" dispatch-write-failed "cc-session=${f##*/}"
+    n=$((n + 1))
+  done
+  printf '%s\n' "$n"
+}

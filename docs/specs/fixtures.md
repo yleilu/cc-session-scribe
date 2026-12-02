@@ -234,8 +234,9 @@ advances its cursor → the waiter collects at `session.status_idle`, finds no o
 the two uploads.
 
 **Dream trace.** The 02:00 schedule entry runs the sender → the sender collects the earlier
-results, uploads the changes, sends one scribe message when the upload holds new transcript lines
-(dream → *The flush*) and then one dream message → the lead reads `pending/` → with no
+results, uploads the changes and sends one dream message. When the upload holds new transcript
+lines, it first sends them as one scribe message, and the waiter of that turn starts the dream send
+(dream → *The flush*) → the lead reads `pending/` → with no
 pending note, the lead ends the turn → otherwise the dream helper merges the notes and writes
 `journal/<date>.md` in the store, and `journal--<date>.md` and `journal--.gitignore` in the outputs
 → the waiter collects and copies each `journal--<date>.md` to `<project-root>/daily-journal/<date>.md`,
