@@ -87,7 +87,7 @@ The framework owns the four arrows:
 |---|---|---|
 | **Trigger** | The `Stop` hook for a count cadence, a schedule entry for a time cadence | A schedule entry for the dream schedule |
 | **Gate** | The apply gate, the cadence, the budget checks, and "no new input sends nothing" | The apply gate and the budget checks. The job decides whether a dream has work |
-| **Dispatch** | The sender uploads the changed inputs and sends one message to the job session | The same sender sends one dream message |
+| **Dispatch** | The sender uploads the changed inputs and sends one message to the job session | The same sender sends one dream message. Before it, the sender sends the content that no scribe message carried as one scribe message |
 | **Persist** | The waiter collects: it records the cost, downloads the outputs and copies each one to the place that the job declares | The same waiter |
 
 The framework also grants the **scope** of a job: the cloud sandbox of the job pair, the inputs

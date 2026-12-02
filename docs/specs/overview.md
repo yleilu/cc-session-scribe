@@ -458,7 +458,9 @@ entry, and the plugin command. In short, the sender:
 5. uploads only the changed inputs, and attaches them in batches that stay under the limit of 500
    file resources. The waiter releases each upload after the collect of its turn
    ([[cc-session-scribe/docs/specs/scribe|scribe]] → *Resource lifecycle*).
-6. sends one `user.message` with a header that names the phase.
+6. sends one `user.message` with a header that names the phase. A dream send first sends one scribe
+   `user.message` when its upload holds content that no scribe message carried
+   ([[cc-session-scribe/docs/specs/dream|dream]] → *The flush*).
 7. forks one waiter, with the session ID of the send as an argument, and exits.
 
 On a failed check, the sender writes the reason to the log and exits. The scribe flow, the sync and

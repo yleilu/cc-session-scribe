@@ -265,12 +265,13 @@ test_no_compaction_field() {
   before=$(list_calls)
   # shellcheck disable=SC2086
   "$REPO/scripts/wait" $args
-  # Positive control: the dream turn went out and was collected.
-  assert_eq 1 "$(stub_ant_count beta:sessions:events.send)"
+  # Positive control: the flush message and the dream message went out, and the turn was collected.
+  assert_eq 2 "$(stub_ant_count beta:sessions:events.send)"
   assert_eq $((before + 1)) "$(list_calls)"
   assert_eq 0 "$(stub_ant_count beta:sessions:threads.archive)"
   assert_eq 0 "$(jq -r '.key, .argv[]' "$STUB_ANT_LOG" | grep -ci compact)"
   assert_not_contains "$(stub_ant_argv beta:sessions:events.send 1)" compact
+  assert_not_contains "$(stub_ant_argv beta:sessions:events.send 2)" compact
 }
 
 # stub_open_stream: a wrapper first on PATH keeps the event stream open, the same as the real
@@ -348,4 +349,21 @@ test_wait_lock_loop_sleeps() {
   wait "$p" 2>/dev/null || true
   [ "$(grep -c '^0.2$' "$HOME/.stub/sleep.log")" -ge 2 ] || fail "the lock loop did not sleep"
   assert_eq 1 "$(stub_ant_count beta:sessions.retrieve)"
+}
+
+# A flush send sends a scribe message, then a dream message. The idle after the scribe turn,
+# with the dream message not yet processed, is not the end: the waiter waits for both messages.
+test_wait_waits_for_dream_after_flush() {
+  setup_wait
+  no_stream
+  printf '%s\n' \
+    '{"content":[{"text":"phase: scribe","type":"text"}],"id":"sevt_01TEST301","processed_at":"2026-11-28T21:30:00.100000Z","type":"user.message"}' \
+    '{"content":[{"text":"phase: dream","type":"text"}],"id":"sevt_01TEST302","processed_at":null,"type":"user.message"}' \
+    '{"id":"sevt_01TEST303","processed_at":"2026-11-28T21:30:00.200000Z","type":"session.status_running"}' \
+    '{"id":"sevt_01TEST304","processed_at":"2026-11-28T21:31:00.000000Z","stop_reason":{"type":"end_turn"},"type":"session.status_idle"}' |
+    stub_ant_reply beta:sessions:events.list -
+  wait_r dream - 0
+  assert_eq 2 "$(event_lists)"
+  assert_eq 1 "$(list_calls)"
+  assert_contains "$(log_text)" 'turn status=idle stop_reason=end_turn'
 }

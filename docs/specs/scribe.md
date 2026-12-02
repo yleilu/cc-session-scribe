@@ -147,6 +147,11 @@ The rules of the file:
   message up to that line is unread. The hook reads the old lines past that line count with
   `tail`, and gets their byte count from the size of the file. Then it writes the three integers.
   An older `dispatch` file with one integer reads the same way.
+- A dream send that first sends the unread content as a scribe message (dream → *The flush*)
+  resets each `dispatch` file of the job pair after it sent the messages. The new line is the line
+  count and the byte count of the uploaded end of the transcript in the manifest, and the unread
+  count 0. So a hook after the dream does not count the sent messages again. It counts each line
+  after the uploaded end again, so a line that no upload carried stays unread.
 - A sender that skips the job, exits at a held lock or sends no message keeps the old line. So a
   skipped trigger loses no unread message.
 - The hook and the sender each write the file with an atomic rename. Before its rename, the hook

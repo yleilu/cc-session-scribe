@@ -21,7 +21,8 @@ related:
 ### Purpose
 
 This spec defines the mechanism of the dream phase. On the schedule of each job pair, or on a
-request of the user, the framework sends one dream message to the job session in the cloud. The
+request of the user, the framework sends one dream message to the job session in the cloud. Before
+it, the framework sends the content that no scribe message carried as one scribe message. The
 lead of the job decides whether the dream has work. This spec also defines the parts that both
 phases share: the collect, the write-back, the session lifecycle with its rotation, and the
 compaction. The sender and the sync in are in the scribe spec.
@@ -44,6 +45,7 @@ compaction. The sender and the sync in are in the scribe spec.
 22. *(proposed)* Each job pair must have one always-on job session, which its scribe messages and its dream messages share.
 23. *(proposed)* The framework must never start a new thread from a summary. It must only trigger the native compaction of a thread, as `compact-after-dream` and `compact-at` declare.
 24. The framework must catch each write-back error, for each method. On an error, it must undo its partial action, write nothing partial, write the error to the log and report it to the user. It must leave the result not written back, so that the next collect tries again. It must never guess a target and never invent a ref name.
+25. *(proposed)* A dream must see each message that the job pair observed before the dream trigger.
 
 ## Design
 
@@ -66,7 +68,7 @@ Two more terms:
 
 ### The dream turn
 
-Serves intents 3, 4 and 7.
+Serves intents 3, 4, 7 and 25.
 
 The trigger is the schedule entry of `dream-schedule`, or the on-demand command (see *On-demand
 dream*). The schedule entries are in [[cc-session-scribe/docs/specs/overview|overview]] → *Schedule entries*.
@@ -76,7 +78,12 @@ dream*). The schedule entries are in [[cc-session-scribe/docs/specs/overview|ove
 2. The sender collects the earlier results of the job pair (see *Collect*).
 3. The sender runs the checks of step 2 of scribe → *The sender*.
 4. The sender uploads the changes (scribe → *Sync in*).
-5. The sender sends one dream `user.message`. The header holds the phase `dream`, the date, the
+5. The sender sends the unread content to the scribe first (see *The flush*). When the job has a
+   scribe cadence that is not `off`, and the upload holds new content that no scribe message
+   carried, the sender sends one scribe `user.message` before the dream message. That message has
+   the header and the `uploads:` list that a scribe send of the same content sends (scribe → *The
+   sender*). With no such content, the sender sends no scribe message.
+6. The sender sends one dream `user.message`. The header holds the phase `dream`, the date, the
    time, the `branch:` line and the `uploads:` list, as the scribe header does (scribe → *The
    sender*). The header of an on-demand dream also holds the line `trigger: on-demand` and the
    optional `note:` line. A dream send always sends its message, also with no new upload. After a
@@ -84,14 +91,14 @@ dream*). The schedule entries are in [[cc-session-scribe/docs/specs/overview|ove
    `attached`, the same as a scribe resend (scribe → *A failed turn*). The lead copies each listed
    upload in each turn, also in a dream turn. So the release after a good dream turn frees no
    upload that no turn copied.
-6. The sender forks a waiter, with the session ID of the send as an argument.
-7. The lead checks whether the pending notes in the memory store are empty, as its prompt says.
+7. The sender forks a waiter, with the session ID of the send as an argument.
+8. The lead checks whether the pending notes in the memory store are empty, as its prompt says.
    What the lead of each template does with empty notes is in
    [[cc-session-scribe/docs/specs/fixtures|fixtures]].
-8. Otherwise the lead runs the dream chain of its prompt. The dream helper processes each pending
+9. Otherwise the lead runs the dream chain of its prompt. The dream helper processes each pending
    note, then removes or marks it in the store. It writes each result that must land locally in
    `/mnt/session/outputs/` (see *Write-back*).
-9. The waiter collects and runs the write-back.
+10. The waiter collects and runs the write-back.
 
 The framework keeps no due-ness state: no units ledger, no watermark and no time of the last dream.
 A job that needs the time of its last dream keeps it in its own memory store state. The pending
@@ -104,6 +111,48 @@ intent 9.
 
 A global job is a job of the `~/.claude` project. All projects share its cloud pieces, its schedule
 entries and its job session. Its results and its state belong to the `~/.claude` project.
+
+#### The flush
+
+Serves intents 12 and 25.
+
+A dream sees only the notes that a scribe turn wrote. A count-form cadence counts the unread
+messages of each Claude Code session separately. So work that is spread across sessions, each
+below the count, gets no scribe send before the dream. The flush of step 5 closes this gap.
+
+The unread content is one of these:
+
+- A new transcript part in the upload of the dream send. No scribe message carried these lines.
+  This applies to each cadence form. A time-form cadence counts no message, so for that form the
+  new transcript lines are the only unread content.
+- A `dispatch` file with an unread count above 0, when its `<bytes>` value is past the uploaded end
+  of its transcript in the manifest. The count of a count-form or union-form cadence then holds
+  messages that no upload carried. An unread count of lines that an earlier send uploaded is no
+  unread content, because a scribe message carried those lines.
+
+The flush applies only when the upload of the dream send holds at least one item. A job with
+`scribe-cadence: off` gets no flush.
+
+The rules of the flush:
+
+- The scribe message and the dream message go to the job session in the same send, under the one
+  sender lock, one directly after the other. The session queues the dream message and starts it
+  after the scribe turn ends (scribe → *The sender*). The sender does not wait for the scribe turn.
+- The dream message keeps its own `uploads:` list, with the same uploads. The lead copies each
+  listed upload in each turn, so a second copy changes nothing.
+- The waiter waits until each `user.message` of the send is processed (see *Collect*, step 3). So
+  it collects after the dream turn, not after the scribe turn. It gets the phase `dream`, and it
+  runs no advance check.
+- After the send, the sender resets each `dispatch` file of the job pair (scribe → *The `dispatch`
+  files*).
+- When the scribe message fails, the sender sends no dream message. A dream on unsent content would
+  not see it. The send fails as a whole: the sender writes `dream-skipped reason=flush-failed` to
+  the log, deletes the uploads of the send and keeps each `dispatch` line. The next dream trigger
+  sends again.
+- When the scribe message goes out and the dream message fails, the send keeps its uploads,
+  because the scribe turn copies them. The sender writes `send-failed step=dream-message` to the
+  log, resets the `dispatch` files and forks the waiter with the phase `scribe`. The next dream
+  trigger sends the dream.
 
 ### On-demand dream
 
@@ -440,6 +489,7 @@ host that runs the schedule entry. The `dream-schedule` grammar is in [[cc-sessi
 
 - [ ] A `Stop` hook in project P sends to the session in `~/.cc-session-scribe/<claude-id>/jobs` for a global job. `~/.cc-session-scribe/<P-id>/jobs` holds no row for that job — intent 3.
 - [ ] Run one scheduled dream send with no new or changed file. The event list holds one new dream `user.message`, and `~/.cc-session-scribe/` holds no file with the time of the last dream — intent 4.
+- [ ] Write a `dispatch` file with 10 unread messages for each of two Claude Code sessions of one count-form job with the count 20, and run one scheduled dream send. The event list holds one scribe `user.message` with the new transcript parts, then one dream `user.message`. Each `dispatch` file holds the unread count 0 — intent 25.
 - [ ] Interrupt a dream turn. The memory list still holds the pending notes, and the next dream trigger processes them — intent 7.
 - [ ] Set `monthly-budget-usd` of job A below its ledger total, and run one dream trigger for each job. Job A gets no new `user.message`, and job B gets one — intent 8.
 - [ ] Two dreams of the daily-journal template over the same pending notes give the same journal file — intent 9.

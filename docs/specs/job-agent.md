@@ -116,7 +116,9 @@ The framework knows only two entry points. Each is one message kind that the fra
 the lead of a job:
 
 - **A scribe message**, when the `scribe-cadence` of the job is due
-  ([[cc-session-scribe/docs/specs/scribe|scribe]]).
+  ([[cc-session-scribe/docs/specs/scribe|scribe]]), and directly before a dream message when the
+  upload of the dream send holds content that no scribe message carried
+  ([[cc-session-scribe/docs/specs/dream|dream]] → *The flush*).
 - **A dream message**, on the `dream-schedule` of the job
   ([[cc-session-scribe/docs/specs/dream|dream]]).
 

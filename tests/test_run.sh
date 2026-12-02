@@ -72,10 +72,11 @@ test_run_cap_reached_no_message() {
   run_r j dream
   assert_eq 0 "$(stub_ant_count beta:sessions:events.send)"
   assert_contains "$(cat "$SS_LOG")" 'reason=monthly-cap'
-  # positive: with no cap row, the same command sends the message
+  # positive: with no cap row, the same command sends the message. The new transcript goes first
+  # as a scribe message (dream -> The flush).
   rm -f "$SS_CONFIG"
   run_r j dream
-  assert_eq 1 "$(stub_ant_count beta:sessions:events.send)"
+  assert_eq 2 "$(stub_ant_count beta:sessions:events.send)"
 }
 
 test_run_rejects_bad_job_word() {

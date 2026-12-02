@@ -145,7 +145,12 @@ test_send_dream_on_demand_note() {
   setup_send
   send_r dream --trigger on-demand --note "test
 note"
+  # message 1 is the flush message of the new transcript: no trigger line and no note line
   t=$(msg_text 1)
+  assert_contains "$t" 'phase: scribe'
+  assert_not_contains "$t" 'trigger:'
+  assert_not_contains "$t" 'note:'
+  t=$(msg_text 2)
   assert_contains "$t" 'phase: dream'
   assert_contains "$t" 'trigger: on-demand'
   assert_contains "$t" 'note: test note'
@@ -230,13 +235,13 @@ test_send_total_cap_skips() {
   local ups
   setup_send
   printf 'monthly-cap-usd: 1\n' > "$SS_CONFIG"
-  # positive: under the cap, a dream goes out
+  # positive: under the cap, a dream goes out, after the flush message of the new transcript
   send_r dream
-  assert_eq 1 "$(msg_count)"
+  assert_eq 2 "$(msg_count)"
   ups=$(stub_ant_count files.upload)
   ss_ledger_add "$(ss_month)" X y 200
   send_r dream
-  assert_eq 1 "$(msg_count)"
+  assert_eq 2 "$(msg_count)"
   assert_eq "$ups" "$(stub_ant_count files.upload)"
   assert_contains "$(log_text)" 'reason=monthly-cap'
 }
@@ -961,4 +966,153 @@ test_send_ss_path_survives_login_shell_reorder() {
   ANTHROPIC_API_KEY='' SS_PATH="$HOME/sspathbin" send_r scribe
   assert_eq 1 "$(shell_calls)"
   assert_file "$HOME/ant-wrap.ran"
+}
+
+# --- A dream send first scribes each unread message (dream-flush) ---
+
+# dline <cc-session> <lines> <unread>: write the dispatch line of the session, with the byte
+# count of the first <lines> lines of its transcript.
+dline() {
+  local b
+  b=$(head -n "$2" "$CCD/$1.jsonl" | wc -c | tr -d ' ')
+  printf '%s %s %s\n' "$2" "$b" "$3" | ss_atomic_write "$(dispatch_file "$PID" j "$1")"
+}
+# dfull <cc-session>: the dispatch line of a transcript that a send carried up to its end.
+dfull() {
+  printf '%s %s 0' "$(wc -l < "$CCD/$1.jsonl" | tr -d ' ')" "$(wc -c < "$CCD/$1.jsonl" | tr -d ' ')"
+}
+# uploads_of <n>: the uploads lines of message n.
+uploads_of() { msg_text "$1" | grep '^  - /mnt/session/uploads'; }
+
+# Two sessions, each below the count of the cadence: the dream send first sends a scribe message
+# with the new transcript parts, then the dream message. Both dispatch files show unread 0.
+test_send_dream_flushes_unread_of_two_sessions() {
+  local t
+  setup_send
+  mk_transcript "$CCD/s2.jsonl" 9
+  dline s1 10 4
+  dline s2 9 3
+  send_r dream
+  assert_eq 2 "$(msg_count)"
+  t=$(msg_text 1)
+  assert_contains "$t" 'phase: scribe'
+  assert_contains "$t" 'New files are synced.'
+  assert_not_contains "$t" 'Run the dream'
+  case "$t" in *"/transcript/"*"s1.jsonl.part-0"*) ;; *) fail "no s1 part in the scribe message: $t" ;; esac
+  case "$t" in *"/transcript/"*"s2.jsonl.part-0"*) ;; *) fail "no s2 part in the scribe message: $t" ;; esac
+  t=$(msg_text 2)
+  assert_contains "$t" 'phase: dream'
+  assert_contains "$t" 'Run the dream of this job.'
+  assert_eq "$(uploads_of 1)" "$(uploads_of 2)"
+  assert_eq "$(dfull s1)" "$(cat "$(dispatch_file "$PID" j s1)")"
+  assert_eq "$(dfull s2)" "$(cat "$(dispatch_file "$PID" j s2)")"
+  assert_contains "$(log_text)" 'flush cc-sessions=2'
+  case "$(wait_log)" in *" dream - 0") ;; *) fail "waiter argv: $(wait_log)" ;; esac
+}
+
+# No unread content: the dream send sends only the dream message. Positive twin:
+# test_send_dream_flushes_unread_of_two_sessions.
+test_send_dream_no_unread_sends_only_dream() {
+  setup_send
+  send_r scribe
+  dline s1 10 0
+  send_r dream
+  assert_eq 2 "$(msg_count)"
+  assert_contains "$(msg_text 2)" 'phase: dream'
+  assert_not_contains "$(log_text)" 'flush '
+  assert_eq "10 $(wc -c < "$CCD/s1.jsonl" | tr -d ' ') 0" "$(cat "$(dispatch_file "$PID" j s1)")"
+}
+
+# An unread count of prompts that an earlier send already uploaded is no unread content: a scribe
+# message carried those lines. Positive twin: test_send_dream_flushes_unread_of_two_sessions.
+test_send_dream_unread_of_uploaded_lines_no_flush() {
+  setup_send
+  send_r scribe
+  dline s1 10 4
+  send_r dream
+  assert_eq 2 "$(msg_count)"
+  assert_contains "$(msg_text 2)" 'phase: dream'
+  assert_not_contains "$(log_text)" 'flush '
+}
+
+# A time-form cadence: the hook counts no prompt, so the new transcript lines of the upload are
+# the unread content.
+test_send_dream_time_form_flushes_new_lines() {
+  setup_send
+  with_lead 'scribe-cadence: 30m'
+  printf '0 0 0\n' | ss_atomic_write "$(dispatch_file "$PID" j s1)"
+  send_r dream
+  assert_eq 2 "$(msg_count)"
+  assert_contains "$(msg_text 1)" 'phase: scribe'
+  assert_contains "$(msg_text 2)" 'phase: dream'
+  assert_eq "$(dfull s1)" "$(cat "$(dispatch_file "$PID" j s1)")"
+}
+
+# scribe-cadence off: the job wants no scribe message, so the dream send sends only the dream
+# message. Positive twin: test_send_dream_time_form_flushes_new_lines.
+test_send_dream_cadence_off_no_flush() {
+  setup_send
+  with_lead 'scribe-cadence: off'
+  send_r dream
+  assert_eq 1 "$(msg_count)"
+  assert_contains "$(msg_text 1)" 'phase: dream'
+  assert_not_contains "$(log_text)" 'flush '
+}
+
+# A hook after the dream does not count the flushed prompts again. Positive: the prompts after
+# the dream make the job due.
+test_send_dream_flush_then_hook_counts_only_new_prompts() {
+  setup_send
+  dline s1 10 4
+  send_r dream
+  assert_eq 2 "$(msg_count)"
+  SS_SEND_CMD="$REPO/tests/stub/record-send" SS_APPLY_CMD="$REPO/tests/stub/record-apply"
+  export SS_SEND_CMD SS_APPLY_CMD
+  mk_transcript "$HOME/extra" 4
+  cat "$HOME/extra" >> "$CCD/s1.jsonl"
+  stop_event "$HOME/r" s1 "$CCD/s1.jsonl" | "$REPO/scripts/hook.sh" > /dev/null
+  assert_no_file "$HOME/.stub/send.log"
+  assert_eq "14 $(wc -c < "$CCD/s1.jsonl" | tr -d ' ') 4" "$(cat "$(dispatch_file "$PID" j s1)")"
+  # positive: one more prompt reaches the count of 5
+  mk_transcript "$HOME/extra" 1
+  cat "$HOME/extra" >> "$CCD/s1.jsonl"
+  stop_event "$HOME/r" s1 "$CCD/s1.jsonl" | "$REPO/scripts/hook.sh" > /dev/null
+  wait_for_path "$HOME/.stub/send.log"
+  assert_contains "$(cat "$HOME/.stub/send.log")" 'scribe --cc-session s1 --lines 15'
+}
+
+# The scribe message fails: the send sends no dream message on top of the unsent content. It
+# removes the uploads, keeps each dispatch line and forks no waiter.
+test_send_dream_flush_failure_sends_no_dream() {
+  setup_send
+  ss_jobs_set "$PID" j session-id=sesn_01TEST1
+  dline s1 10 4
+  stub_ant_reply beta:sessions:events.send - 1 <<< '{}'
+  send_r dream
+  assert_eq 1 "$(msg_count)"
+  assert_contains "$(msg_text 1)" 'phase: scribe'
+  assert_contains "$(log_text)" 'dream-skipped reason=flush-failed'
+  assert_contains "$(log_text)" 'send-failed step=flush-message'
+  assert_eq "$(stub_ant_count beta:sessions:resources.add)" "$(stub_ant_count beta:sessions:resources.delete)"
+  assert_eq 0 "$(up_count)"
+  assert_eq "10 $(head -n 10 "$CCD/s1.jsonl" | wc -c | tr -d ' ') 4" "$(cat "$(dispatch_file "$PID" j s1)")"
+  assert_no_file "$HOME/.stub/wait.log"
+}
+
+# The scribe message goes out and the dream message fails: the uploads stay for the scribe turn,
+# the dispatch lines reset, and the waiter waits for the scribe turn. Positive twin of
+# test_send_dream_flush_failure_sends_no_dream.
+test_send_dream_message_failure_after_flush_keeps_scribe() {
+  setup_send
+  ss_jobs_set "$PID" j session-id=sesn_01TEST1
+  dline s1 10 4
+  stub_ant_reply beta:sessions:events.send - <<< '{}'
+  stub_ant_reply beta:sessions:events.send - 1 <<< '{}'
+  send_r dream
+  assert_eq 2 "$(msg_count)"
+  assert_contains "$(log_text)" 'send-failed step=dream-message'
+  assert_eq 0 "$(stub_ant_count beta:sessions:resources.delete)"
+  [ "$(up_count attached)" -ge 1 ] || fail "no attached upload"
+  assert_eq "$(dfull s1)" "$(cat "$(dispatch_file "$PID" j s1)")"
+  case "$(wait_log)" in *" scribe - 0") ;; *) fail "waiter argv: $(wait_log)" ;; esac
 }
