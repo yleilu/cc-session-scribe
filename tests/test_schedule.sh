@@ -294,6 +294,25 @@ test_cron_entry_ss_path_percent_survives() {
   assert_eq "$want" "$(/bin/sh -c "$cmd")"
 }
 
+test_launchd_plist_abandons_process_group() {
+  local p k spec
+  for k in dream scribe; do
+    spec=6h; [ "$k" = dream ] && spec=08:00
+    SS_SCHED_BACKEND=launchd sched install P j "$k" "$spec" /r
+    p="$HOME/Library/LaunchAgents/cc-session-scribe.P.j.$k.plist"
+    assert_contains "$(grep -A1 '<key>AbandonProcessGroup</key>' "$p")" '<true/>'
+  done
+}
+
+test_launchd_reinstall_adds_key_to_old_plist() {
+  local p="$HOME/Library/LaunchAgents/cc-session-scribe.P.j.dream.plist"
+  mkdir -p "$HOME/Library/LaunchAgents"
+  printf '<!-- cc-session-scribe-schedule: times 08:00 -->\n<plist><dict></dict></plist>\n' > "$p"
+  assert_not_contains "$(cat "$p")" AbandonProcessGroup
+  SS_SCHED_BACKEND=launchd sched install P j dream 08:00 /r
+  assert_contains "$(grep -A1 '<key>AbandonProcessGroup</key>' "$p")" '<true/>'
+}
+
 test_launchd_plist_holds_path() {
   local root="$HOME/plug" p inner want="$PATH:/opt/my bin:/x&y"
   mk_env_stub "$root"

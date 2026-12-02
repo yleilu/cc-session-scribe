@@ -217,6 +217,9 @@ launchd_install() { # pid job kind spec root
     printf '<!-- cc-session-scribe-schedule: %s -->\n' "$(_text "$4")"
     printf '<plist version="1.0">\n<dict>\n'
     printf '  <key>Label</key>\n  <string>%s</string>\n' "$(_xml "$label")"
+    # launchd kills the rest of the process group when the main process exits. The waiter that
+    # send starts in the background must outlive send.
+    printf '  <key>AbandonProcessGroup</key>\n  <true/>\n'
     printf '  <key>EnvironmentVariables</key>\n  <dict>\n    <key>PATH</key>\n    <string>%s</string>\n  </dict>\n' "$(_xml "$PATH")"
     printf '  <key>ProgramArguments</key>\n  <array>\n'
     printf '    <string>%s</string>\n    <string>-lc</string>\n    <string>%s</string>\n  </array>\n' "$(_xml "$sh")" "$(_xml "$inner")"

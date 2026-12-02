@@ -700,6 +700,11 @@ holds it as the `PATH` of its `EnvironmentVariables`. At its start, `send` prepe
 The framework logs no `PATH` value. Each apply installs the entries again, so it refreshes the
 recorded `PATH`.
 
+A launchd entry sets `AbandonProcessGroup` to true. Without the key, launchd kills each process of
+the process group of the entry when the main process exits, so the waiter that `send` starts in
+the background would die with `send`. Each apply installs the entries again, so it adds the key to
+an existing entry. A cron entry needs no such key, because cron does not kill the children of a job.
+
 The apply installs, updates
 and removes the entries. The removal step of the hook removes the entries of a job that leaves the project.
 One framework scheduling command picks the scheduler of the platform: launchd on macOS, cron or a
