@@ -55,6 +55,10 @@ claude plugin marketplace add <path-or-git-url>
 claude plugin install cc-session-scribe@<marketplace>
 ```
 
+A Homebrew cask install marks `ant` with quarantine, and a schedule entry (launchd) can then hang at
+launch. Run `xattr -d com.apple.quarantine "$(readlink -f "$(command -v ant)")"` once after each
+install or upgrade, or install with `HOMEBREW_CASK_OPTS=--no-quarantine`.
+
 Then enable the plugin at project scope. The result is an entry in `<repo>/.claude/settings.json`.
 The `Stop` hook then runs only in the sessions of that project.
 

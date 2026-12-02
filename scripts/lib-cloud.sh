@@ -5,11 +5,70 @@
 # bash 3.2: no associative arrays and no bash 4 array builtins.
 
 # --- The ant wrapper ---
-# _ss_ant_run <args...>: run ant, keep the stdin of the caller. Log a nonzero exit.
+# Limits (overview -> Send and collect). Provisional, not measured: a normal
+# call ends in seconds, so a call that runs 300 seconds is stuck. An upload and an apply move
+# more data, so they get the long limit.
+SS_ANT_TIMEOUT="${SS_ANT_TIMEOUT:-300}"
+SS_ANT_TIMEOUT_LONG="${SS_ANT_TIMEOUT_LONG:-1800}"
+# The wait between TERM and KILL. Provisional, not measured.
+SS_ANT_KILL_GRACE="${SS_ANT_KILL_GRACE:-5}"
+
+# _ss_ant_limit <args...>: the limit in seconds for the call. "files upload" and "apply" are long.
+_ss_ant_limit() {
+  case "${1:-} ${2:-}" in
+    "files upload" | "apply "*) printf '%s\n' "$SS_ANT_TIMEOUT_LONG" ;;
+    *) printf '%s\n' "$SS_ANT_TIMEOUT" ;;
+  esac
+}
+
+# _ss_ant_watch <ant-pid> <flag-file> <limit>: sleep, then stop the ant child. It writes the flag
+# first, so the caller knows that the limit ended the call. It signals the child only while the
+# child is a live child of the caller: a reaped PID that another process reuses is never hit.
+# A TERM to the watcher stops its sleep and ends it. The handler reads the job list, not a saved
+# PID, so a TERM that comes between the start of the sleep and its PID still stops the sleep.
+_ss_ant_watch() {
+  local cpid="$1" flag="$2" limit="$3" parent=''
+  trap 'kill $(jobs -p) 2>/dev/null; exit 0' TERM
+  sleep "$limit" &
+  wait || true
+  # The PPID of a plain sh child is this watcher, so its ps line gives the caller.
+  sh -c 'ps -o ppid= -p $PPID' > "$flag.parent"
+  read -r parent < "$flag.parent"
+  _ss_ant_live() {
+    [ "$(ps -o ppid= -p "$cpid" 2>/dev/null | tr -d ' ')" = "$parent" ] &&
+      case "$(ps -o stat= -p "$cpid" 2>/dev/null)" in Z* | '') return 1 ;; esac
+  }
+  _ss_ant_live || exit 0
+  echo 1 > "$flag"
+  kill -TERM "$cpid" 2>/dev/null
+  sleep "$SS_ANT_KILL_GRACE" &
+  wait || true
+  ! _ss_ant_live || kill -KILL "$cpid" 2>/dev/null
+  exit 0
+}
+
+# _ss_ant_run <args...>: run ant under a wall-clock limit, with the stdin of the caller. macOS has
+# no GNU time-limit command, so a watcher stops the call. Exit 124 and one ant-timeout line when the
+# limit ends the call. Any other nonzero exit logs ant-error. bash 3.2.
 _ss_ant_run() {
-  local rc=0
-  ant "$@" || rc=$?
-  [ "$rc" = 0 ] || ss_log - - ant-error "cmd=${1:-} ${2:-} rc=$rc"
+  local rc=0 limit cpid wpid flag
+  limit=$(_ss_ant_limit "$@")
+  flag=$(mktemp "${TMPDIR:-/tmp}/ss-ant-timeout.XXXXXX") || return 1
+  # <&0 keeps the stdin: a background command of a script otherwise gets /dev/null.
+  ant "$@" <&0 &
+  cpid=$!
+  _ss_ant_watch "$cpid" "$flag" "$limit" &
+  wpid=$!
+  wait "$cpid" || rc=$?
+  kill -TERM "$wpid" 2>/dev/null
+  wait "$wpid" 2>/dev/null || true
+  if [ -s "$flag" ]; then
+    rc=124
+    ss_log - - ant-timeout "cmd=${1:-} ${2:-} secs=$limit"
+  elif [ "$rc" != 0 ]; then
+    ss_log - - ant-error "cmd=${1:-} ${2:-} rc=$rc"
+  fi
+  rm -f "$flag" "$flag.parent"
   return "$rc"
 }
 

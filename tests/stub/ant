@@ -34,6 +34,16 @@ jq -nc --arg key "$key" --argjson argv "$argv_json" --rawfile stdin "$stdin_file
   '{key:$key, argv:$argv, stdin:$stdin}' >> "$STUB_ANT_LOG"
 rm -f "$stdin_file"
 
+# STUB_ANT_SLEEP=<secs>: hang after the log line, as a stuck launch does. exec makes the sleep
+# the stub process, so a TERM stops it. STUB_ANT_IGNORE_TERM=1 ignores TERM, so only KILL stops it.
+if [ -n "${STUB_ANT_SLEEP:-}" ]; then
+  if [ -n "${STUB_ANT_IGNORE_TERM:-}" ]; then
+    trap '' TERM
+    while :; do sleep 1; done
+  fi
+  exec sleep "$STUB_ANT_SLEEP"
+fi
+
 # ant apply 2.14.0 refuses a lock file with a key outside these forms (Task 24, on the VM).
 if [ "$key" = apply ]; then
   prev="" lock=""

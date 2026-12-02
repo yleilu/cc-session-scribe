@@ -481,6 +481,14 @@ The waiter is bash plus `ant`. It is never a `claude` process. It waits for the 
 collects. The collect, its wall-clock bound and the write-back are in
 [[cc-session-scribe/docs/specs/dream|dream]] → *Collect* and *Write-back*.
 
+Each `ant` call of the scripts runs through one wrapper that sets a wall-clock limit. The limit is
+`SS_ANT_TIMEOUT`, 300 seconds. The calls `files upload` and `apply` use `SS_ANT_TIMEOUT_LONG`, 1800
+seconds. When the limit ends, the wrapper sends TERM to `ant`. It sends KILL after 5 seconds if `ant`
+still runs. Then it returns the exit code 124 and writes the log line
+`ant-timeout cmd=<command> secs=<limit>`. A caller treats the code 124 like any other `ant` error.
+The limit stops a hung `ant` process from holding the sender lock. The event stream of the waiter has
+no limit of this kind, because the wall-clock bound of the waiter ends it.
+
 The platform queues the messages, reschedules a failed turn and reports completion. The framework
 has no outcome class, no watchdog and no retry rule.
 

@@ -33,6 +33,82 @@ test_ant_success_logs_nothing() {
   assert_no_file "$SS_LOG"
 }
 
+# A sleeping stub with a limit of 1 second. The unique limit value 7771 names the watcher sleep.
+_ant_hung() {
+  STUB_ANT_SLEEP=30 SS_ANT_TIMEOUT=1 ss_ant "$@" >/dev/null
+}
+
+# The watcher sleep of a limit L shows as "sleep L" in the process list.
+_watcher_count() {
+  ps -eo args | grep -c "[s]leep $1" || true
+}
+
+test_ant_timeout_returns_124_and_logs() {
+  load_lib
+  local rc=0
+  _ant_hung beta:sessions retrieve --session-id s || rc=$?
+  assert_eq 124 "$rc"
+  assert_contains "$(cat "$SS_LOG")" 'ant-timeout cmd=beta:sessions retrieve secs=1'
+  assert_not_contains "$(cat "$SS_LOG")" ant-error
+}
+
+test_ant_fast_call_keeps_stdout_and_code() {
+  load_lib
+  echo '{"id":"x"}' | stub_ant_reply beta:sessions.retrieve - 3
+  local out rc=0
+  out=$(SS_ANT_TIMEOUT=30 ss_ant beta:sessions retrieve) || rc=$?
+  assert_eq 3 "$rc"
+  assert_eq '{"id":"x"}' "$out"
+  assert_contains "$(cat "$SS_LOG")" 'ant-error cmd=beta:sessions retrieve rc=3'
+  assert_not_contains "$(cat "$SS_LOG")" ant-timeout
+}
+
+test_ant_body_stdin_survives_the_limit() {
+  load_lib
+  SS_ANT_TIMEOUT=30 ss_ant_body beta:agents create <<< 'body-text' >/dev/null
+  assert_eq body-text "$(stub_ant_stdin beta:agents.create 1)"
+}
+
+test_ant_watcher_is_gone_after_a_fast_call() {
+  load_lib
+  SS_ANT_TIMEOUT=7771 ss_ant beta:agents list >/dev/null
+  assert_eq 0 "$(_watcher_count 7771)"
+}
+
+test_ant_watcher_is_gone_after_a_timeout() {
+  load_lib
+  # After the TERM the watcher sleeps the grace time. The grace value 7773 names that sleep.
+  STUB_ANT_SLEEP=30 SS_ANT_TIMEOUT=1 SS_ANT_KILL_GRACE=7773 ss_ant beta:agents list >/dev/null || true
+  assert_eq 0 "$(_watcher_count 7773)"
+}
+
+test_ant_timeout_kills_a_process_that_ignores_term() {
+  load_lib
+  local rc=0
+  STUB_ANT_SLEEP=30 STUB_ANT_IGNORE_TERM=1 SS_ANT_TIMEOUT=1 SS_ANT_KILL_GRACE=1 \
+    ss_ant beta:agents list >/dev/null || rc=$?
+  assert_eq 124 "$rc"
+}
+
+test_ant_upload_and_apply_use_the_long_limit() {
+  load_lib
+  # A hung upload is still alive after the short limit. The long limit of 1 second ends it.
+  local rc=0
+  STUB_ANT_SLEEP=30 SS_ANT_TIMEOUT=60 SS_ANT_TIMEOUT_LONG=1 ss_ant files upload --file x >/dev/null || rc=$?
+  assert_eq 124 "$rc"
+  assert_contains "$(cat "$SS_LOG")" 'ant-timeout cmd=files upload secs=1'
+  rc=0
+  STUB_ANT_SLEEP=30 SS_ANT_TIMEOUT=60 SS_ANT_TIMEOUT_LONG=1 ss_ant apply --yes >/dev/null || rc=$?
+  assert_eq 124 "$rc"
+  assert_contains "$(cat "$SS_LOG")" 'ant-timeout cmd=apply --yes secs=1'
+}
+
+test_ant_default_limits() {
+  load_lib
+  assert_eq 300 "$SS_ANT_TIMEOUT"
+  assert_eq 1800 "$SS_ANT_TIMEOUT_LONG"
+}
+
 test_ant_list_adds_max_items() {
   load_lib
   ss_ant_list beta:agents list >/dev/null
