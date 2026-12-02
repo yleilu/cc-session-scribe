@@ -12,6 +12,8 @@ SS_ANT_TIMEOUT="${SS_ANT_TIMEOUT:-300}"
 SS_ANT_TIMEOUT_LONG="${SS_ANT_TIMEOUT_LONG:-1800}"
 # The wait between TERM and KILL. Provisional, not measured.
 SS_ANT_KILL_GRACE="${SS_ANT_KILL_GRACE:-5}"
+# The step of the watcher sleep, in seconds. A test sets a unique value to name the watcher.
+SS_ANT_TICK="${SS_ANT_TICK:-1}"
 
 # _ss_ant_limit <args...>: the limit in seconds for the call. "files upload", "files download" and "apply" are long.
 _ss_ant_limit() {
@@ -21,41 +23,50 @@ _ss_ant_limit() {
   esac
 }
 
-# _ss_ant_watch <ant-pid> <flag-file> <limit>: sleep, then stop the ant child. It writes the flag
-# first, so the caller knows that the limit ended the call. It signals the child only while the
-# child is a live child of the caller: a reaped PID that another process reuses is never hit.
-# A TERM to the watcher stops its sleep and ends it. The handler reads the job list, not a saved
-# PID, so a TERM that comes between the start of the sleep and its PID still stops the sleep.
+# _ss_ant_alive <pid>: true while the process runs. A zombie that nobody reaped counts as gone.
+_ss_ant_alive() {
+  case "$(ps -o stat= -p "$1" 2>/dev/null)" in Z* | '') return 1 ;; esac
+}
+
+# _ss_ant_watch <ant-pid> <flag-file> <limit>: wait the limit, then stop the ant child. It writes
+# the flag first, so the caller knows that the limit ended the call. It signals the child only while
+# the child is a live child of the caller: a reaped PID that another process reuses is never hit.
+# The watcher sleeps in steps of SS_ANT_TICK (1 second), with no trap and no wait on a signal, so
+# the TERM of the caller always ends it at once (bash 3.2 can defer a trap while wait starts).
 _ss_ant_watch() {
-  local cpid="$1" flag="$2" limit="$3" parent=''
-  trap 'kill $(jobs -p) 2>/dev/null; exit 0' TERM
-  sleep "$limit" &
-  wait || true
+  local cpid="$1" flag="$2" limit="$3" parent='' n=0
+  while [ "$n" -lt "$limit" ]; do sleep "$SS_ANT_TICK"; n=$((n + 1)); done
   # The PPID of a plain sh child is this watcher, so its ps line gives the caller.
   sh -c 'ps -o ppid= -p $PPID' > "$flag.parent"
   read -r parent < "$flag.parent"
-  _ss_ant_live() {
-    [ "$(ps -o ppid= -p "$cpid" 2>/dev/null | tr -d ' ')" = "$parent" ] &&
-      case "$(ps -o stat= -p "$cpid" 2>/dev/null)" in Z* | '') return 1 ;; esac
-  }
-  _ss_ant_live || exit 0
+  [ "$(ps -o ppid= -p "$cpid" 2>/dev/null | tr -d ' ')" = "$parent" ] && _ss_ant_alive "$cpid" || exit 0
   echo 1 > "$flag"
   kill -TERM "$cpid" 2>/dev/null
-  sleep "$SS_ANT_KILL_GRACE" &
-  wait || true
-  ! _ss_ant_live || kill -KILL "$cpid" 2>/dev/null
+  n=0
+  while [ "$n" -lt "$SS_ANT_KILL_GRACE" ] && _ss_ant_alive "$cpid"; do sleep "$SS_ANT_TICK"; n=$((n + 1)); done
+  ! _ss_ant_alive "$cpid" || kill -KILL "$cpid" 2>/dev/null
   exit 0
 }
 
-# _ss_ant_stop: the handler of INT, TERM and HUP while a call runs. A background job of a script
-# ignores INT, so a Ctrl-C reaches ant only through this handler. It stops ant and the watcher,
-# waits for ant, removes the files, restores the traps of the caller and exits with 128 plus the
-# signal number, as a shell does when a signal ends it.
+# _ss_ant_stop <signal-number>: the handler of INT, TERM and HUP while a call runs. A background job
+# of a script ignores INT, so a Ctrl-C reaches ant only through this handler. It stops the watcher,
+# sends TERM to ant, sends KILL after SS_ANT_KILL_GRACE seconds, reaps both, removes the files,
+# restores the traps of the caller and exits with 128 plus the signal number, as a shell does.
+# It waits only for its own two PIDs: the shell can hold other children, for example the event stream.
 _ss_ant_stop() {
-  local sig="$1"
-  [ -z "${_SS_ANT_CPID:-}" ] || kill -TERM "$_SS_ANT_CPID" 2>/dev/null
+  local sig="$1" n=0
   [ -z "${_SS_ANT_WPID:-}" ] || kill -TERM "$_SS_ANT_WPID" 2>/dev/null
-  wait 2>/dev/null
+  if [ -n "${_SS_ANT_CPID:-}" ]; then
+    kill -TERM "$_SS_ANT_CPID" 2>/dev/null
+    # A zombie answers kill -0, so the poll reads the process state.
+    while _ss_ant_alive "$_SS_ANT_CPID" && [ "$n" -lt $((SS_ANT_KILL_GRACE * 10)) ]; do
+      sleep 0.1
+      n=$((n + 1))
+    done
+    ! _ss_ant_alive "$_SS_ANT_CPID" || kill -KILL "$_SS_ANT_CPID" 2>/dev/null
+    wait "$_SS_ANT_CPID" 2>/dev/null
+  fi
+  [ -z "${_SS_ANT_WPID:-}" ] || wait "$_SS_ANT_WPID" 2>/dev/null
   rm -f "$_SS_ANT_FLAG" "$_SS_ANT_FLAG.parent" "$_SS_ANT_FLAG.traps"
   eval "$_SS_ANT_TRAPS"
   exit $((128 + sig))
@@ -79,7 +90,8 @@ _ss_ant_run() {
   # <&0 keeps the stdin: a background command of a script otherwise gets /dev/null.
   ant "$@" <&0 &
   _SS_ANT_CPID=$!
-  _ss_ant_watch "$_SS_ANT_CPID" "$_SS_ANT_FLAG" "$limit" &
+  # The watcher writes nothing. Its streams are closed, so a tick sleep that outlives it holds no pipe.
+  _ss_ant_watch "$_SS_ANT_CPID" "$_SS_ANT_FLAG" "$limit" > /dev/null 2>&1 &
   _SS_ANT_WPID=$!
   wait "$_SS_ANT_CPID" || rc=$?
   kill -TERM "$_SS_ANT_WPID" 2>/dev/null

@@ -38,9 +38,18 @@ _ant_hung() {
   STUB_ANT_SLEEP=30 SS_ANT_TIMEOUT=1 ss_ant "$@" >/dev/null
 }
 
-# The watcher sleep of a limit L shows as "sleep L" in the process list.
+# _watcher_count <pattern>: the processes whose command line holds "sleep <pattern>". A test
+# names the watcher with a unique SS_ANT_TICK, and the stub with a unique sleep value.
 _watcher_count() {
   ps -eo args | grep -c "[s]leep $1" || true
+}
+
+# _gone <pattern>: the count of "sleep <pattern>" processes after a wait of at most 5 seconds for 0.
+# The watcher is a child of the call, but its last tick sleep can outlive it for one tick.
+_gone() {
+  local n=0
+  while [ "$(_watcher_count "$1")" != 0 ] && [ "$n" -lt 50 ]; do sleep 0.1; n=$((n + 1)); done
+  _watcher_count "$1"
 }
 
 test_ant_timeout_returns_124_and_logs() {
@@ -71,16 +80,29 @@ test_ant_body_stdin_survives_the_limit() {
 
 test_ant_watcher_is_gone_after_a_fast_call() {
   load_lib
-  # The unique limit value 7771 names the watcher sleep.
-  SS_ANT_TIMEOUT=7771 ss_ant beta:agents list >/dev/null
-  assert_eq 0 "$(_watcher_count 7771)"
+  # The unique tick 1.7771 names the watcher sleep.
+  SS_ANT_TICK=1.7771 ss_ant beta:agents list >/dev/null
+  assert_eq 0 "$(_gone 1.7771)"
 }
 
 test_ant_watcher_is_gone_after_a_timeout() {
   load_lib
-  # After the TERM the watcher sleeps the grace time. The grace value 7773 names that sleep.
-  STUB_ANT_SLEEP=30 SS_ANT_TIMEOUT=1 SS_ANT_KILL_GRACE=7773 ss_ant beta:agents list >/dev/null || true
-  assert_eq 0 "$(_watcher_count 7773)"
+  STUB_ANT_SLEEP=30 SS_ANT_TIMEOUT=1 SS_ANT_TICK=1.7773 ss_ant beta:agents list >/dev/null || true
+  assert_eq 0 "$(_gone 1.7773)"
+}
+
+test_ant_fast_failure_returns_at_once() {
+  load_lib
+  # ant exits 127 at once (as when it is not on PATH). No call may wait for the limit or a tick.
+  local i start rc
+  for i in $(seq 1 50); do
+    echo '{}' | stub_ant_reply beta:agents.list - 127
+    start=$(date +%s)
+    rc=0
+    out=$(ss_ant beta:agents list) || rc=$?
+    assert_eq 127 "$rc"
+    [ $(($(date +%s) - start)) -lt 2 ] || fail "call $i took 2 seconds or more"
+  done
 }
 
 test_ant_timeout_kills_a_process_that_ignores_term() {
@@ -107,32 +129,49 @@ test_ant_upload_and_apply_use_the_long_limit() {
   assert_eq 124 "$rc"
 }
 
-# _signal_wrapper <signal>: run ss_ant in its own shell, hang the stub ant, send the signal to the
-# shell, and wait for it. The stub sleep value 7775 and the watcher limit 7774 name the processes.
+# _signal_wrapper <signal> [ignore-term] [extra-script]: run ss_ant in its own shell, hang the stub
+# ant, send the signal to the shell, and wait for it. The stub sleep value 7775 and the watcher tick
+# 1.7774 name the processes. The wrapper must exit within the grace time plus 3 seconds.
 # INT needs perl: a background job of a script ignores INT, and a shell cannot trap an ignored signal.
 _signal_wrapper() {
-  local sig="$1" p n=0 rc=0
-  local script='. "$REPO/scripts/lib.sh"; ss_ant beta:agents list'
+  local sig="$1" ign="${2:-}" extra="${3:-}" p n=0 rc=0 start
+  local script="$extra"'. "$REPO/scripts/lib.sh"; ss_ant beta:agents list'
+  export STUB_ANT_SLEEP=7775 SS_ANT_TIMEOUT=7774 SS_ANT_TICK=1.7774 SS_ANT_KILL_GRACE=2
+  [ -z "$ign" ] || export STUB_ANT_IGNORE_TERM=1
   if [ "$sig" = INT ]; then
-    STUB_ANT_SLEEP=7775 SS_ANT_TIMEOUT=7774 SS_ANT_KILL_GRACE=2 \
-      perl -e '$SIG{INT} = "DEFAULT"; exec @ARGV' bash -c "$script" &
+    perl -e '$SIG{INT} = "DEFAULT"; exec @ARGV' bash -c "$script" &
   else
-    STUB_ANT_SLEEP=7775 SS_ANT_TIMEOUT=7774 SS_ANT_KILL_GRACE=2 bash -c "$script" &
+    bash -c "$script" &
   fi
   p=$!
   # Wait for the stub to log its start, with a limit of 10 seconds.
   while [ "$(stub_ant_count beta:agents.list)" = 0 ] && [ "$n" -lt 100 ]; do sleep 0.1; n=$((n + 1)); done
   assert_eq 1 "$(stub_ant_count beta:agents.list)" 'the stub did not start'
+  start=$(date +%s)
   kill -s "$sig" "$p"
   wait "$p" || rc=$?
   assert_eq $((128 + $(kill -l "$sig"))) "$rc" "exit code after $sig"
-  assert_eq 0 "$(_watcher_count 7774)" "watcher after $sig"
-  assert_eq 0 "$(_watcher_count 7775)" "stub ant after $sig"
+  [ $(($(date +%s) - start)) -le 5 ] || fail "the wrapper needed more than 5 seconds to stop after $sig"
+  assert_eq 0 "$(_gone 1.7774)" "watcher after $sig"
+  assert_eq 0 "$(_gone 7775)" "stub ant after $sig"
+  assert_eq 0 "$(ps -eo args | grep -c '[t]ests/stub/ant')" "stub ant process after $sig"
 }
 
 test_ant_signal_term_stops_ant_and_watcher() { load_lib; _signal_wrapper TERM; }
 test_ant_signal_hup_stops_ant_and_watcher() { load_lib; _signal_wrapper HUP; }
 test_ant_signal_int_stops_ant_and_watcher() { load_lib; _signal_wrapper INT; }
+
+test_ant_signal_kills_an_ant_that_ignores_term() {
+  load_lib
+  _signal_wrapper TERM ignore
+}
+
+test_ant_signal_ignores_other_children_of_the_shell() {
+  load_lib
+  # A long background child of the shell, as the event stream of the waiter. The shell must not wait for it.
+  _signal_wrapper TERM '' 'sleep 7776 & trap "kill \$(jobs -p) 2>/dev/null" EXIT; '
+  assert_eq 0 "$(_gone 7776)"
+}
 
 test_ant_signal_restores_the_trap_of_the_caller() {
   load_lib
