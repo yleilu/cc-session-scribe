@@ -33,7 +33,7 @@ test_ant_success_logs_nothing() {
   assert_no_file "$SS_LOG"
 }
 
-# A sleeping stub with a limit of 1 second. The unique limit value 7771 names the watcher sleep.
+# A sleeping stub with a limit of 1 second.
 _ant_hung() {
   STUB_ANT_SLEEP=30 SS_ANT_TIMEOUT=1 ss_ant "$@" >/dev/null
 }
@@ -71,6 +71,7 @@ test_ant_body_stdin_survives_the_limit() {
 
 test_ant_watcher_is_gone_after_a_fast_call() {
   load_lib
+  # The unique limit value 7771 names the watcher sleep.
   SS_ANT_TIMEOUT=7771 ss_ant beta:agents list >/dev/null
   assert_eq 0 "$(_watcher_count 7771)"
 }
@@ -101,6 +102,43 @@ test_ant_upload_and_apply_use_the_long_limit() {
   STUB_ANT_SLEEP=30 SS_ANT_TIMEOUT=60 SS_ANT_TIMEOUT_LONG=1 ss_ant apply --yes >/dev/null || rc=$?
   assert_eq 124 "$rc"
   assert_contains "$(cat "$SS_LOG")" 'ant-timeout cmd=apply --yes secs=1'
+  rc=0
+  STUB_ANT_SLEEP=30 SS_ANT_TIMEOUT=60 SS_ANT_TIMEOUT_LONG=1 ss_ant files download --file-id f >/dev/null || rc=$?
+  assert_eq 124 "$rc"
+}
+
+# _signal_wrapper <signal>: run ss_ant in its own shell, hang the stub ant, send the signal to the
+# shell, and wait for it. The stub sleep value 7775 and the watcher limit 7774 name the processes.
+# INT needs perl: a background job of a script ignores INT, and a shell cannot trap an ignored signal.
+_signal_wrapper() {
+  local sig="$1" p n=0 rc=0
+  local script='. "$REPO/scripts/lib.sh"; ss_ant beta:agents list'
+  if [ "$sig" = INT ]; then
+    STUB_ANT_SLEEP=7775 SS_ANT_TIMEOUT=7774 SS_ANT_KILL_GRACE=2 \
+      perl -e '$SIG{INT} = "DEFAULT"; exec @ARGV' bash -c "$script" &
+  else
+    STUB_ANT_SLEEP=7775 SS_ANT_TIMEOUT=7774 SS_ANT_KILL_GRACE=2 bash -c "$script" &
+  fi
+  p=$!
+  # Wait for the stub to log its start, with a limit of 10 seconds.
+  while [ "$(stub_ant_count beta:agents.list)" = 0 ] && [ "$n" -lt 100 ]; do sleep 0.1; n=$((n + 1)); done
+  assert_eq 1 "$(stub_ant_count beta:agents.list)" 'the stub did not start'
+  kill -s "$sig" "$p"
+  wait "$p" || rc=$?
+  assert_eq $((128 + $(kill -l "$sig"))) "$rc" "exit code after $sig"
+  assert_eq 0 "$(_watcher_count 7774)" "watcher after $sig"
+  assert_eq 0 "$(_watcher_count 7775)" "stub ant after $sig"
+}
+
+test_ant_signal_term_stops_ant_and_watcher() { load_lib; _signal_wrapper TERM; }
+test_ant_signal_hup_stops_ant_and_watcher() { load_lib; _signal_wrapper HUP; }
+test_ant_signal_int_stops_ant_and_watcher() { load_lib; _signal_wrapper INT; }
+
+test_ant_signal_restores_the_trap_of_the_caller() {
+  load_lib
+  trap 'echo caller-int' INT
+  ss_ant beta:agents list >/dev/null
+  assert_contains "$(trap -p INT)" caller-int
 }
 
 test_ant_default_limits() {

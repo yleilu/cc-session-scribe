@@ -13,10 +13,10 @@ SS_ANT_TIMEOUT_LONG="${SS_ANT_TIMEOUT_LONG:-1800}"
 # The wait between TERM and KILL. Provisional, not measured.
 SS_ANT_KILL_GRACE="${SS_ANT_KILL_GRACE:-5}"
 
-# _ss_ant_limit <args...>: the limit in seconds for the call. "files upload" and "apply" are long.
+# _ss_ant_limit <args...>: the limit in seconds for the call. "files upload", "files download" and "apply" are long.
 _ss_ant_limit() {
   case "${1:-} ${2:-}" in
-    "files upload" | "apply "*) printf '%s\n' "$SS_ANT_TIMEOUT_LONG" ;;
+    "files upload" | "files download" | "apply "*) printf '%s\n' "$SS_ANT_TIMEOUT_LONG" ;;
     *) printf '%s\n' "$SS_ANT_TIMEOUT" ;;
   esac
 }
@@ -47,28 +47,51 @@ _ss_ant_watch() {
   exit 0
 }
 
+# _ss_ant_stop: the handler of INT, TERM and HUP while a call runs. A background job of a script
+# ignores INT, so a Ctrl-C reaches ant only through this handler. It stops ant and the watcher,
+# waits for ant, removes the files, restores the traps of the caller and exits with 128 plus the
+# signal number, as a shell does when a signal ends it.
+_ss_ant_stop() {
+  local sig="$1"
+  [ -z "${_SS_ANT_CPID:-}" ] || kill -TERM "$_SS_ANT_CPID" 2>/dev/null
+  [ -z "${_SS_ANT_WPID:-}" ] || kill -TERM "$_SS_ANT_WPID" 2>/dev/null
+  wait 2>/dev/null
+  rm -f "$_SS_ANT_FLAG" "$_SS_ANT_FLAG.parent" "$_SS_ANT_FLAG.traps"
+  eval "$_SS_ANT_TRAPS"
+  exit $((128 + sig))
+}
+
 # _ss_ant_run <args...>: run ant under a wall-clock limit, with the stdin of the caller. macOS has
 # no GNU time-limit command, so a watcher stops the call. Exit 124 and one ant-timeout line when the
-# limit ends the call. Any other nonzero exit logs ant-error. bash 3.2.
+# limit ends the call. Any other nonzero exit logs ant-error. The call sets temporary INT, TERM and
+# HUP traps, and restores the traps of the caller at the end. bash 3.2.
 _ss_ant_run() {
-  local rc=0 limit cpid wpid flag
+  local rc=0 limit
   limit=$(_ss_ant_limit "$@")
-  flag=$(mktemp "${TMPDIR:-/tmp}/ss-ant-timeout.XXXXXX") || return 1
+  _SS_ANT_FLAG=$(mktemp "${TMPDIR:-/tmp}/ss-ant-timeout.XXXXXX") || return 1
+  _SS_ANT_CPID='' _SS_ANT_WPID=''
+  # trap -p writes to a file: a command substitution can show no trap of the caller in bash 3.2.
+  trap -p INT TERM HUP > "$_SS_ANT_FLAG.traps"
+  _SS_ANT_TRAPS="trap - INT TERM HUP; $(cat "$_SS_ANT_FLAG.traps")"
+  trap '_ss_ant_stop 2' INT
+  trap '_ss_ant_stop 15' TERM
+  trap '_ss_ant_stop 1' HUP
   # <&0 keeps the stdin: a background command of a script otherwise gets /dev/null.
   ant "$@" <&0 &
-  cpid=$!
-  _ss_ant_watch "$cpid" "$flag" "$limit" &
-  wpid=$!
-  wait "$cpid" || rc=$?
-  kill -TERM "$wpid" 2>/dev/null
-  wait "$wpid" 2>/dev/null || true
-  if [ -s "$flag" ]; then
+  _SS_ANT_CPID=$!
+  _ss_ant_watch "$_SS_ANT_CPID" "$_SS_ANT_FLAG" "$limit" &
+  _SS_ANT_WPID=$!
+  wait "$_SS_ANT_CPID" || rc=$?
+  kill -TERM "$_SS_ANT_WPID" 2>/dev/null
+  wait "$_SS_ANT_WPID" 2>/dev/null || true
+  if [ -s "$_SS_ANT_FLAG" ]; then
     rc=124
     ss_log - - ant-timeout "cmd=${1:-} ${2:-} secs=$limit"
   elif [ "$rc" != 0 ]; then
     ss_log - - ant-error "cmd=${1:-} ${2:-} rc=$rc"
   fi
-  rm -f "$flag" "$flag.parent"
+  rm -f "$_SS_ANT_FLAG" "$_SS_ANT_FLAG.parent" "$_SS_ANT_FLAG.traps"
+  eval "$_SS_ANT_TRAPS"
   return "$rc"
 }
 
