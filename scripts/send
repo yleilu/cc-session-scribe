@@ -91,7 +91,8 @@ line=$(ss_job_set "$S_ROOT" | awk -F'\t' -v j="$S_JOB" '($1 "") == (j "") { prin
 PID=$(printf '%s\n' "$line" | cut -f2)
 ROOT=$(printf '%s\n' "$line" | cut -f3)
 JD=$(printf '%s\n' "$line" | cut -f4)
-ss_lock_take "send.$PID.$S_JOB" "$SS_LOCK_WAIT" || skip sender-lock
+lw=$SS_LOCK_WAIT; [ "$S_AFTER" = 0 ] || lw=$SS_CHAIN_LOCK_WAIT
+ss_lock_take "send.$PID.$S_JOB" "$lw" || skip sender-lock
 S_LOCK="send.$PID.$S_JOB"
 S_TMP=$(mktemp -d "${TMPDIR:-/tmp}/ss-send.XXXXXX") || skip tmp-failed
 # With no key, each cloud call fails. A schedule entry runs a login shell, so the usual cause is
@@ -216,6 +217,8 @@ _store_id() {
 # --- Step 7: the plan and the batch ---
 ss_sync_list "$PID" "$S_JOB" "$ROOT" "$KEYS" > "$S_TMP/list" || skip sync-list
 ss_plan_uploads "$PID" "$S_JOB" "$SID" "$S_TMP/list" > "$S_TMP/plan" || ss_log "$PID" "$S_JOB" plan-error
+# The chained dream uploads no transcript part: its lines stay past the manifest end for a scribe.
+[ "$S_AFTER" = 0 ] || { awk -F'\t' '$1 != "transcript"' "$S_TMP/plan" > "$S_TMP/p" && mv "$S_TMP/p" "$S_TMP/plan"; }
 att=0
 [ -z "$SID" ] || att=$(_ss_attached "$PID" "$S_JOB" "$SID" | grep -c .)
 free=$((SS_FILE_RESOURCE_LIMIT - att - SS_RESOURCE_MARGIN))
@@ -235,17 +238,7 @@ done 3< "$S_TMP/batch"
 
 # The flush (dream -> The flush): a dream send with content that no scribe message carried sends
 # it as a scribe send. The waiter then starts the dream send with --after-flush (no new flush).
-_flush_due() {
-  local c i=0
-  c=$(ss_cadence_parse "$(printf '%s' "$KEYS" | jq -r '."scribe-cadence" // "" | tostring')") || c=''
-  [ "$c" != off ] && [ "$N" -gt 0 ] || return 1
-  while [ "$i" -lt "$N" ]; do
-    [ "${U_KIND[$i]}" != transcript ] || return 0
-    i=$((i + 1))
-  done
-  ss_dispatch_unread_past "$PID" "$S_JOB"
-}
-if [ "$S_PHASE" = dream ] && [ "$S_AFTER" = 0 ] && _flush_due; then
+if [ "$S_PHASE" = dream ] && [ "$S_AFTER" = 0 ] && ss_flush_due "$PID" "$S_JOB" "$KEYS" "$S_TMP/batch"; then
   # The trigger and the note go with the dream, not with the scribe message.
   FLUSH=1 S_PHASE=scribe W_CHAIN=(--then-dream)
   [ -z "$S_TRIGGER" ] || W_CHAIN+=(--trigger "$S_TRIGGER")

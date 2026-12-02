@@ -440,6 +440,18 @@ ss_dispatch_unread_past() {
   return 1
 }
 
+# ss_flush_due <project-id> <job> <lead-keys-json> <batch-file>: exit 0 when a dream send must
+# flush (dream -> The flush). The job has a scribe cadence that is not off, the batch has an item,
+# and the batch holds a transcript part, or a dispatch file holds unread messages that no upload
+# carried. The manifest has no line of this send yet.
+ss_flush_due() {
+  local c
+  c=$(ss_cadence_parse "$(printf '%s' "$3" | jq -r '."scribe-cadence" // "" | tostring')") || c=''
+  [ "$c" != off ] && [ -s "$4" ] || return 1
+  awk -F'\t' '$1 == "transcript" { f = 1 } END { exit !f }' "$4" && return 0
+  ss_dispatch_unread_past "$1" "$2"
+}
+
 # ss_dispatch_reset <project-id> <job>: each dispatch file of the job pair gets the line count and
 # the byte count of the uploaded end of its transcript, and unread 0. The hook counts each line
 # after that end again, so a line that no upload carried stays unread. Prints the file count.

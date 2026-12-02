@@ -23,10 +23,9 @@ related:
 This spec defines the mechanism of the dream phase. On the schedule of each job pair, or on a
 request of the user, the framework sends one dream message to the job session in the cloud. Before
 it, the framework sends the content that no scribe message carried as one scribe message, in its
-own turn. The
-lead of the job decides whether the dream has work. This spec also defines the parts that both
-phases share: the collect, the write-back, the session lifecycle with its rotation, and the
-compaction. The sender and the sync in are in the scribe spec.
+own turn. The lead of the job decides whether the dream has work. This spec also defines the
+parts that both phases share: the collect, the write-back, the session lifecycle with its
+rotation, and the compaction. The sender and the sync in are in the scribe spec.
 
 ### Intent
 
@@ -130,15 +129,20 @@ The unread content is one of these:
 - A `dispatch` file with an unread count above 0, when its `<bytes>` value is past the uploaded end
   of its transcript in the manifest. The count of a count-form or union-form cadence then holds
   messages that no upload carried. An unread count of lines that an earlier send uploaded is no
-  unread content, because a scribe message carried those lines.
+  unread content, because a scribe message carried those lines. This holds because no dream
+  message ever carries a transcript part that no scribe message carried: a dream send with a new
+  transcript part flushes, and the chained dream send uploads no transcript part (see below).
 
 The flush applies only when the upload of the dream send holds at least one item. A job with
 `scribe-cadence: off` gets no flush.
 
 The rules of the flush:
 
-- Each turn gets one message. The flush send sends only the scribe message, so the dream never
-  depends on the order or the merge of queued messages.
+- Each turn gets one message. The flush send sends only the scribe message. In the normal case,
+  the waiter starts the dream only after the scribe turn is done, so the dream does not depend on
+  the order or the merge of queued messages. Two cases can still queue the dream message behind a
+  scribe turn that runs: the wall-clock bound of the waiter (`after=bound`) and an early exit of the
+  waiter (`after=exit`). The log line names the case.
 - The trigger and the note of an on-demand dream stay off the scribe message. The sender gives them
   to the waiter, together with the mark that a dream follows.
 - After the send, the sender resets each `dispatch` file of the job pair (scribe → *The `dispatch`
@@ -147,13 +151,22 @@ The rules of the flush:
   `scribe`, so it runs the advance check. Then it starts the dream send one time, with the trigger
   and the note. It does not wait for that send. The dream send takes the sender lock again and runs
   *The dream turn* from step 1, with no flush at step 5. So the dream never starts a second flush,
-  and the chain has no loop. A new message that arrives between the two sends goes into the
-  `uploads:` list of the dream message, as in each dream send.
-- After a failed scribe turn, at the wall-clock bound of the waiter, or when the session is not
-  found, the waiter still starts the dream send one time. It writes `dream-chain after=<reason>` to
-  the log. So each dream trigger still gives one dream message (intent 4).
+  and the chain has no loop.
+- The chained dream send uploads no transcript part. Other kinds, for example the repository
+  bundle and the `sync` files, still go in its `uploads:` list. A message that arrives during the
+  scribe turn stays past the uploaded end of its transcript in the manifest. So the next scribe
+  send or the next flush carries it, and the next dream sees it.
+- The chained dream send waits longer for the sender lock than other sends, because a collect or
+  an upload of a different send can hold the lock when the chain starts. The builder sets the
+  bound (`SS_CHAIN_LOCK_WAIT`, default 300 s). At the end of the bound, the send skips with the log
+  line `skip reason=sender-lock`, as other sends do.
+- After a failed scribe turn, at the wall-clock bound of the waiter, when the session is not
+  found, or at another exit of the waiter, the waiter still starts the dream send one time. It
+  writes `dream-chain after=<reason>` to the log. The reasons are `done`, `failed`, `bound`,
+  `session-gone` and `exit`. So each dream trigger still gives one dream message (intent 4).
 - When the release frees slots and files stay unsent, the dream send takes the place of the next
-  scribe batch. The dream send uploads the next batch itself.
+  scribe batch. The dream send uploads the next batch itself, except the transcript parts. Those
+  wait for the next scribe send or the next flush.
 - When the scribe message fails, the sender sends no dream. A dream on unsent content would not see
   it. The send fails as a whole: the sender writes `dream-skipped reason=flush-failed` to the log,
   deletes the uploads of the send, keeps each `dispatch` line and forks no waiter. The next dream

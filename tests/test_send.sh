@@ -1133,3 +1133,65 @@ test_send_dream_flush_failure_sends_no_dream() {
   assert_eq "10 $(head -n 10 "$CCD/s1.jsonl" | wc -c | tr -d ' ') 4" "$(cat "$(dispatch_file "$PID" j s1)")"
   assert_no_file "$HOME/.stub/wait.log"
 }
+
+# --- Fix round 2: the chained dream ---
+
+# Prompts that arrive during the flush scribe turn: the chained dream uploads no transcript part, so
+# those lines stay past the uploaded end, and the next dream flushes them. Other kinds still go.
+test_send_after_flush_dream_uploads_no_transcript() {
+  local end t
+  setup_send
+  send_r scribe
+  end=$(wc -c < "$CCD/s1.jsonl" | tr -d ' ')
+  mk_transcript "$HOME/extra" 3
+  cat "$HOME/extra" >> "$CCD/s1.jsonl"
+  dline s1 13 3
+  git -C "$HOME/r" commit -q --allow-empty -m 'new commit'
+  send_r dream --after-flush
+  assert_eq 2 "$(msg_count)"
+  t=$(msg_text 2)
+  assert_contains "$t" 'phase: dream'
+  assert_not_contains "$t" '/transcript/'
+  assert_contains "$t" '/bundle/'
+  assert_eq "$end" "$(ss_uploaded_end "$(man)" "$CCD/s1.jsonl")"
+  # the next dream sees the lines that no scribe message carried, and flushes them
+  send_r dream
+  assert_eq 3 "$(msg_count)"
+  t=$(msg_text 3)
+  assert_contains "$t" 'phase: scribe'
+  case "$t" in *"/transcript/"*"s1.jsonl.part-$end"*) ;; *) fail "no new s1 part in the flush: $t" ;; esac
+}
+
+# A normal dream send of the same state uploads the transcript part. Positive twin of
+# test_send_after_flush_dream_uploads_no_transcript.
+test_send_scribe_after_flush_lines_uploads_transcript() {
+  setup_send
+  send_r scribe
+  mk_transcript "$HOME/extra" 3
+  cat "$HOME/extra" >> "$CCD/s1.jsonl"
+  send_r scribe
+  assert_eq 2 "$(msg_count)"
+  assert_contains "$(msg_text 2)" '/transcript/'
+}
+
+# The chained dream waits longer for a busy sender lock than another send does.
+test_send_after_flush_waits_longer_for_lock() {
+  setup_send
+  send_r scribe
+  hold_lock "send.$PID.j" 3
+  SS_LOCK_WAIT=1 SS_CHAIN_LOCK_WAIT=30 send_r dream --after-flush
+  assert_eq 2 "$(msg_count)"
+  assert_contains "$(msg_text 2)" 'phase: dream'
+  assert_not_contains "$(log_text)" 'reason=sender-lock'
+}
+
+# The longer wait has a bound: at its end, the send skips with the usual log line. Negative twin
+# of test_send_after_flush_waits_longer_for_lock.
+test_send_after_flush_lock_wait_bound() {
+  setup_send
+  send_r scribe
+  hold_lock "send.$PID.j" 3
+  SS_LOCK_WAIT=0 SS_CHAIN_LOCK_WAIT=1 send_r dream --after-flush
+  assert_eq 1 "$(msg_count)"
+  assert_contains "$(log_text)" 'reason=sender-lock'
+}

@@ -289,7 +289,9 @@ runs the same check again.
 The rotation step can hold the sender lock, and in an apply also the apply lock, for up to the
 waiter bound, while it waits for the current turn of the old session. This causes no deadlock:
 
-- A sender that finds the sender lock held waits a short time, then exits.
+- A sender that finds the sender lock held waits a short time, then exits. The chained dream send
+  of a flush waits longer, up to a bound (dream → *The flush*). It holds no other lock while it
+  waits.
 - The waiter of the old session holds no lock while it waits for `session.status_idle`. When it
   then waits for the sender lock, it holds no other lock.
 - The rotation step holds no file lock while it waits.
