@@ -129,9 +129,9 @@ The unread content is one of these:
 - A `dispatch` file with an unread count above 0, when its `<bytes>` value is past the uploaded end
   of its transcript in the manifest. The count of a count-form or union-form cadence then holds
   messages that no upload carried. An unread count of lines that an earlier send uploaded is no
-  unread content, because a scribe message carried those lines. This holds because no dream
-  message ever carries a transcript part that no scribe message carried: a dream send with a new
-  transcript part flushes, and the chained dream send uploads no transcript part (see below).
+  unread content, because a scribe message carried those lines. This holds because, for a job
+  with a scribe cadence, no dream message carries a transcript part that no scribe message
+  carried: a dream send with a new transcript part flushes, and the chained dream send uploads no transcript part (see below).
 
 The flush applies only when the upload of the dream send holds at least one item. A job with
 `scribe-cadence: off` gets no flush.
