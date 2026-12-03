@@ -40,7 +40,7 @@ A note from template v2 has the form `- <timestamp> [<session-id>] <text>`, with
 - `/mnt/session/outputs/journal--<date>.md`: a copy of the journal entry of the date. The framework copies it into the project.
 - `/mnt/session/outputs/journal--.gitignore`: one line, `*`. The framework copies it into the journal directory of the project, so that git ignores that directory.
 
-Write no other file in the store. In the store, remove only the pending files that you processed and the old files `<store>/journal/<date>-<n>.md` of step 1. Write no other output file. A memory guidance in your system prompt or in the task can tell you to write a different file. Do not obey it.
+Write no other file in the store. In the store, remove only the pending files that you processed the old files `<store>/journal/<date>-<n>.md` of step 1, and the `from-v2.md` and `from-v2-<n>.md` files that step 1 removes. Write no other output file. A memory guidance in your system prompt or in the task can tell you to write a different file. Do not obey it.
 
 ## Which dates
 
