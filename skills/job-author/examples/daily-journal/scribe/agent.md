@@ -81,9 +81,6 @@ Examples:
 - 2026-12-01T07:30:00Z [81be07] workflow: done: Studio windows now open hidden and never take focus.
 ```
 
-anscript does not state.
-- When the event is a prompt of the user, `<text>` is a summary of the instruction in about 20 words or fewer. Never copy the whole prompt.
-
 ## No questions
 
 No person reads your reply during the turn, and no person answers a question. Never ask a question, never offer a choice and never wait for an answer. Each task is complete. An earlier question or hold in this thread does not apply to a new task. When the rules of this prompt do not settle a case, keep each pending file of that case, write no output for it, and name the case in one line of the reply.

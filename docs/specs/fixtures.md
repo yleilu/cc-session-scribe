@@ -217,9 +217,14 @@ the helper advances its cursor. The notes are input of the dream, not text of th
 
 The dream helper (`model: claude-opus-5-5`) does these steps for each date of the pending notes:
 
-1. Read the kept notes of the date from `notes/<date>/` in the store. When the date has no kept
-   notes but has a `journal/<date>.md` entry of v2, the helper uses the bullets of that entry as
-   the notes of the date, one time, and keeps them in `notes/<date>/from-v2.md`.
+1. Read the kept notes of the date from `notes/<date>/` in the store. When the date has a
+   `journal/<date>.md` entry, no marker `notes/<date>/from-v2.done` and no kept file other than
+   the from-v2 files, the entry is from v2. The helper then writes the from-v2 files again from the
+   start: it copies the bullets of the entry and of each split file `journal/<date>-<n>.md` to
+   `notes/<date>/from-v2.md`, and continues in `from-v2-<n>.md` near 100 KB. After the full copy,
+   it writes the marker. Only then does it remove the split files. A dream that stops part way
+   leaves no marker, so the next dream copies all bullets again. A split file that is left after
+   the marker is removed with no second copy.
 2. Add each pending note to the kept notes of its session in `notes/<date>/`, unless the kept notes
    of the date already hold the same line.
 3. Write the whole entry again from all kept notes of the date, in the entry format below, to

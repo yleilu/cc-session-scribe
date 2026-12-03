@@ -289,13 +289,36 @@ test_template_journal_scribe_no_event_bullets() {
   assert_exit 0 grep -Fq 'Write no note for a routine event.' "$f"
 }
 
+# Negative twin of the v3 note rule: no v2-only text of the event-level rule is left in the
+# v3 scribe prompt, and the prompt-summary rule shows one time only.
+test_template_journal_scribe_no_v2_leftover() {
+  local f="$EX/daily-journal/scribe/agent.md"
+  assert_not_contains "$(cat "$f")" 'When the event is a prompt of the user'
+  assert_not_contains "$(cat "$f")" '## The bullet form'
+  assert_not_contains "$(cat "$f")" 'is one short line'
+  assert_eq 1 "$(grep -c 'summary of the instruction' "$f")" "$f summary rule count"
+  assert_eq '' "$(awk 'n >= 2 && /^[a-z]/ { print NR ": " $0 } /^---$/ { n++ }' "$f")" "$f body line that starts in lower case"
+  has_line "$f" 'When a prompt of the user gives a new instruction, record it as a `decision` or an `open` note only.'
+}
+
+# A v2 date with split entries moves to the kept notes in parts of near 100 KB. The move counts as
+# done only after the marker, and the v2 split files go only after the marker.
+test_template_journal_dream_v2_move_is_safe() {
+  local f="$EX/daily-journal/dream/agent.md"
+  has_line "$f" '<store>/notes/<date>/from-v2-<n>.md'
+  has_line "$f" '<store>/notes/<date>/from-v2.done'
+  has_line "$f" 'When `<store>/journal/<date>.md` exists, `<store>/notes/<date>/from-v2.done` does not exist, and the date has no kept file other than `from-v2.md` and `from-v2-<n>.md`'
+  has_line "$f" 'Write the from-v2 files again from the start.'
+  has_line "$f" 'Only after the marker exists, remove each `<store>/journal/<date>-<n>.md`.'
+  assert_not_contains "$(cat "$f")" 'When a date has no kept notes and `<store>/journal/<date>.md` exists'
+}
+
 # The dream rewrites the whole entry from all notes of the date, keeps the notes, moves a v2
 # entry one time and rebuilds on the note rebuild.
 test_template_journal_dream_rewrite() {
   local f="$EX/daily-journal/dream/agent.md"
   has_line "$f" 'Write the whole entry again from all kept notes of the date.'
   has_line "$f" '<store>/notes/<date>/<session-id>.md'
-  has_line "$f" 'When a date has no kept notes and `<store>/journal/<date>.md` exists'
   has_line "$f" '<store>/notes/<date>/from-v2.md'
   has_line "$f" 'note: rebuild'
   has_line "$f" '## Tools and workflow'
