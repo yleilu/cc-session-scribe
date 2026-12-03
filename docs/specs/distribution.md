@@ -220,7 +220,7 @@ reads, changes or removes them.
 - [ ] After `tools/test-reinstall.sh --local --yes`, the script reports that the cache equals the source, and a change in the working tree shows in the cache (intent 6).
 - [ ] The README install steps do not name `tools/test-reinstall.sh` (intent 7).
 - [ ] Each test step of the test docs and of the `testing-on-vm` skill runs on the VM host, and none runs on the dev machine (intent 9).
-- [ ] With `template: daily-journal@v1` in a copy and the shipped template at `v2`, the `job-verify` output holds a reminder with the changes of `v2`, and `shasum` of each file of the copy is the same before and after (intent 10).
+- [ ] With `template: daily-journal@v2` in a copy and the shipped template at `v3`, the `job-verify` output holds a reminder with the changes of `v3`, and `shasum` of each file of the copy is the same before and after (intent 10).
 - [ ] The install docs name the user-scope enable as allowed and the project-scope enable as recommended (intent 11).
 - [ ] On a host with no `~/.cc-session-scribe/`, the first apply creates the state dir, and no framework script reads a path of the old system (intent 14).
 - [ ] The sum of the `usage.list_cost` of all VM test sessions is $20.00 or less (intent 15).

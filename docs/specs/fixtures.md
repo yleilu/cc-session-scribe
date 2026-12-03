@@ -24,7 +24,7 @@ This spec traces three reference jobs end to end through the scribe and dream pi
 1. *(proposed)* The reference fixtures must together cover both job placements, both roster shapes, the three acts and both write-back methods of the coverage matrix.
 2. *(proposed)* Each fixture must trace end to end through the current scribe and dream mechanism. A step that the mechanism cannot express must be recorded as a design gap.
 3. *(proposed)* A change to a fixture must pass a dedicated fixture review for design validation before the change lands in a commit.
-5. *(proposed)* The daily-journal fixture must be a project job. Its dream must write one date-keyed journal entry into a gitignored directory of the project through a copy write-back, and a re-run must not duplicate a bullet of the entry.
+5. *(proposed)* The daily-journal fixture must be a project job. Its dream must write one date-keyed journal entry into a gitignored directory of the project through a copy write-back, and a re-run over the same notes must not duplicate a fact of the entry.
 6. *(proposed)* The doc-updater fixture must be a project job. Its dream must deliver a reviewable patch through a copy write-back to a declared patch directory, and it must never edit the working tree of the project.
 7. *(proposed)* The insight-observer fixture must be the only global fixture. Its dream must stage only the proposals that its reviewer helper keeps, as a git write-back to a declared ref of `~/.claude`, so that the user reviews them with their own git.
 8. *(proposed)* Each fixture must keep the template defaults of the safety envelope: `always_allow`, web tools off, `workflows` and `inline_agents` off, and `limited` networking with no `allowed_hosts`. Its declared write-back entries must be its only opt-ins.
@@ -153,8 +153,8 @@ Serves intents 2, 5, 8, 9 and 10.
 
 **What and why.** A work journal for one project. The scribe helper records what each session
 does. Once a day, the dream helper writes one journal entry for each date into the project. This
-fixture tests the simplest path: a project job, a roster with no reviewer, a create-or-merge act,
-one copy write-back into a gitignored directory, and date-keyed idempotency. It belongs in the
+fixture tests the simplest path: a project job, a roster with no reviewer, a rewrite act, one copy
+write-back into a gitignored directory, and date-keyed idempotency. It belongs in the
 project, because it records the work of that project only.
 
 **Job dir.** `<repo>/.claude/agents/daily-journal/`:
@@ -172,7 +172,7 @@ daily-journal/
 # agent.md (the lead)
 ---
 cc-session-scribe: daily-journal      # framework key: identification
-template: daily-journal@v2            # framework key: the install writes it
+template: daily-journal@v3            # framework key: the install writes it
 scribe-cadence: 5msg                  # framework key: count form, the hook applies it
 dream-schedule: "02:00"               # framework key: one schedule entry
 write-back:                           # framework key: the only opt-in of this job
@@ -200,36 +200,79 @@ Pass each helper only the header, the task and the paths. Add no instruction of 
 - scribe: send the task to the scribe helper, with the /workspace paths and the date.
 - dream: read /mnt/memory/<store>/pending/. On a scheduled dream with no pending note,
   end the turn and call no helper. Otherwise, and on each on-demand dream, send the task
-  to the dream helper.
+  to the dream helper. The dream helper reads a `note: rebuild` line from the header.
 ```
 
 The scribe helper (`model: claude-sonnet-5-5`) reads its cursor, reads the transcript lines after
-the cursor, and writes terse ISO-timestamped bullets to `pending/<date>/<cc-session-id>.md` in the
-store. `<date>` is the local date of the event of the bullet: the helper adds the `utc-offset:` line of
-the header to the UTC timestamp of the event. With a `history-since:` line in the header, the helper
-writes no bullet for an event before that date. Each bullet names the files, the decisions and the
-blockers of the session. Then the helper advances its cursor.
+the cursor, and writes notes to `pending/<date>/<cc-session-id>.md` in the store. It records the
+work, not each event. Each note has the form `- <timestamp> [<session-id>] <task>: <kind>: <text>`.
+`<task>` is the code or the name of the task as the transcript gives it, or `workflow` for work
+that belongs to no task. `<kind>` is `done` (a piece of work and its result), `decision` (a choice
+of the user) or `open` (an item that is not done, or a blocker). The helper writes no note for a
+routine event: a git command, a message between agents, the start of a subagent, or a routine
+approval such as "merge and push". `<date>` is the local date of the event of the note: the helper
+adds the `utc-offset:` line of the header to the UTC timestamp of the event. With a
+`history-since:` line in the header, the helper writes no note for an event before that date. Then
+the helper advances its cursor. The notes are input of the dream, not text of the entry.
 
 The dream helper (`model: claude-opus-5-5`) does these steps for each date of the pending notes:
 
-1. Read the current entry of the date from `journal/<date>.md` in the store, when it exists.
-2. Merge each pending bullet into the entry. Key each bullet by its timestamp, its session and its
-   text, so that a bullet that is already in the entry does not repeat. The helper copies each
-   bullet with no change, because its text is a part of its key.
-3. Write the full entry to `journal/<date>.md` in the store and to
-   `/mnt/session/outputs/journal--<date>.md`.
+1. Read the kept notes of the date from `notes/<date>/` in the store. When the date has no kept
+   notes but has a `journal/<date>.md` entry of v2, the helper uses the bullets of that entry as
+   the notes of the date, one time, and keeps them in `notes/<date>/from-v2.md`.
+2. Add each pending note to the kept notes of its session in `notes/<date>/`, unless the kept notes
+   of the date already hold the same line.
+3. Write the whole entry again from all kept notes of the date, in the entry format below, to
+   `journal/<date>.md` in the store and to `/mnt/session/outputs/journal--<date>.md`.
 4. Write `/mnt/session/outputs/journal--.gitignore` with the one line `*`. The write-back copies it
    to `<project-root>/daily-journal/.gitignore`, so that git ignores the journal directory with no
    edit of a file of the project.
 5. Remove the processed notes from `pending/`.
 
-The summary of an entry covers only the date of that entry.
+An on-demand dream with the note `rebuild` (`/cc-session-scribe:run daily-journal dream rebuild`)
+also does steps 1, 3 and 4 for each date of `journal/` that has no pending note.
+
+**The entry format.** The entry is in English, in ASD-STE100 Strict, and about one or two screens
+long for a busy day. It groups the work by task:
+
+```markdown
+# 2026-12-01
+
+The car control buttons and the new newbie car look went to test slot t2. The car handling test
+found why the car floats and flips at high speed. The top speed is now 200.
+
+## Car control UI and newbie car (P6)
+- Dynamic button styles from the new Figma design are in. The 4 new icons are uploaded.
+- The build is on test slot t2.
+- Decisions:
+  - The "Special 2" button sits directly above "Special 1".
+  - The cooldown fill covers the full bar.
+- Open: re-export the dodge icon in a flat frame, 24 px high.
+
+## Car norms (P7)
+- The test found why the car floats and then flips at high speed.
+- Decision: the engine limit is 200.
+
+## Tools and workflow
+- Studio windows now open hidden and never take focus.
+```
+
+- The first paragraph has 2 or 3 sentences about what moved forward on the date. It covers only
+  the date of the entry.
+- Each task heading is the real name of the task from the project files, then its code in
+  parentheses. The helper finds the name in the repository clone, for example the `# P6 — <name>`
+  title of `docs/prds/p6-*.md`, or of a milestone or a POC doc. With no doc for the task, the
+  heading is a short descriptive name with no code.
+- Each task group holds its done items (two to four), then `Decisions:`, then `Open:`. An empty
+  sub-list is left out. A decision states what the user chose, not the question.
+- Work that belongs to no task goes in `## Tools and workflow`.
+- The entry holds no session ID, no timestamp and no tool name.
 
 **Scribe trace.** A Claude Code session stops → `hook.sh` finds the project ID and the job set →
 the apply gate finds both hashes equal → the transcript has 5 or more new lines since the
 `dispatch` count → the sender uploads and attaches the new transcript part and the new bundle, then
 sends one scribe message → the lead copies the part and fetches the bundle into `/workspace` →
-the lead sends the task to the scribe helper → the helper writes its bullets in the store and
+the lead sends the task to the scribe helper → the helper writes its notes in the store and
 advances its cursor → the waiter collects at `session.status_idle`, finds no output and releases
 the two uploads.
 
@@ -237,8 +280,8 @@ the two uploads.
 results, uploads the changes and sends one dream message. When the upload holds new transcript
 lines, it first sends them as one scribe message, and the waiter of that turn starts the dream send
 (dream → *The flush*) → the lead reads `pending/` → with no
-pending note, the lead ends the turn → otherwise the dream helper merges the notes and writes
-`journal/<date>.md` in the store, and `journal--<date>.md` and `journal--.gitignore` in the outputs
+pending note, the lead ends the turn → otherwise the dream helper adds the notes to the kept
+notes and writes `journal/<date>.md` again from all kept notes of the date in the store, and `journal--<date>.md` and `journal--.gitignore` in the outputs
 → the waiter collects and copies each `journal--<date>.md` to `<project-root>/daily-journal/<date>.md`,
 and `journal--.gitignore` to `<project-root>/daily-journal/.gitignore`.
 
@@ -250,9 +293,11 @@ and `journal--.gitignore` to `<project-root>/daily-journal/.gitignore`.
 - **Output in the project, outside git.** The dream writes the `.gitignore` file of the target
   `<project-root>/daily-journal/` with the line `*`, so the target ignores itself. So the copy
   write-back changes no tracked file, and the next bundle never holds the journal.
-- **Date-keyed idempotency.** A failed dream leaves the notes pending. The next dream merges them
-  again, and the key of each bullet (its timestamp, its session and its text) stops a duplicate. The entry in the store keeps the bullets of
-  earlier dreams of the same date, so a late note does not replace them.
+- **Date-keyed idempotency.** A failed dream leaves the notes pending. The next dream adds them
+  again, and the key of each note (the whole line) stops a duplicate in the kept notes. The entry
+  is written again from all kept notes of the date, so two dreams over the same notes give the
+  same set of facts. The words can differ. The kept notes hold the notes of earlier dreams of the
+  same date, so a late note does not replace them.
 - **An empty dream is cheap.** The lead checks `pending/` and calls no helper on a scheduled dream
   with no note.
 
@@ -447,12 +492,12 @@ Serves intents 1, 8 and 9.
 | **Roster** | scribe, dream | scribe, dream | scribe, dream, reviewer |
 | **Models** | lead Haiku 5.5, scribe Sonnet 5.5, dream Opus 5.5 | the same | the same, reviewer Sonnet 5.5 |
 | **Observed sessions** | the sessions of the project | the sessions of the project | each session with a `dispatch` file of the job, in each project |
-| **Act** | create or merge a journal entry | reviewable patch | reviewed proposals on a branch |
+| **Act** | rewrite a journal entry from its kept notes | reviewable patch | reviewed proposals on a branch |
 | **Write-back method** | `copy` | `copy` | `git` and `copy` |
 | **Write-back target** | `<project-root>/daily-journal/` (gitignored) | `~/.cc-session-scribe/<project-id>/doc-updater/patches/` | ref `scribe/insight-observer` of `~/.claude`, and a proposals dir |
 | **Declared skills** | `asd-ste100-skill`, `asd-ste100-patches` (dream) | none | none |
 | **Opt-ins** | one write-back entry | one write-back entry | two write-back entries |
-| **Idempotency** | date-keyed merge | date-keyed convergent patch | convergent proposals, no forced ref |
+| **Idempotency** | date-keyed rewrite from kept notes | date-keyed convergent patch | convergent proposals, no forced ref |
 
 ## Acceptance criteria
 
@@ -461,7 +506,7 @@ Serves intents 1, 8 and 9.
 - [ ] Each commit that changes a fixture has a dedicated fixture review before the commit (intent 3).
 - [ ] The daily-journal job dir is in a project repository, and its lead declares one `write-back` entry with `method: copy` and `to: "<project-root>/daily-journal"` (intent 5).
 - [ ] After a daily-journal dream, `ls <project-root>/daily-journal/<date>.md` succeeds, `git -C <project-root> check-ignore -q daily-journal/<date>.md` exits 0, and `git -C <project-root> status --porcelain` prints no tracked change (intent 5).
-- [ ] Interrupt a daily-journal dream after its output write, and run the next dream with the same pending notes. `sort <project-root>/daily-journal/<date>.md | uniq -d` prints no bullet line (intent 5).
+- [ ] Interrupt a daily-journal dream after its output write, and run the next dream with the same pending notes. `sort <store>/notes/<date>/*.md | uniq -d` prints nothing, and `grep '^## ' <project-root>/daily-journal/<date>.md | sort | uniq -d` prints nothing (intent 5).
 - [ ] After a doc-updater dream on a clean working tree, `git -C <project-root> status --porcelain` prints nothing, and `git -C <project-root> apply --check ~/.cc-session-scribe/<project-id>/doc-updater/patches/<date>.patch` exits 0 (intent 6).
 - [ ] insight-observer is the only fixture whose job dir is under `~/.claude/agents/`. `grep -nE '^(scope|dirs|allow-bash):'` on each fixture `agent.md` prints nothing (intent 7).
 - [ ] Seed an insight-observer dream with two proposals, and make the reviewer drop one. `git -C ~/.claude rev-parse HEAD` prints the same value before and after. `git -C ~/.claude branch --list scribe/insight-observer` prints the ref, and its new commit holds only the kept proposal. The proposals dir holds only the kept proposal. The thread list holds one reviewer thread (intent 7).

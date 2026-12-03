@@ -83,7 +83,7 @@ test_template_keys() {
   assert_eq '<project-root>/daily-journal' "$(printf '%s' "$fm" | jq -r '."write-back"[0].to')"
   assert_eq asd-ste100-patches "$(printf '%s' "$fm" | jq -r '.skills[1].name')"
   assert_eq 5msg "$(printf '%s' "$fm" | jq -r '."scribe-cadence"')"
-  assert_eq daily-journal@v2 "$(printf '%s' "$fm" | jq -r '.template')"
+  assert_eq daily-journal@v3 "$(printf '%s' "$fm" | jq -r '.template')"
   fm=$(ss_fm_json "$EX/doc-updater/agent.md")
   assert_eq 6h "$(printf '%s' "$fm" | jq -r '."dream-schedule"')"
   assert_eq copy "$(printf '%s' "$fm" | jq -r '."write-back"[0].method')"
@@ -157,12 +157,12 @@ test_template_insight_draft_and_keep() {
     'Keep the pending files of each proposal whose diff did not apply.'
 }
 
-# The journal dir ignores itself, and a bullet keeps its text, so its key stays the same.
+# The journal dir ignores itself, and a kept note keeps its text, so its key stays the same.
 test_template_journal_rules() {
   local f="$EX/daily-journal/dream/agent.md"
   has_line "$f" '/mnt/session/outputs/journal--.gitignore'
-  has_line "$f" 'The key of a bullet is its timestamp, its session ID and its text.'
-  has_line "$f" '<store>/journal/<date>-<n>.md'
+  has_line "$f" 'The key of a note is the whole line: its timestamp, its session ID and its text.'
+  has_line "$f" '<store>/notes/<date>/'
   # The collect maps the output name to the journal entry and the name .gitignore.
   load_lib
   assert_eq "0${SS_TAB}.gitignore" \
@@ -240,17 +240,83 @@ test_template_journal_scribe_event_date() {
   local f="$EX/daily-journal/scribe/agent.md"
   has_line "$f" '`<offset>` is the value of the `utc-offset:` line of the header.'
   has_line "$f" 'Never use the `date:` line of the header for `<date>`.'
-  has_line "$f" 'When the header has a `<since>` and the `<date>` is before `<since>`, write no bullet for that event.'
+  has_line "$f" 'When the header has a `<since>` and the `<date>` is before `<since>`, write no note for that event.'
   has_line "$f" 'step 7 moves the cursor over it.'
   has_line "$f" 'a summary of the instruction in about 20 words or fewer'
   assert_not_contains "$(cat "$f")" '`<date>` is the value of the `date:` line'
 }
 
-# Each date directory is its own entry, and its summary covers only that date.
+# Each date is its own entry, and its summary covers only that date.
 test_template_journal_dream_entry_per_date() {
   local f="$EX/daily-journal/dream/agent.md"
-  has_line "$f" 'Each date directory is its own entry.'
-  has_line "$f" 'The summary covers only the bullets of the date of the entry.'
+  has_line "$f" 'Each date is its own entry.'
+  has_line "$f" 'The summary covers only the notes of the date of the entry.'
+}
+
+# --- daily-journal@v3: a readable journal ---
+
+# The v3 change record names the rewrite, the move of a v2 copy and the rebuild note.
+# Positive twin: the v2 record stays.
+test_change_record_daily_journal_v3() {
+  local f="$REPO/skills/job-author/changes.md" sec
+  sec=$(awk '$0 == "## daily-journal@v3" { f = 1; next } f && /^## / { exit } f' "$f")
+  assert_ne '' "$sec"
+  assert_contains "$sec" 'rewrites the whole entry'
+  assert_contains "$sec" 'A copy at v2'
+  assert_contains "$sec" 'rebuild'
+  assert_contains "$(cat "$f")" '## daily-journal@v2'
+}
+
+# The scribe records work, not events: each note names a task and a kind, and skips the
+# routine events. It keeps the v2 date, cursor and history rules (test above).
+test_template_journal_scribe_work_notes() {
+  local f="$EX/daily-journal/scribe/agent.md"
+  has_line "$f" '`- <timestamp> [<session-id>] <task>: <kind>: <text>`'
+  has_line "$f" '`done`'
+  has_line "$f" '`decision`'
+  has_line "$f" '`open`'
+  has_line "$f" '`workflow`'
+  has_line "$f" 'Write no note for a routine event.'
+  has_line "$f" 'merge and push (Recommended)'
+  has_line "$f" '<store>/pending/<date>/<session-id>.md'
+  has_line "$f" '<store>/cursor/<session-id>'
+}
+
+# Negative twin of the work notes: the v2 rule of one bullet for each change of a file is gone.
+test_template_journal_scribe_no_event_bullets() {
+  local f="$EX/daily-journal/scribe/agent.md"
+  assert_not_contains "$(cat "$f")" 'Write one bullet for each change of a file'
+  assert_exit 0 grep -Fq 'Write no note for a routine event.' "$f"
+}
+
+# The dream rewrites the whole entry from all notes of the date, keeps the notes, moves a v2
+# entry one time and rebuilds on the note rebuild.
+test_template_journal_dream_rewrite() {
+  local f="$EX/daily-journal/dream/agent.md"
+  has_line "$f" 'Write the whole entry again from all kept notes of the date.'
+  has_line "$f" '<store>/notes/<date>/<session-id>.md'
+  has_line "$f" 'When a date has no kept notes and `<store>/journal/<date>.md` exists'
+  has_line "$f" '<store>/notes/<date>/from-v2.md'
+  has_line "$f" 'note: rebuild'
+  has_line "$f" '## Tools and workflow'
+  has_line "$f" '- Decisions:'
+  has_line "$f" '- Open:'
+  has_line "$f" 'Write no session ID, no timestamp and no tool name in the entry.'
+  has_line "$f" '# P6 — <name>'
+}
+
+# Negative twin of the rewrite: the v2 copy rule is gone.
+test_template_journal_dream_no_bullet_copy() {
+  local f="$EX/daily-journal/dream/agent.md"
+  assert_not_contains "$(cat "$f")" 'Copy each bullet with no change'
+  assert_exit 0 grep -Fq 'Write the whole entry again from all kept notes of the date.' "$f"
+}
+
+# The lead routes a rebuild dream to the dream helper also with no pending file.
+test_template_journal_lead_rebuild() {
+  local f="$EX/daily-journal/agent.md"
+  has_line "$f" 'The dream helper reads the line `note: rebuild` from the header.'
+  has_line "$EX/daily-journal/memory_store.yaml" 'the kept notes'
 }
 
 # tpl_install <root>: copy each template into <root>/.claude/agents/, with the two skills of

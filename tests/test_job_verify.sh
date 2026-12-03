@@ -367,6 +367,26 @@ test_template_drift_reminder_copy_unchanged() {
   assert_eq 0 "$(jv_n 'WARN template')" "$JV_OUT"
 }
 
+# The shipped daily-journal is at v3. A copy at v2 gets a reminder with the v3 changes only.
+# Positive twin: a copy at v3 gets no reminder.
+test_template_drift_shipped_journal_v2_to_v3() {
+  jv_repo
+  mk_skill_dirs
+  local d
+  d=$(copy_tpl daily-journal)
+  sed 's/^template: daily-journal@v.*/template: daily-journal@v2/' "$d/agent.md" > "$d/agent.md.new" && mv "$d/agent.md.new" "$d/agent.md"
+  jv "$d"
+  assert_eq 0 "$JV_RC" "$JV_OUT"
+  assert_eq 1 "$(jv_n 'WARN template')" "$JV_OUT"
+  assert_contains "$JV_OUT" 'the shipped daily-journal is at v3 and this copy is at v2'
+  assert_contains "$JV_OUT" 'v3:'
+  assert_contains "$JV_OUT" 'rebuild'
+  assert_not_contains "$JV_OUT" 'v2:'
+  sed 's/^template: daily-journal@v.*/template: daily-journal@v3/' "$d/agent.md" > "$d/agent.md.new" && mv "$d/agent.md.new" "$d/agent.md"
+  jv "$d"
+  assert_eq 0 "$(jv_n 'WARN template')" "$JV_OUT"
+}
+
 test_prompt_text_no_finding() {
   jv_repo
   mk_skill_dirs

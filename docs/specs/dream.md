@@ -33,7 +33,7 @@ rotation, and the compaction. The sender and the sync in are in the scribe spec.
 4. *(proposed)* The framework must keep no dream due-ness state and must send each scheduled dream.
 7. *(proposed)* A failed dream must leave the pending notes in the memory store, so that the next dream processes them.
 8. *(proposed)* A failure of one job pair must never block a different job pair or cause its reprocessing.
-9. *(proposed)* A job that appends output in its dream phase must write idempotently, so that a dream that runs again over the same notes never duplicates an entry.
+9. *(proposed)* A job that appends or rewrites output in its dream phase must write idempotently, so that a dream that runs again over the same notes never duplicates an entry or a fact of an entry.
 10. *(proposed)* The dream helper must run in one persistent thread of the job session, so that it keeps its understanding of the repository across dreams.
 12. *(proposed)* The framework must treat a turn as done only at `session.status_idle`, with each sent `user.message` processed. It must never read a completion line from the text of the agent.
 13. *(proposed)* A waiter that dies, or that reaches its wall-clock bound, must lose no result. The next waiter or the next scheduled trigger of the job pair must collect the results. The default bound is 30 minutes. The one exception: when the download of one file fails 3 times, the collect skips that file, and writes a WARN line to the log and one notice line.
@@ -513,7 +513,7 @@ host that runs the schedule entry. The `dream-schedule` grammar is in [[cc-sessi
 - [ ] Write a `dispatch` file with 10 unread messages for each of two Claude Code sessions of one count-form job with the count 20, and run one scheduled dream send. The event list holds one scribe `user.message` with the new transcript parts. A dream `user.message` follows only after the `session.status_idle` of that scribe turn. Each `dispatch` file holds the unread count 0 — intent 25.
 - [ ] Interrupt a dream turn. The memory list still holds the pending notes, and the next dream trigger processes them — intent 7.
 - [ ] Set `monthly-budget-usd` of job A below its ledger total, and run one dream trigger for each job. Job A gets no new `user.message`, and job B gets one — intent 8.
-- [ ] Two dreams of the daily-journal template over the same pending notes give the same journal file — intent 9.
+- [ ] Two dreams of the daily-journal template over the same pending notes give a journal file with the same set of facts, and the kept notes of the date hold no line two times — intent 9.
 - [ ] After three scribe turns and one dream turn, the thread list holds one scribe thread and one dream thread — intent 10.
 - [ ] When the event list holds a `user.message` with no `processed_at` at `session.status_idle`, the waiter waits again and does not collect — intent 12.
 - [ ] Kill the waiter during a dream turn, then run the next scheduled trigger. The manifest holds a `down` line for each output of that dream — intent 13.

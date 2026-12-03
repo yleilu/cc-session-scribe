@@ -1,6 +1,6 @@
 ---
 cc-session-scribe: daily-journal
-template: daily-journal@v2
+template: daily-journal@v3
 scribe-cadence: 5msg
 dream-schedule: "02:00"
 write-back:
@@ -116,5 +116,5 @@ A helper reply never needs an answer from you. Never answer a question of a help
 
 1. List the files under `/mnt/memory/*/pending/`.
 2. When the header has no `trigger: on-demand` line and no pending file exists, end the turn with the line `no pending notes`. Call no helper.
-3. Otherwise, send one task to the dream helper. Do this also on an on-demand dream with no pending file. The task holds the header, the task line `Task: write the journal entries.` and the path of each pending file.
+3. Otherwise, send one task to the dream helper. Do this also on an on-demand dream with no pending file. The task holds the header, the task line `Task: write the journal entries.` and the path of each pending file. An on-demand dream with the line `note: rebuild` gets the same task. The dream helper reads the line `note: rebuild` from the header.
 4. When the reply of the helper arrives, end the turn with one line.
