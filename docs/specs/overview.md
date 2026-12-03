@@ -117,7 +117,7 @@ keeps the responsibility that the table gives:
 | `hook.sh` | Runs the removal step and the apply gate, applies a count-form `scribe-cadence` and forks the sender | The `Stop` hook is the only event that sees a Claude Code turn and a job file change |
 | `send` | Runs the checks, uploads the changes, sends one message and forks the waiter | One send path serves the hook, the schedule entries and the plugin command |
 | `wait` | Waits for `session.status_idle`, then collects | Output files and cost exist only in the cloud until a local process reads them |
-| `apply` | Exports the job files, recovers the cloud pieces after a lost lock file, runs `ant apply`, installs the schedule entries and reports orphans | `ant apply` is the only path that creates or changes a cloud piece |
+| `apply` | Exports the job files, recovers the cloud pieces after a lost lock file, runs `ant apply`, installs the schedule entries and reports orphans. With no `ANTHROPIC_API_KEY`, it first runs itself one time again in a login shell (see *Send and collect*) | `ant apply` is the only path that creates or changes a cloud piece |
 | `credential` | Reads one secret from stdin or from a named environment variable, adds it to the vault of the job pair, then runs the rotation step. It never reads the Keychain | A credential must never go into a file, and `ant apply` never manages a credential |
 | `schedule` | Installs, updates, removes and lists the schedule entries of a job pair, on the scheduler of the platform | Only one command may call the scheduler (see *Schedule entries*) |
 | `/cc-session-scribe:run` | Runs one of the two phases early, for one job | The user needs a way to run a phase outside its schedule |
@@ -481,6 +481,17 @@ that still finds `ANTHROPIC_API_KEY` empty sends nothing. It writes the reason t
 notice line that says that a login shell found no key (or that no login shell ran), and names the profile files (see *Schedule
 entries*).
 
+The `apply` program (the plan, `--yes` and `--background`) reads the key the same way. The
+background apply gets the environment of the `Stop` hook, and the foreground apply gets the
+environment of the Bash tool of Claude Code. Both can lack the key. So an `apply` that finds
+`ANTHROPIC_API_KEY` empty, before any other work, runs itself one time again in a login shell. It
+follows the rules of the sender: the same list of `$SHELL` names, `SS_LOGIN_ENV=1` to stop a second
+run, the same arguments and stdout, no stdin, and one `apply-login-env` line in the log with no
+value. Both programs use one shared function for this run. An `apply` that still finds the key
+empty calls `ant` never. The background apply writes the reason to the log and one notice line, with the same
+wording style as the sender, then exits. It keeps the old `jobs` row, so the next `Stop` hook tries
+again. The foreground apply prints the reason to stderr and exits with code 1.
+
 The waiter is bash plus `ant`. It is never a `claude` process. It waits for the turn, then
 collects. The collect, its wall-clock bound and the write-back are in
 [[cc-session-scribe/docs/specs/dream|dream]] → *Collect* and *Write-back*.
@@ -566,7 +577,9 @@ project root, for each declared credential that is not set. It also names the `a
 command, for a user who changes the services of the job instead. The services and the vault are in [[cc-session-scribe/docs/specs/job-agent|the
 job-agent spec]].
 
-**The background apply** runs under the apply lock:
+**The background apply** gets the environment of the `Stop` hook. Before any step, it does the
+one-time login-shell run of the sender (see *Send and collect*). When the key is still empty, it
+runs no step and calls `ant` never. Then it runs under the apply lock:
 
 1. Export each job file to the export dir of the job pair, `~/.cc-session-scribe/export/<project-id>/<job>/`:
    `git show HEAD:<path>` for the `git` source, a copy for the `disk` source. Read the job hash of
