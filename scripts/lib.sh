@@ -98,6 +98,30 @@ ss_log() {
   printf '%s\n' "$line" >> "$SS_LOG" 2>/dev/null || true
 }
 
+# ss_login_reexec <log-tag> <script> [args...]: the one-time login-shell run (overview spec ->
+# Send and collect). With ANTHROPIC_API_KEY empty and SS_LOGIN_ENV unset, run <script> again as
+# $SHELL -lc, with the same arguments and stdout and no stdin. SS_LOGIN_ENV=1 stops a second run.
+# SS_LOGIN_RAN=1 tells the new run that a login shell ran. Only a POSIX shell name runs: fish or
+# csh would parse the script wrong. On a failed exec, it returns with SS_LOGIN_RAN unset.
+ss_login_reexec() {
+  local tag=$1
+  shift
+  [ -z "${ANTHROPIC_API_KEY:-}" ] && [ -z "${SS_LOGIN_ENV:-}" ] || return 0
+  case "${SHELL:-/bin/sh}" in
+    */sh | */bash | */zsh | */dash | */ksh | */ash | sh | bash | zsh | dash | ksh | ash) ;;
+    *) return 0 ;;
+  esac
+  SS_LOGIN_ENV=1 SS_LOGIN_RAN=1
+  export SS_LOGIN_ENV SS_LOGIN_RAN
+  ss_log - - "$tag"
+  shopt -s execfail
+  # No stdin: on the on-demand path the login shell would inherit the terminal.
+  exec "${SHELL:-/bin/sh}" -lc 'exec "$0" "$@"' "$@" </dev/null
+  # The exec failed: no login shell ran.
+  unset SS_LOGIN_RAN
+  return 0
+}
+
 # --- Text checks ---
 SS_TAB=$(printf '\t')
 SS_NL='

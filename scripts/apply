@@ -10,6 +10,11 @@ set -uo pipefail
 SS_SELF_DIR="$(cd "$(dirname "$0")" && pwd)"
 . "$SS_SELF_DIR/lib.sh"
 
+# The Stop hook and the Bash tool of Claude Code can lack a key that a login profile exports.
+# With no key, apply runs itself one time in a login shell, before any other work (the same rule
+# as the sender, docs/specs/overview.md -> Send and collect).
+ss_login_reexec apply-login-env "$0" "$@"
+
 AP_BG=0 AP_PID=- AP_JOB=- AP_ROOT='' AP_JD='' AP_ED='' AP_SOURCE='' AP_KEYS=''
 AP_FILES=''          # the files that ant apply names, one per line
 AP_OMIT_STORE=0      # 1: leave src/memory_store.yaml out (D15)
@@ -382,6 +387,20 @@ do_yes() {
   [ "$rc" = 0 ] || { err "a schedule entry failed"; return 1; }
 }
 
+# _no_key: the reason that apply calls no ant. Background: a log line and a notice line.
+# Foreground: stderr. The caller exits.
+_no_key() {
+  local why="ANTHROPIC_API_KEY is empty for the apply, and no login shell ran, so it ran nothing."
+  [ -z "${SS_LOGIN_RAN:-}" ] || why="A login shell found no ANTHROPIC_API_KEY for the apply, so it ran nothing."
+  why="$why Export the key in a file that every zsh reads, ~/.zshenv or ~/.zprofile, or for bash in ~/.bash_profile or ~/.profile."
+  ss_log "$AP_PID" "$AP_JOB" apply-skip reason=no-api-key
+  if [ "$AP_BG" = 1 ]; then
+    ss_wb_error "$AP_PID" "$AP_JOB" "$why"
+  else
+    printf 'apply: %s\n' "$why" >&2
+  fi
+}
+
 # --- Main ---
 case "${1:-}" in
   --background)
@@ -401,6 +420,11 @@ case "${1:-}" in
     _find_job "$PWD" "$1" || { echo "apply: no job $1 in $PWD" >&2; exit 2; }
     ;;
 esac
+
+if [ -z "${ANTHROPIC_API_KEY:-}" ]; then
+  _no_key
+  exit 1
+fi
 
 AP_LOCK="apply.$AP_PID.$AP_JOB"
 if ! ss_lock_take "$AP_LOCK" "$SS_LOCK_WAIT"; then

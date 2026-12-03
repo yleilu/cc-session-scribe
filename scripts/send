@@ -19,20 +19,7 @@ SS_SELF_DIR="$(cd "$(dirname "$0")" && pwd)"
 # profile exports. With no key, send runs itself one time in a login shell, with the same
 # arguments, stdin and stdout. SS_LOGIN_ENV stops a second run. The workspace comes with the key.
 # Only a POSIX shell runs the script: fish or csh would parse it wrong and end the send silently.
-if [ -z "${ANTHROPIC_API_KEY:-}" ] && [ -z "${SS_LOGIN_ENV:-}" ]; then
-  case "${SHELL:-/bin/sh}" in
-    */sh | */bash | */zsh | */dash | */ksh | */ash | sh | bash | zsh | dash | ksh | ash)
-      SS_LOGIN_ENV=1 SS_LOGIN_RAN=1
-      export SS_LOGIN_ENV SS_LOGIN_RAN
-      ss_log - - send-login-env
-      shopt -s execfail
-      # No stdin: on the on-demand path the login shell would inherit the terminal.
-      exec "${SHELL:-/bin/sh}" -lc 'exec "$0" "$@"' "$0" "$@" </dev/null
-      # The exec failed: no login shell ran.
-      unset SS_LOGIN_RAN
-      ;;
-  esac
-fi
+ss_login_reexec send-login-env "$0" "$@"
 
 usage() {
   echo 'usage: send <project-root> <job> <scribe|dream> [--cc-session <id> --lines <n>] [--trigger on-demand] [--note <text>] [--continue] [--after-flush]' >&2

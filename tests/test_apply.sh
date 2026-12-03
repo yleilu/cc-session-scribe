@@ -472,3 +472,94 @@ test_plan_yes_line_quotes_job() {
   setup_apply
   assert_contains "$(apply_cmd j)" "apply' 'j' --yes"
 }
+
+# --- No API key: one login-shell run, then a notice or an error, never an ant call ---
+
+apply_login_count() { grep -c ' apply-login-env' "$SS_LOG" 2>/dev/null || true; }
+stub_key_log() {
+  # the stub ant records its environment key in no file, so a wrapper marks the key it saw
+  mkdir -p "$HOME/keybin"
+  printf '#!/bin/sh\nprintf "%%s\\n" "${ANTHROPIC_API_KEY:-}" >> "%s/ant-key.log"\nexec "%s/tests/stub/ant" "$@"\n' "$HOME" "$REPO" > "$HOME/keybin/ant"
+  chmod +x "$HOME/keybin/ant"
+  PATH="$HOME/keybin:$PATH"
+  export PATH
+}
+
+test_background_login_shell_supplies_key() {
+  setup_apply
+  stub_key_log
+  fake_login_shell 'export ANTHROPIC_API_KEY=from-profile'
+  ANTHROPIC_API_KEY='' apply_cmd --background "$HOME/r" j
+  assert_eq 1 "$(shell_calls)"
+  assert_eq 1 "$(apply_login_count)"
+  assert_eq 1 "$(stub_ant_count apply)"
+  assert_contains "$(cat "$HOME/ant-key.log")" 'from-profile'
+  assert_eq applied "$(row_col 4)"
+  assert_not_contains "$(cat "$SS_LOG")" 'from-profile'
+}
+
+test_background_no_key_writes_notice_and_keeps_row() {
+  setup_apply
+  fake_login_shell ':'
+  ss_jobs_set "$PID" j state=asked
+  ANTHROPIC_API_KEY='' apply_cmd --background "$HOME/r" j || true
+  assert_eq 0 "$(stub_ant_count apply)"
+  assert_eq 1 "$(apply_login_count)"
+  assert_eq 1 "$(wc -l < "$SS_STATE_DIR/$PID/j/notice" | tr -d ' ')"
+  assert_contains "$(cat "$SS_STATE_DIR/$PID/j/notice")" 'login shell found no ANTHROPIC_API_KEY'
+  assert_contains "$(cat "$SS_STATE_DIR/$PID/j/notice")" '~/.zshenv'
+  assert_contains "$(cat "$SS_LOG")" 'reason=no-api-key'
+  assert_eq asked "$(row_col 4)"
+  # positive: with a key in the environment, the same call applies
+  ANTHROPIC_API_KEY=k apply_cmd --background "$HOME/r" j
+  assert_eq 1 "$(stub_ant_count apply)"
+}
+
+test_foreground_no_key_names_cause_and_exits_1() {
+  setup_apply
+  fake_login_shell ':'
+  local rc=0
+  ANTHROPIC_API_KEY='' apply_cmd j --yes > /dev/null 2> "$HOME/err" || rc=$?
+  assert_eq 1 "$rc"
+  assert_eq 0 "$(stub_ant_count apply)"
+  assert_contains "$(cat "$HOME/err")" 'ANTHROPIC_API_KEY'
+  # the plan form needs the key too
+  rc=0
+  ANTHROPIC_API_KEY='' apply_cmd j > /dev/null 2>&1 || rc=$?
+  assert_eq 1 "$rc"
+  assert_eq 0 "$(stub_ant_count apply)"
+  # positive: with a key, the plan runs
+  ANTHROPIC_API_KEY=k apply_cmd j > /dev/null
+  assert_eq 1 "$(stub_ant_count apply)"
+}
+
+test_foreground_login_shell_supplies_key() {
+  setup_apply
+  fake_login_shell 'export ANTHROPIC_API_KEY=from-profile'
+  ANTHROPIC_API_KEY='' apply_cmd j --yes > /dev/null
+  assert_eq 1 "$(shell_calls)"
+  assert_eq 1 "$(stub_ant_count apply)"
+}
+
+test_apply_login_env_guard_stops_rerun() {
+  setup_apply
+  fake_login_shell 'export ANTHROPIC_API_KEY=from-profile'
+  ANTHROPIC_API_KEY='' SS_LOGIN_ENV=1 apply_cmd --background "$HOME/r" j || true
+  assert_eq 0 "$(shell_calls)"
+  assert_eq 0 "$(stub_ant_count apply)"
+  assert_contains "$(cat "$SS_STATE_DIR/$PID/j/notice")" 'no login shell ran'
+  # positive: a key in the environment never starts the login shell
+  apply_cmd --background "$HOME/r" j
+  assert_eq 0 "$(shell_calls)"
+  assert_eq 1 "$(stub_ant_count apply)"
+}
+
+test_apply_login_shell_gets_no_stdin_and_keeps_arguments() {
+  setup_apply
+  fake_login_shell 'cat > "$HOME/fake-shell.stdin"; export ANTHROPIC_API_KEY=from-profile'
+  printf 'typed\n' | ANTHROPIC_API_KEY='' apply_cmd j --yes > "$HOME/out"
+  assert_eq 0 "$(wc -c < "$HOME/fake-shell.stdin" | tr -d ' ')"
+  assert_eq 1 "$(stub_ant_count apply)"
+  assert_contains "$(stub_ant_argv apply 1)" '"--yes"'
+  assert_contains "$(cat "$HOME/out")" 'created'
+}

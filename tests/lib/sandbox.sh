@@ -265,12 +265,31 @@ stub_lists_with_names() {
 setup_apply() {
   setup_export
   SS_SCHED_BACKEND=cron
-  export SS_SCHED_BACKEND
+  # A placeholder key: apply reads the key from the environment (a test of no key clears it).
+  ANTHROPIC_API_KEY=test-placeholder
+  export SS_SCHED_BACKEND ANTHROPIC_API_KEY
   mk_lockfile_for "$PID" j 1 -
   stub_ant_default apply "$(fixture apply-yes.txt)"
   cd "$HOME/r"
 }
 
+# fake_login_shell <exports>: a $SHELL stub. It records its arguments, runs <exports> (shell text)
+# as the login profile, then runs the -lc script like a login shell.
+fake_login_shell() {
+  cat > "$HOME/zsh" <<EOF
+#!/usr/bin/env bash
+printf '%s\n' "\$*" >> "$HOME/fake-shell.calls"
+$1
+shift
+s=\$1
+shift
+exec bash -c "\$s" "\$@"
+EOF
+  chmod +x "$HOME/zsh"
+  SHELL="$HOME/zsh"
+  export SHELL
+}
+shell_calls() { { cat "$HOME/fake-shell.calls" 2>/dev/null || true; } | wc -l | tr -d ' '; }
 # setup_cred: setup_apply, then a committed lead with the service linear (credential
 # "env:LINEAR_API_KEY", host api.linear.app), the lock file with the vault vlt_01TEST1 and the
 # state needs-credential. The create reply is credential-create.json. The cwd is $HOME/r.

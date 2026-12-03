@@ -820,23 +820,6 @@ test_send_failed_send_keeps_orphans_of_other_sessions() {
 
 # --- No API key: a notice line, no send (final fix wave item 21) ---
 
-# fake_login_shell <exports>: a $SHELL stub. It records its arguments, runs <exports> (shell text)
-# as the login profile, then runs the -lc script like a login shell.
-fake_login_shell() {
-  cat > "$HOME/zsh" <<EOF
-#!/usr/bin/env bash
-printf '%s\n' "\$*" >> "$HOME/fake-shell.calls"
-$1
-shift
-s=\$1
-shift
-exec bash -c "\$s" "\$@"
-EOF
-  chmod +x "$HOME/zsh"
-  SHELL="$HOME/zsh"
-  export SHELL
-}
-shell_calls() { { cat "$HOME/fake-shell.calls" 2>/dev/null || true; } | wc -l | tr -d ' '; }
 login_env_count() { grep -c ' send-login-env' "$SS_LOG" 2>/dev/null || true; }
 
 test_send_no_api_key_writes_notice() {
