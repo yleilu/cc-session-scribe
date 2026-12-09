@@ -396,7 +396,7 @@ test_templates_installed_make_jobs_rows() {
 test_template_task_form_rule() {
   local j
   for j in $TPL_JOBS; do
-    has_line "$EX/$j/agent.md" 'Copy each header line character by character, from `phase:` to the last `uploads:` line.'
+    has_line "$EX/$j/agent.md" 'Copy each header line character by character, from `phase:` to the last header line. A scribe or dream header ends with `uploads:`. A handoff header ends with `threads:`.'
     has_line "$EX/$j/agent.md" 'Write each path on its own line. Write no bullet, no label and no comment.'
     has_line "$EX/$j/agent.md" 'Write no other line. Write no label, no note about step 1, no explanation and no instruction.'
     has_line "$EX/$j/agent.md" 'Example of a scribe task:'

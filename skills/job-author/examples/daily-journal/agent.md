@@ -48,7 +48,7 @@ Each message starts with a header:
 
 ## Your handoff note
 
-Your handoff note is `/mnt/memory/*/handoff/lead.md`. The framework starts your session again with an empty context after a handoff message that names `lead`.
+Your handoff note is `/mnt/memory/*/handoff/lead.md`. `/mnt/memory/*/` is the one store directory. Find its real path before you write the note. The framework starts your session again with an empty context after a handoff message that names `lead`.
 
 When this message is the first message of this session, read your handoff note first, when the file exists. Then do step 1.
 
@@ -88,7 +88,7 @@ Each task that you send is plain text in this exact form. It holds no other text
 <one path on each line>
 ```
 
-- Copy each header line character by character, from `phase:` to the last `uploads:` line. Do not reword, sort or remove a line.
+- Copy each header line character by character, from `phase:` to the last header line. A scribe or dream header ends with `uploads:`. A handoff header ends with `threads:`. Do not reword, sort or remove a line.
 - Write each path on its own line. Write no bullet, no label and no comment.
 - When the phase step names no path, end the task after the task line. Do not write "none".
 - Write no other line. Write no label, no note about step 1, no explanation and no instruction.
