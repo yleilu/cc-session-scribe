@@ -515,7 +515,12 @@ compact: {lead: 150000, scribe: 80000, dream: 80000}
 
 **The compaction step.** The waiter runs the compaction step after the collect of each scribe turn
 and each dream turn, when it holds no lock. It runs no compaction step after a handoff turn. The
-step:
+step works only on the current session of the job pair. A rotation can collect the session of the
+waiter and clear `session-id` while the waiter waits, and a handoff turn in that old session gets no
+collect. So the step reads the `session-id` of the `jobs` row two times: before step 1, and again
+after step 5, under the sender lock. The rotation step also holds the sender lock, so the second
+read is final. When the `session-id` differs from the session of the waiter, the step writes
+`compact-skip reason=rotated` to the log, releases the lock when it holds it, and stops. The step:
 
 1. Read the context size of each thread that `compact` names, from the thread list and the thread
    events. A helper thread matches a helper by the last part of its agent name. The primary thread

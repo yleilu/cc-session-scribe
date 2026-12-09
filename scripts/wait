@@ -190,6 +190,14 @@ _compact_end() {
   W_LOCK=''
 }
 
+# _compact_current: exit 0 when the jobs row still names the session of the waiter. A rotation
+# collects the old session one time and clears session-id, so a handoff turn there gets no collect.
+_compact_current() {
+  local row
+  row=$(ss_jobs_get "$W_PID" "$W_JOB") || return 1
+  [ "$(printf '%s\n' "$row" | cut -f5)" = "$W_SID" ]
+}
+
 # _compact: the compaction step (dream -> Compaction). A lead with no compact key costs no ant
 # call. The waiter sends the handoff message and waits for the handoff turn itself, so no second
 # waiter runs and no compaction step follows a handoff turn.
@@ -198,6 +206,10 @@ _compact() {
   keys=$(ss_job_set "$W_ROOT" 2>/dev/null | awk -F'\t' -v j="$W_JOB" '($1 "") == (j "") { print; exit }' | cut -f6-)
   compact=$(printf '%s' "$keys" | jq -c '.compact // empty | select(type == "object" and length > 0)' 2>/dev/null) || compact=''
   [ -n "$compact" ] || return 0
+  if ! _compact_current; then
+    ss_log "$W_PID" "$W_JOB" compact-skip reason=rotated "session=$W_SID"
+    return 0
+  fi
   # Steps 1 to 3: the threads of the step.
   if ! plan=$(ss_compact_plan "$W_SID" "$compact"); then
     ss_log "$W_PID" "$W_JOB" compact-skip reason=threads-failed "session=$W_SID"
@@ -219,6 +231,12 @@ _compact() {
     return 0
   fi
   W_LOCK="send.$W_PID.$W_JOB"
+  # The second read, under the sender lock: the rotation step also holds this lock.
+  if ! _compact_current; then
+    ss_log "$W_PID" "$W_JOB" compact-skip reason=rotated "session=$W_SID"
+    _compact_end -
+    return 0
+  fi
   # Step 6: the handoff message.
   if ! out=$(printf '%s\n' "$plan" | ss_handoff_message | jq -Rsc '{type: "user.message", content: [{type: "text", text: .}]}') \
     || ! out=$(ss_ant beta:sessions:events send --session-id "$W_SID" --event "$out" --format json); then

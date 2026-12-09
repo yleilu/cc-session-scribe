@@ -291,6 +291,11 @@ case " $* " in
     cat "$HOME/.stub/tev/$t.jsonl" 2>/dev/null
     exit 0 ;;
   *" beta:sessions:threads list "*)
+    if [ -f "$HOME/.stub/rotate" ]; then
+      r=$(cat "$HOME/.stub/rotate")
+      rm -f "$HOME/.stub/rotate"
+      ( . "$REPO/scripts/lib.sh"; ss_jobs_set "$r" j session-id=sesn_01TESTNEW ) </dev/null >/dev/null 2>&1
+    fi
     if [ -f "$HOME/.stub/hold" ]; then
       n=$(cat "$HOME/.stub/hold")
       rm -f "$HOME/.stub/hold"
@@ -402,6 +407,43 @@ test_compact_lead_over() {
   assert_eq 2 "$(stub_ant_count beta:sessions:threads.archive)"
   assert_not_contains "$(jq -c 'select(.key == "beta:sessions:threads.archive") | .argv' "$STUB_ANT_LOG")" sthr_01TESTL
   assert_contains "$(log_text)" 'compact-handoff threads=lead,scribe,dream sizes=lead:30000,scribe:-,dream:- session=sesn_01TEST2'
+}
+
+# A rotation already cleared the session of the waiter: a skip line, no thread call, no message.
+# Positive control: the turn was collected. The twin: test_compact_helper_over.
+test_compact_rotated_before() {
+  setup_wait
+  compact_job '{scribe: 20000}'
+  stub_compact
+  threads lead:sthr_01TESTL scribe:sthr_01TESTS
+  thread_size sthr_01TESTS 25000
+  ss_jobs_set "$PID" j session-id=sesn_01TESTNEW
+  wait_r scribe - 0
+  assert_eq 1 "$(list_calls)"
+  assert_eq 0 "$(stub_ant_count beta:sessions:threads.list)"
+  assert_eq 0 "$(stub_ant_count beta:sessions:events.send)"
+  assert_eq 0 "$(stub_ant_count beta:sessions:threads.archive)"
+  assert_contains "$(log_text)" 'compact-skip reason=rotated session=sesn_01TEST2'
+  assert_eq '' "$(rotate_pending)"
+}
+
+# A rotation clears the session after the first read and before the sender lock: the second read,
+# under the lock, stops the step. No message, no archive, no rotate-pending, and the lock is free.
+test_compact_rotated_before_lock() {
+  setup_wait
+  compact_job '{lead: 20000}'
+  stub_compact
+  threads lead:sthr_01TESTL scribe:sthr_01TESTS
+  thread_size sthr_01TESTL 30000
+  printf '%s' "$PID" > "$HOME/.stub/rotate"
+  wait_r scribe - 0
+  assert_eq 1 "$(stub_ant_count beta:sessions:threads.list)"
+  assert_eq 0 "$(stub_ant_count beta:sessions:events.send)"
+  assert_eq 0 "$(stub_ant_count beta:sessions:threads.archive)"
+  assert_contains "$(log_text)" 'compact-skip reason=rotated session=sesn_01TEST2'
+  assert_not_contains "$(log_text)" WARN
+  assert_eq '' "$(rotate_pending)"
+  assert_no_file "$SS_LOCKS_DIR/send.$PID.j"
 }
 
 # Under each threshold: one thread list, no message, no archive.
