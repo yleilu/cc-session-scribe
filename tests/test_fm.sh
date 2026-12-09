@@ -17,7 +17,7 @@ test_fm_json_scalars_lists_maps() {
   assert_eq '~/notes dir' "$(printf '%s' "$j" | jq -r '.sync[1]')"
   assert_eq '<project-root>/daily-journal' "$(printf '%s' "$j" | jq -r '."write-back"[0].to')"
   assert_eq 'https://mcp.linear.app/mcp' "$(printf '%s' "$j" | jq -r '.services[0].mcp')"
-  assert_eq 50% "$(printf '%s' "$j" | jq -r '."compact-at"')"
+  assert_eq 80000 "$(printf '%s' "$j" | jq -r '.compact.scribe')"
   assert_eq 'secrets/*' "$(printf '%s' "$j" | jq -r '.deny[0]')"
   assert_eq 3 "$(printf '%s' "$j" | jq -r '.skills | length')"
 }
@@ -30,7 +30,20 @@ test_fm_json_ignores_cloud_and_extra_keys() {
   assert_eq null "$(printf '%s' "$j" | jq -c '.tools')"
   assert_eq null "$(printf '%s' "$j" | jq -c '.foo')"
   # positive: a framework key of the same file is read
-  assert_eq true "$(printf '%s' "$j" | jq -r '."compact-after-dream"')"
+  assert_eq 150000 "$(printf '%s' "$j" | jq -r '.compact.lead')"
+}
+
+# compact is the one key with a flow map value. A block map and a flow map of a different key
+# stay unreadable.
+test_fm_json_compact_map() {
+  load_lib
+  local f="$HOME/lead.md"
+  printf -- '---\ncompact: {lead: 150000, scribe: 80000}\n---\n' > "$f"
+  assert_eq '{"lead":"150000","scribe":"80000"}' "$(ss_fm_json "$f" | jq -c .compact)"
+  printf -- '---\ncompact:\n  lead: 150000\n---\n' > "$f"
+  assert_exit 3 ss_fm_json "$f"
+  printf -- '---\nsync: {lead: 1}\n---\n' > "$f"
+  assert_exit 3 ss_fm_json "$f"
 }
 
 test_fm_json_unreadable_form_fails() {
@@ -196,7 +209,7 @@ test_schedule_grammar() {
 
 test_fw_keys_list() {
   load_lib
-  assert_eq 'cc-session-scribe scribe-cadence dream-schedule worktrees history-days sync write-back skills services compact-after-dream compact-at session-budget-usd monthly-budget-usd template deny' "$SS_FW_KEYS"
+  assert_eq 'cc-session-scribe scribe-cadence dream-schedule worktrees history-days sync write-back skills services compact session-budget-usd monthly-budget-usd template deny' "$SS_FW_KEYS"
 }
 
 test_fm_noframework_key_forms_end_block() {

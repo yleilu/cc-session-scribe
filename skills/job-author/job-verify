@@ -346,6 +346,21 @@ if [ "$lead_ok" = 1 ]; then
     esac
     _jv_say ERROR roster "the roster path $line is not ./<helper>/agent.md"
   done <<< "$(printf '%s\n' "$blk" | _jv_roster_paths)"
+  # Compact: each name is lead or a helper of the roster, each threshold a positive integer.
+  if [ "$(printf '%s' "$fm" | jq -r 'has("compact")')" = true ]; then
+    helpers=$(printf '%s\n' "$blk" | _jv_roster_paths | sed -n 's|^\./\([^/]*\)/agent\.md$|\1|p')
+    out=$(printf '%s' "$fm" | jq -r --arg h "$helpers" '
+      ($h | split("\n") | map(select(. != "")) + ["lead"]) as $names
+      | .compact
+      | if type != "object" then "E compact is not a map of a thread name to a threshold"
+        else to_entries[]
+          | (if (.key | IN($names[])) then empty
+             else "E the name \(.key) is not lead and not a helper of the roster" end),
+            (if (.value | type) == "string" and (.value | test("^[1-9][0-9]*$")) then empty
+             else "E the threshold of \(.key) is not a positive integer" end)
+        end')
+    _jv_lines ERROR compact E "$out"
+  fi
   for k in workflows inline_agents; do
     case $(printf '%s\n' "$blk" | _jv_enabled "$k") in
       yes) _jv_say FLAG "$k" "the lead turns $k on" ;;

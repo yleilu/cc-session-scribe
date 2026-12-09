@@ -45,7 +45,7 @@ test_skill_defines_root_and_oauth_input() {
   assert_contains "$body" 'two levels above this skill directory'
   assert_contains "$body" 'mcp_oauth'
   assert_contains "$body" 'JSON object on stdin'
-  assert_contains "$body" 'when a client can trigger the native compaction'
+  assert_contains "$body" '`compact`: a map from a thread name'
 }
 
 # --- Rules for any job (final fix wave items 14, 15) ---

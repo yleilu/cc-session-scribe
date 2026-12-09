@@ -529,3 +529,18 @@ test_history_days_value_errors() {
   jv_clean "$(jv_job 'history-days: 7')"
   jv_clean "$(jv_job 'history-days: 365')"
 }
+
+# Compact: each name is lead or a helper of the roster, each threshold a positive integer.
+test_compact_errors() {
+  local bad
+  jv_repo
+  for bad in '{lead: 150000, dream: 80000}' '{scribe: 0}' '{lead: -5}' '{scribe: 8.5}' \
+    '{lead: abc}' '{scribe: [1]}' '{scribe: 080000}' '[lead]' 'lead'; do
+    jv "$(jv_job "compact: $bad")"
+    assert_eq 1 "$JV_RC" "compact: $bad $JV_OUT"
+    assert_eq 1 "$(jv_n 'ERROR compact')" "compact: $bad $JV_OUT"
+  done
+  # positive: lead and a roster helper with positive integers
+  jv_clean "$(jv_job 'compact: {lead: 150000, scribe: 80000}')"
+  jv_clean "$(jv_job 'compact: {scribe: 1}')"
+}

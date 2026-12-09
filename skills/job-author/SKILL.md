@@ -57,8 +57,7 @@ Bash reads only the framework keys of the lead frontmatter. It ignores each othe
 - `write-back`: a list of `{from, to, method}` entries. Each entry is an opt-in.
 - `skills`: the declared skills, by name.
 - `services`: the third-party services. Each entry is an opt-in.
-- `compact-after-dream`: `true` compacts the dream helper thread after each dream, when a client can trigger the native compaction.
-- `compact-at`: the context fill that starts a compaction, for example `50%`. The same condition applies.
+- `compact`: a map from a thread name (`lead` or a helper name of the roster) to a threshold in tokens, for example `{lead: 150000, scribe: 80000}`. A thread at or above its threshold writes its handoff note, then starts again with an empty context. With no key, the framework compacts no thread.
 - `session-budget-usd`: the budget of each job session. The default is 20.
 - `monthly-budget-usd`: the monthly budget of the job pair. No default.
 - `template`: the source template and its version.

@@ -24,8 +24,7 @@ services:
     credential: env:LINEAR_API_KEY
     hosts: [api.linear.app]
 
-compact-after-dream: true
-compact-at: 50%
+compact: {lead: 150000, scribe: 80000}
 session-budget-usd: 20
 monthly-budget-usd: 40
 deny: [secrets/*, "*.pem2"]

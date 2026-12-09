@@ -5,7 +5,7 @@
 # docs/specs/job-agent.md (framework keys). The awk programs use only POSIX awk.
 # They hold no single quote: a single quote in awk text is written as \047.
 
-SS_FW_KEYS="cc-session-scribe scribe-cadence dream-schedule worktrees history-days sync write-back skills services compact-after-dream compact-at session-budget-usd monthly-budget-usd template deny"
+SS_FW_KEYS="cc-session-scribe scribe-cadence dream-schedule worktrees history-days sync write-back skills services compact session-budget-usd monthly-budget-usd template deny"
 
 # The reader. Input: the frontmatter block on stdin. Output: one JSON object per
 # framework key. On an unreadable form: "ERR: <reason>" on stdout and exit 3.
@@ -151,8 +151,11 @@ function value_top(text,   c, v) {
   skipws()
   c = substr(S, P, 1)
   if (c == "[") v = parse_list(1)
-  else if (c == "{") fail("a flow map is not supported as the value of a key")
-  else v = jstr(parse_scalar(0))
+  else if (c == "{") {
+    # Only compact takes a map value (job-agent -> Framework keys).
+    if (key != "compact") fail("a flow map is not supported as the value of a key")
+    v = parse_map()
+  } else v = jstr(parse_scalar(0))
   finish_line()
   return v
 }

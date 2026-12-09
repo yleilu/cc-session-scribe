@@ -126,6 +126,21 @@ test_export_lead_without_framework_keys() {
   assert_eq j "$(jq -r '.["cc-session-scribe"] // empty' "$dir/keys.json")"
 }
 
+# The export removes the compact key from the lead copy. Positive control: the source lead holds
+# the key, and keys.json holds its value.
+test_export_removes_compact() {
+  setup_export
+  local dir
+  mk_job_files "$JD" 'compact: {lead: 150000, scribe: 80000}'
+  assert_contains "$(cat "$JD/agent.md")" 'compact: {lead: 150000'
+  git -C "$HOME/r" commit -q -am 'compact key'
+  ss_export "$PID" j "$JD" git >/dev/null
+  dir=$(ss_export_dir "$PID" j)
+  assert_not_contains "$(cat "$dir/src/agent.md")" compact
+  assert_not_contains "$(cat "$dir/src/agent.md")" 150000
+  assert_eq 80000 "$(jq -r '.compact.scribe // empty' "$dir/keys.json")"
+}
+
 test_export_twice_same_dir() {
   setup_export
   local d1 d2
