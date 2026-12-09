@@ -539,7 +539,7 @@ Serves intents 1, 8 and 9.
 - **Not exercised by any fixture:** a single-phase job, a lead with no `scribe-cadence` key, the
   time form and the union form of `scribe-cadence`, the `<n>d` and anchored forms of
   `dream-schedule`, `worktrees: separate`, a `sync` path, a `services` entry, a `deny` entry, a git
-  write-back with `allow: [merge]`, the `compact-after-dream` and `compact-at` keys, and a
+  write-back with `allow: [merge]`, the `compact` key, and a
   non-default budget. Consider a fourth, smaller fixture, or explicit unit coverage in the test
   suite.
 - **The deny step of the waiter is not exercised.** Each fixture uses `always_allow`, so no tool

@@ -19,7 +19,7 @@ related:
 This spec defines the job contract, which is the job-agent of the principles and the program of the user. It defines the files of a job dir, the framework keys and the cloud fields in them, and the checks of `job-verify`. The other specs tell how the framework runs a job. This spec tells what a job is.
 
 ### Intent
-1. *(proposed)* A job must take part in the scribe pipeline, the dream pipeline or both. A job must take part in the scribe pipeline unless its lead sets `scribe-cadence: off`, and `scribe-cadence` must default to `5msg`. A job must take part in the dream pipeline only when its lead declares `dream-schedule`. A lead with `scribe-cadence: off` and no `dream-schedule` must fail `job-verify`. The framework must send to the lead only a scribe message or a dream message.
+1. *(proposed)* A job must take part in the scribe pipeline, the dream pipeline or both. A job must take part in the scribe pipeline unless its lead sets `scribe-cadence: off`, and `scribe-cadence` must default to `5msg`. A job must take part in the dream pipeline only when its lead declares `dream-schedule`. A lead with `scribe-cadence: off` and no `dream-schedule` must fail `job-verify`. The framework must send to the lead only a scribe message, a dream message or a handoff message. It must send a handoff message only for a thread that the `compact` key names.
 5. *(proposed)* A job must be one job dir `.claude/agents/<job>/`. The job dir must hold a lead `agent.md`, an `environment.yaml`, a `memory_store.yaml` and one dir with an `agent.md` for each helper.
 6. *(proposed)* The job-agent contract must stay readable both by plain bash and by an LLM, from the same plain-text frontmatter.
 7. *(proposed)* The framework must identify a job only by the `cc-session-scribe: <job>` key in the frontmatter of the lead `agent.md` of a job dir. A helper `agent.md` must never carry this key. The framework must ignore each other directory.
@@ -130,8 +130,15 @@ The lead frontmatter declares which pipelines the job takes part in:
 - A dream-only job sets `scribe-cadence: off` and declares `dream-schedule`.
 - A lead with `scribe-cadence: off` and no `dream-schedule` fails `job-verify`.
 
-The framework sends no other message kind. The plugin command starts one of the same two kinds early
-([[cc-session-scribe/docs/specs/overview|overview]] → *Plugin command*).
+*(proposed)* One more message kind is not an entry point:
+
+- **A handoff message**, only for a job that sets the `compact` key, when a thread that the key
+  names reaches its threshold ([[cc-session-scribe/docs/specs/dream|dream]] → *Compaction*). Each
+  named thread writes its handoff note. Then the framework starts each named thread again with an
+  empty context.
+
+The framework sends no other message kind. The plugin command starts one of the two entry points
+early ([[cc-session-scribe/docs/specs/overview|overview]] → *Plugin command*).
 
 **The lead** routes each message to the helpers that its prompt names. The job sets the roster: which
 helpers exist, their names, their models and their prompts. The framework knows no helper name.
@@ -145,6 +152,10 @@ For each phase, the lead prompt holds:
   framework releases each upload after the collect of that turn, so an upload that no prompt
   copies is gone from the next turn ([[cc-session-scribe/docs/specs/scribe|scribe]] → *Resource
   lifecycle*).
+- *(proposed)* For a job that sets `compact`: the route of a handoff message to each named helper,
+  the handoff note of the lead when the list names the lead, and the read of the handoff note at the
+  start of a new thread. The content, the path and the format of each note are job text
+  ([[cc-session-scribe/docs/specs/dream|dream]] → *Compaction*).
 
 The lead sends each follow-up task to the helper thread of the earlier turns. Only one level of
 delegation exists, so each chain goes through the lead. A job can check a condition before it
@@ -267,8 +278,7 @@ reads only these keys. A user can add extra keys for the own use of the user. Ba
 | `write-back` | no | A list of `{from, to, method}` entries. `from` is a name prefix: the agent writes each output of the entry as `/mnt/session/outputs/<from>--<name>`. `method` is `copy` or `git`. A `git` entry also holds `ref`, and can hold `allow: [merge]`, the permission for a merge in the local repository ([[cc-session-scribe/docs/specs/dream\|dream]] → *Write-back*) |
 | `skills` | no | The declared skills, by name, and the helpers that get each one (see *Declared skills*) |
 | `services` | no | The third-party services: name, optional MCP server, credential kind and name, hosts (see *Services and the vault*) |
-| `compact-after-dream` | no | `true` compacts the dream helper thread after each dream, when a client can trigger the native compaction (dream → *Compaction*) |
-| `compact-at` | no | The context fill that causes a native compaction, for example `50%` (dream → *Compaction*) |
+| `compact` | no | *(proposed)* A map from a thread name (`lead` or a helper name of the roster) to a threshold in tokens, a positive integer, for example `{lead: 150000, scribe: 80000}`. A thread at or above its threshold writes its handoff note, then starts again with an empty context. No default: with no key, the framework compacts no thread (dream → *Compaction*) |
 | `session-budget-usd` | no | The budget of each job session. Default 20 |
 | `monthly-budget-usd` | no | The monthly budget of the job pair. No default |
 | `template` | no | The source template and its version, for example `daily-journal@v3`. The install writes it (distribution → *Jobs from templates*) |
@@ -465,6 +475,7 @@ Errors:
 | Deny list | No `deny` entry removes a base pattern |
 | Redaction | No key tries to turn the redaction off |
 | Services | Each `credential` has one of the three forms. A `mcp_oauth` or `static_bearer` form has an `mcp` URL. An `env:` form has at least one host. No two entries have the same `name` |
+| Compact | *(proposed)* Each `compact` name is `lead` or a helper name of the roster. Each threshold is a positive integer |
 | Write-back | Each entry has `from`, `to` and a `method` of `copy` or `git`. A `git` entry has `ref`. Only a `git` entry holds `allow`, and its only value is `merge`. No `to` is in the framework state, and no `to` has a `..` part (dream → *Write-back*) |
 
 Flags, one for each opt-in that widens the safety envelope:

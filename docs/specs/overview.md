@@ -269,8 +269,8 @@ Each lock is a directory under `~/.cc-session-scribe/locks/`. The four lock kind
   - The writers of `jobs` are the hook (an `asked` row, a removed row), the apply (the hashes, the
     state and `rotate-pending`), the sender (a new `session-id` and `reset-month`), the collect of
     the waiter (`last-cost`), the rotation step (it counts `rotate-fails`, and it clears
-    `session-id`, `last-cost`, `rotate-pending` and `rotate-fails`) and the `credential` script
-    (the state and `rotate-pending`).
+    `session-id`, `last-cost`, `rotate-pending` and `rotate-fails`), the `credential` script
+    (the state and `rotate-pending`) and the compaction step of the waiter (`rotate-pending`).
   - The writers of `ledger` are the waiter and the rotation step.
 - **The project file lock** of each `claude-lock.json`. The apply takes it around each `ant apply`
   call that names the lock file of the project, and around each merge of a recovered lock file into
@@ -295,6 +295,12 @@ waiter bound, while it waits for the current turn of the old session. This cause
 - The waiter of the old session holds no lock while it waits for `session.status_idle`. When it
   then waits for the sender lock, it holds no other lock.
 - The rotation step holds no file lock while it waits.
+
+*(proposed)* The compaction step of a waiter can also hold the sender lock for up to the waiter
+bound, while it waits for the handoff turn (dream → *Compaction*). It takes the sender lock with no
+wait, after its collect, when it holds no other lock. It takes no other lock while it holds the
+sender lock, except the file lock of `jobs` for `rotate-pending`. So the reasons above also apply to
+it.
 
 **Stale locks.** Each lock directory holds a PID file of its holder: the PID and the start time of
 that process. A process that finds a lock held reads that PID file. The lock is stale in two cases:
@@ -762,7 +768,7 @@ dream spec]]).
 
 ### Compaction
 
-The compaction triggers and the rule that no new thread starts from a summary are in
+The `compact` key, the handoff message and the compaction step of the waiter are in
 [[cc-session-scribe/docs/specs/dream|dream]] → *Compaction*.
 
 ### Read scope

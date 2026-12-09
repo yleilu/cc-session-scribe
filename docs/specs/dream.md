@@ -34,7 +34,7 @@ rotation, and the compaction. The sender and the sync in are in the scribe spec.
 7. *(proposed)* A failed dream must leave the pending notes in the memory store, so that the next dream processes them.
 8. *(proposed)* A failure of one job pair must never block a different job pair or cause its reprocessing.
 9. *(proposed)* A job that appends or rewrites output in its dream phase must write idempotently, so that a dream that runs again over the same notes never duplicates an entry or a fact of an entry.
-10. *(proposed)* The dream helper must run in one persistent thread of the job session, so that it keeps its understanding of the repository across dreams.
+10. *(proposed)* The dream helper must run in one persistent thread of the job session, so that it keeps its understanding of the repository across dreams. A compaction (intent 23) can start the thread again. Then the handoff note of the job carries that understanding.
 12. *(proposed)* The framework must treat a turn as done only at `session.status_idle`, with each sent `user.message` processed. It must never read a completion line from the text of the agent.
 13. *(proposed)* A waiter that dies, or that reaches its wall-clock bound, must lose no result. The next waiter or the next scheduled trigger of the job pair must collect the results. The default bound is 30 minutes. The one exception: when the download of one file fails 3 times, the collect skips that file, and writes a WARN line to the log and one notice line.
 14. *(proposed)* The waiter must write the raw session status, the `stop_reason` and each `session.error` event of each turn to the log.
@@ -43,7 +43,7 @@ rotation, and the compaction. The sender and the sync in are in the scribe spec.
 20. The write-back must do only what the job declares in `write-back`, and the job contract must decide where a merge happens. The framework must merge in the local repository only for a git entry that grants `allow: [merge]`. With no `allow`, it must only create or fast-forward the declared ref. It must never force a ref.
 21. *(proposed)* A rotation must lose no output and no cost of the old session. The rotation step must wait for the current turn of the old session, collect that session one time, and only then clear `session-id`. The one exception: after 3 failed rotation tries for one session, the rotation step clears `session-id`, and writes a WARN line to the log and one notice line.
 22. *(proposed)* Each job pair must have one always-on job session, which its scribe messages and its dream messages share.
-23. *(proposed)* The framework must never start a new thread from a summary. It must only trigger the native compaction of a thread, as `compact-after-dream` and `compact-at` declare.
+23. *(proposed)* The framework must compact a thread only when the `compact` key of the job sets a threshold for that thread. To compact a thread, the framework must first send a handoff message, so that the thread writes its handoff note. Then it must start the thread again with an empty context: it archives the thread of a helper, and it rotates the session for the lead. The job prompts must decide the content and the place of each handoff note.
 24. The framework must catch each write-back error, for each method. On an error, it must undo its partial action, write nothing partial, write the error to the log and report it to the user. It must leave the result not written back, so that the next collect tries again. It must never guess a target and never invent a ref name.
 25. *(proposed)* A dream must see each message that the job pair observed before the dream trigger.
 
@@ -190,7 +190,8 @@ framework rule. The behavior of the template leads is in
 Serves intents 10 and 17.
 
 The dream helper runs in one persistent thread, so it keeps its understanding of the repository
-across dreams. The scribe helper and the dream helper share the container and the memory store, but
+across dreams. A compaction can start the thread again, with the handoff note of the job as its
+first context (see *Compaction*). The scribe helper and the dream helper share the container and the memory store, but
 not the conversation. A scribe message that arrives during a dream turn waits in the server queue.
 
 The roster of the lead, the order of the calls and each review step are the design of the job. The
@@ -446,7 +447,8 @@ The next send creates a new session.
 cases, the sender runs the rotation step first, then creates a new session:
 
 - The session is `terminated`.
-- The child thread count nears 25. The framework never archives a thread.
+- The child thread count nears 25. The count holds only the threads that are not archived. The
+  framework archives a thread only in the compaction step (see *Compaction*).
 
 The builder picks the margin below the thread limit. The limit of 500 file resources causes no
 rotation: the resource lifecycle keeps the count low (scribe → *Resource lifecycle*). Two more cases run the rotation step outside a send:
@@ -481,23 +483,87 @@ failure of one job pair never blocks a different job pair. The stale-lock rule i
 
 Serves intents 10 and 23.
 
-The job sets two triggers:
+*(proposed)* A thread keeps each earlier turn in its context, so its context grows in each turn.
+Turns of a job pair are usually hours apart, so the 5-minute prompt cache is gone at the start of a
+turn. Each turn then writes the whole context to the cache again, and the cost of each turn grows
+with the size of the context, not with the new content. Managed Agents compacts a thread by itself,
+but the docs do not state the threshold, and a scribe thread of 460,000 tokens showed no
+compaction. No API call triggers that compaction or sets its threshold (checked 2026-12-09). So the framework compacts a thread with the help of the job:
 
-- `compact-after-dream: true` compacts the dream helper thread after each dream.
-- `compact-at: 50%` compacts a helper thread when its context fill reaches the threshold. The waiter
-  computes the fill from the token counts of `span.model_request_end` and the context size of the
-  model of that thread.
+- **The handoff note.** The thread writes the context that it must keep into its handoff note in
+  the memory store. The job prompts decide what the note holds, its path and its format. The
+  framework never reads, writes or names the note.
+- **The restart.** The framework then starts the thread again with an empty context. The new
+  thread reads its handoff note first.
 
-A clean context is good to have, but the dream helper must keep its context. The dream helper keeps
-one persistent thread. The mechanism:
+So the handoff note does the work of a native compaction, with a threshold, a time and a content
+that the job controls.
 
-1. When a client can compact a given thread, the waiter triggers the native compaction, as
-   `compact-after-dream` and `compact-at` declare.
-2. When no client can, the framework does nothing. Managed Agents compacts a thread by itself near
-   the maximum context.
+**The key.** The `compact` key of the lead sets a threshold for each thread, in tokens:
 
-The framework never starts a new thread from a summary, because a new thread loses the context. A
-dream summary, when a job keeps one, is job-owned state.
+```yaml
+compact: {lead: 150000, scribe: 80000, dream: 80000}
+```
+
+- A name is `lead` or a helper name of the roster.
+- A thread with no entry is never compacted by the framework.
+- With no `compact` key, the framework compacts no thread.
+- The context size of a thread is the sum of `input_tokens`, `cache_creation_input_tokens` and
+  `cache_read_input_tokens` of the last `span.model_request_end` event of that thread.
+- The price of a model can change at a prompt size, for example Haiku 5.5 above 100,000 tokens.
+  A job can set its threshold below that size.
+
+**The compaction step.** The waiter runs the compaction step after the collect of each scribe turn
+and each dream turn, when it holds no lock. It runs no compaction step after a handoff turn. The
+step:
+
+1. Read the context size of each thread that `compact` names, from the thread list and the thread
+   events. A helper thread matches a helper by the last part of its agent name. The primary thread
+   is the `lead`. An archived thread does not count.
+2. When no context size is at or above its threshold, stop.
+3. When the lead is at or above its threshold, the list of the step holds the lead and each helper
+   that has a thread that is not archived, because the rotation starts each thread again. Else the
+   list holds each helper at or above its threshold.
+4. Run the budget checks of the sender. On a reached budget, write the reason to the log and stop.
+5. Take the sender lock with no wait. When a different process holds it, write
+   `compact-skip reason=sender-lock` to the log and stop. The waiter of the next turn tries again.
+6. Send one handoff message (see *The handoff message*). Write `compact-handoff` with the names and
+   the context sizes to the log.
+7. Wait for `session.status_idle`, with the waiter bound. When the turn fails (scribe → *A failed
+   turn*) or the wait reaches the bound, write a WARN line to the log, archive nothing, release the
+   lock and stop. The waiter of the next turn tries again.
+8. Archive the thread of each helper in the list with `beta:sessions:threads archive`. Write
+   `compact-archive` with the helper name and the thread ID to the log. A failed archive writes a
+   WARN line to the log, and the waiter of the next turn tries again.
+9. When the list holds the lead, write `rotate-pending` to the `jobs` row. The next send runs the
+   rotation step (see *Session lifecycle and rotation*).
+10. Release the sender lock.
+
+The next delegation of the lead to an archived helper starts a new thread with an empty context. A
+test on 2026-12-09 showed this behavior. The Managed Agents docs do not state it (see *Open
+questions*). The cost of the handoff turn goes into the ledger at the next collect, or at the
+collect of the rotation step.
+
+**The handoff message.** The header of a handoff message holds these lines, in this order:
+
+- `phase: handoff`.
+- `date:`, `time:` and `utc-offset:`, as in a scribe message (scribe → *The sender*).
+- `threads:`, the list of the names, for example `threads: [scribe]` or
+  `threads: [lead, scribe, dream]`.
+
+The text after the header says that each named thread writes its handoff note now, and that the
+framework then starts each named thread again with an empty context. The message holds no upload.
+
+**The job side.** A job that sets `compact` holds this prompt text (job-agent → *The two entry
+points and the lead*):
+
+- The lead routes a handoff message to each named helper, as a handoff task. When the list names
+  the lead, the lead also writes its own handoff note.
+- Each named thread writes its handoff note, in the path and the format of the job.
+- A new thread reads its handoff note before its first task, when the note exists.
+
+A rotation for an other cause (an apply, a credential change, a terminated session or the thread
+count) sends no handoff message.
 
 ### Time zone
 
@@ -514,7 +580,7 @@ host that runs the schedule entry. The `dream-schedule` grammar is in [[cc-sessi
 - [ ] Interrupt a dream turn. The memory list still holds the pending notes, and the next dream trigger processes them — intent 7.
 - [ ] Set `monthly-budget-usd` of job A below its ledger total, and run one dream trigger for each job. Job A gets no new `user.message`, and job B gets one — intent 8.
 - [ ] Two dreams of the daily-journal template over the same pending notes give a journal file with the same set of facts, and the kept notes of the date hold no line two times — intent 9.
-- [ ] After three scribe turns and one dream turn, the thread list holds one scribe thread and one dream thread — intent 10.
+- [ ] With no `compact` key, after three scribe turns and one dream turn, the thread list holds one scribe thread and one dream thread — intent 10.
 - [ ] When the event list holds a `user.message` with no `processed_at` at `session.status_idle`, the waiter waits again and does not collect — intent 12.
 - [ ] Kill the waiter during a dream turn, then run the next scheduled trigger. The manifest holds a `down` line for each output of that dream — intent 13.
 - [ ] Set the waiter bound to one minute, and send a long dream task. The waiter exits after one minute, the log holds the raw status, and the next trigger collects the outputs — intent 13.
@@ -543,9 +609,23 @@ host that runs the schedule entry. The `dream-schedule` grammar is in [[cc-sessi
 - [ ] Declare a copy entry with `to: "~/.cc-session-scribe/<project-id>/<job>"`, and run one dream turn that writes an output of that entry. The job dir holds no new file, the log holds the error, the `notice` file holds one line, and the manifest holds no `down` line for the output — intent 24.
 - [ ] Run one daily-journal dream that writes `/mnt/session/outputs/journal--<date>.md`. The waiter writes `<project-root>/daily-journal/<date>.md` — intent 20.
 - [ ] Run `credential set` for a job pair with a live session. After the command, `jobs` holds an empty `session-id`, and the log holds the rotation step. The next send creates a session whose `vault_ids` holds the vault of the job pair — intent 22.
-- [ ] With `compact-after-dream: true` and no native trigger, run two dream sends. No header holds a compaction field, and the thread list holds one dream thread — intent 23.
+- [ ] *(proposed)* With no `compact` key, run three scribe turns and one dream turn. The event list holds no handoff `user.message`, and the thread list holds no archived thread — intent 23.
+- [ ] *(proposed)* Set `compact: {scribe: 20000}`, and run scribe turns until the scribe thread reaches 20,000 tokens. After the collect of that turn, the event list holds one handoff `user.message` with `threads: [scribe]`, the old scribe thread is archived, and the log holds `compact-handoff` and `compact-archive`. The next scribe turn runs in a new scribe thread whose first model request holds less than 20,000 tokens — intent 23.
+- [ ] *(proposed)* Set `compact: {lead: 20000}`, and run turns until the primary thread reaches 20,000 tokens. The handoff message names the lead and each helper with a live thread, the `jobs` row holds `rotate-pending`, and the next send goes to a new session ID — intent 23.
+- [ ] *(proposed)* Hold the sender lock in a second process when a thread reaches its threshold. The log holds `compact-skip reason=sender-lock`, no handoff message goes out, and the waiter of the next turn sends it — intent 23.
+- [ ] *(proposed)* Make the handoff turn fail. The log holds a WARN line, and no thread is archived — intent 23.
 
 ## Open questions
 
 - **Flat output names.** The collect relies on the full file name of each output in the file list.
   Does the list keep each name of the form `<from>--<name>` in full?
+- **A new thread after an archive.** The compaction step relies on this behavior: after an
+  archive of a helper thread, the next delegation of the lead to that helper starts a new thread
+  with an empty context. One test on 2026-12-09 showed it. The Managed Agents docs do not state it.
+  When the platform changes it, the compaction of a helper fails.
+- **A native trigger.** When an API call can trigger the native compaction of a thread with a
+  threshold, the compaction step can use it in place of the handoff and the archive. The `compact`
+  key can stay the same.
+- **A handoff before each rotation.** A rotation for an other cause also starts each thread again,
+  with no handoff note. Must the rotation step send a handoff message first, when the job sets
+  `compact`?
