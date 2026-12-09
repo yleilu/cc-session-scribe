@@ -142,30 +142,20 @@ done
 row=$(ss_jobs_get "$PID" "$S_JOB") || row=''
 [ "$(printf '%s\n' "$row" | cut -f4)" = applied ] || skip state
 SID=$(printf '%s\n' "$row" | cut -f5)
+json=''
 if [ -n "$SID" ]; then
   if json=$(ss_session_json "$SID" 2>"$S_TMP/err"); then
     STATUS=$(ss_session_status "$json")
-    rc=0
-    ss_at_budget "$json" || rc=$?
-    case $rc in
-      0) skip session-budget "session=$SID" ;;
-      1) ;;
-      *) skip session-read "session=$SID" ;;
-    esac
   elif grep -q not_found "$S_TMP/err"; then
-    STATUS=terminated
+    STATUS=terminated json=''
   else
     skip retrieve-failed "session=$SID"
   fi
 fi
-month=$(ss_month)
-mb=$(printf '%s' "$KEYS" | jq -r '."monthly-budget-usd" // empty')
-if [ -n "$mb" ]; then
-  mb=$(ss_usd_to_cents "$mb") || skip bad-monthly-budget
-  [ "$(ss_ledger_sum "$month" "$PID" "$S_JOB")" -lt "$mb" ] || skip monthly-budget
+if why=$(ss_budget_stop "$PID" "$S_JOB" "$KEYS" "$json"); then :
+else
+  case $why in session-*) skip "$why" "session=$SID" ;; *) skip "$why" ;; esac
 fi
-cap=$(ss_usd_to_cents "$(ss_config_get monthly-cap-usd "$SS_MONTHLY_CAP_USD")") || skip bad-monthly-cap
-[ "$(ss_ledger_sum "$month")" -lt "$cap" ] || skip monthly-cap
 
 # --- Step 6: the rotation ---
 # rotate-pending: an apply or a credential command could not end its rotation.

@@ -292,6 +292,49 @@ test_child_threads() {
   assert_eq 2 "$(ss_child_threads sesn_01TEST1)"
 }
 
+# An archived child thread does not count (dream -> Session lifecycle and rotation). The archived
+# row has the form of a real row. Positive control: the two live child threads count.
+test_child_threads_skips_archived() {
+  load_lib
+  {
+    cat "$(fixture threads-s2.jsonl)"
+    echo '{"id":"sthr_01TEST9","agent":{"name":"ss-test/helper"},"parent_thread_id":"sthr_01TEST1","status":"terminated","archived_at":"2026-12-09T10:12:47.333503Z"}'
+  } | stub_ant_default beta:sessions:threads.list -
+  assert_eq 2 "$(ss_child_threads sesn_01TEST1)"
+}
+
+# model_end <id> <input> <cache-creation> <cache-read>: one span.model_request_end event.
+model_end() {
+  printf '{"id":"%s","type":"span.model_request_end","model_usage":{"input_tokens":%s,"cache_creation_input_tokens":%s,"cache_read_input_tokens":%s,"output_tokens":9}}\n' "$@"
+}
+
+# The context size is the sum of the three input fields of the last span.model_request_end.
+test_thread_size_last_request() {
+  load_lib
+  { model_end sevt_01TEST1 10 20 30; echo '{"id":"sevt_01TEST2","type":"agent.message"}'
+    model_end sevt_01TEST3 4 500 20000; echo '{"id":"sevt_01TEST4","type":"agent.message"}'; } |
+    stub_ant_default beta:sessions:threads:events.list -
+  assert_eq 20504 "$(ss_thread_size sesn_01TEST2 sthr_01TEST3)"
+  assert_contains "$(stub_ant_argv beta:sessions:threads:events.list 1)" '"--thread-id","sthr_01TEST3"'
+  assert_contains "$(stub_ant_argv beta:sessions:threads:events.list 1)" '"--session-id","sesn_01TEST2"'
+}
+
+# A thread with no model request has the size 0. A failed list is an error.
+test_thread_size_empty_and_error() {
+  load_lib
+  echo '{"id":"sevt_01TEST1","type":"agent.message"}' | stub_ant_reply beta:sessions:threads:events.list -
+  assert_eq 0 "$(ss_thread_size sesn_01TEST2 sthr_01TEST3)"
+  echo '{"error":"overloaded"}' | stub_ant_reply beta:sessions:threads:events.list - 1
+  assert_exit 1 ss_thread_size sesn_01TEST2 sthr_01TEST3
+}
+
+test_thread_archive_call() {
+  load_lib
+  ss_thread_archive sesn_01TEST2 sthr_01TEST3
+  assert_eq 1 "$(stub_ant_count beta:sessions:threads.archive)"
+  assert_contains "$(stub_ant_argv beta:sessions:threads.archive 1)" '"--session-id","sesn_01TEST2","--thread-id","sthr_01TEST3"'
+}
+
 test_events_lists_jsonl() {
   load_lib
   stub_ant_default beta:sessions:events.list "$(fixture events-s2.jsonl)"

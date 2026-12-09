@@ -343,7 +343,7 @@ ss_hash() {
 }
 
 # --- The other libs, when they exist ---
-for _ss_lib in lib-fm lib-job lib-cloud lib-collect lib-rotate lib-export lib-sync; do
+for _ss_lib in lib-fm lib-job lib-cloud lib-compact lib-collect lib-rotate lib-export lib-sync; do
   # shellcheck disable=SC1090
   [ -f "$SS_LIB_DIR/$_ss_lib.sh" ] && . "$SS_LIB_DIR/$_ss_lib.sh"
 done

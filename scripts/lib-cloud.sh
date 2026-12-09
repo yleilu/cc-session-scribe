@@ -260,11 +260,53 @@ ss_at_budget() {
   [ "$c" -ge "$b" ]
 }
 
-# ss_child_threads <sid>: the count of threads other than the primary thread.
+# ss_budget_stop <project-id> <job> <keys-json> <session-json|"">: the budget checks of the sender
+# (overview -> Budgets and the ledger): the session budget, the monthly budget of the job pair and
+# the monthly cap. An empty session JSON skips the session check. Exit 0 when no budget stops a
+# send. Exit 1 with the reason on stdout: session-budget, session-read, bad-monthly-budget,
+# monthly-budget, bad-monthly-cap or monthly-cap.
+ss_budget_stop() {
+  local rc=0 month mb cap
+  if [ -n "$4" ]; then
+    ss_at_budget "$4" || rc=$?
+    case $rc in
+      0) echo session-budget; return 1 ;;
+      1) ;;
+      *) echo session-read; return 1 ;;
+    esac
+  fi
+  month=$(ss_month)
+  mb=$(printf '%s' "$3" | jq -r '."monthly-budget-usd" // empty')
+  if [ -n "$mb" ]; then
+    mb=$(ss_usd_to_cents "$mb") || { echo bad-monthly-budget; return 1; }
+    [ "$(ss_ledger_sum "$month" "$1" "$2")" -lt "$mb" ] || { echo monthly-budget; return 1; }
+  fi
+  cap=$(ss_usd_to_cents "$(ss_config_get monthly-cap-usd "$SS_MONTHLY_CAP_USD")") || { echo bad-monthly-cap; return 1; }
+  [ "$(ss_ledger_sum "$month")" -lt "$cap" ] || { echo monthly-cap; return 1; }
+}
+
+# ss_child_threads <sid>: the count of threads other than the primary thread. An archived thread
+# does not count (dream -> Session lifecycle and rotation).
 ss_child_threads() {
   local rows
   rows=$(ss_ant_list beta:sessions:threads list --session-id "$1") || return 1
-  printf '%s\n' "$rows" | jq -s '[.[] | select(.parent_thread_id != null)] | length'
+  printf '%s\n' "$rows" | jq -s '[.[] | select(.parent_thread_id != null and .archived_at == null)] | length'
+}
+
+# ss_thread_size <sid> <thread-id>: the context size of the thread, in tokens (dream ->
+# Compaction): input_tokens, cache_creation_input_tokens and cache_read_input_tokens of the last
+# span.model_request_end of the thread, added. 0 when the thread has no model request.
+ss_thread_size() {
+  local rows
+  rows=$(ss_ant_list beta:sessions:threads:events list --session-id "$1" --thread-id "$2") || return 1
+  printf '%s\n' "$rows" | jq -s '[.[] | select(type == "object" and .type == "span.model_request_end")]
+    | last | (.model_usage // {}) as $u
+    | ($u.input_tokens // 0) + ($u.cache_creation_input_tokens // 0) + ($u.cache_read_input_tokens // 0)'
+}
+
+# ss_thread_archive <sid> <thread-id>: archive one thread of the session.
+ss_thread_archive() {
+  ss_ant beta:sessions:threads archive --session-id "$1" --thread-id "$2" --format json >/dev/null
 }
 
 # ss_events <sid>: the event list as JSONL.
