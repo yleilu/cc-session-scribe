@@ -13,7 +13,7 @@ test_skill_covers_contract() {
   assert_contains "$fm" 'description:'
   local body t k
   body=$(cat "$SK")
-  for t in 'job dir' 'multiagent' 'phase: scribe' 'phase: dream' 'job-verify' \
+  for t in 'job dir' 'multiagent' 'phase: scribe' 'phase: dream' 'phase: handoff' 'job-verify' \
            '/mnt/session/outputs/' '<from>--<name>' 'allowed_hosts' 'web_search' 'workflows' \
            'inline_agents' 'sync' 'write-back' 'allow: [merge]' 'services'; do
     assert_contains "$body" "$t"
@@ -65,4 +65,14 @@ test_skill_task_form_and_no_question_rules() {
 
 test_skill_scribe_task_excludes_parts_file() {
   assert_contains "$(cat "$SK")" 'names each `*.jsonl` file under `/workspace/transcripts/`, and never `.parts`.'
+}
+
+# --- Compaction: the job side of a job that sets compact (dream -> Compaction) ---
+
+test_skill_handoff_rules() {
+  local body
+  body=$(cat "$SK")
+  assert_contains "$body" '### The handoff message'
+  assert_contains "$body" '`threads:`'
+  assert_contains "$body" 'Haiku 5.5'
 }

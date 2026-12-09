@@ -113,7 +113,7 @@ A dream thread persists. One held thread with no such rules stops each later dre
 
 ## The scribe message and the dream message
 
-The framework sends only two message kinds to the lead. Each message starts with a header. The header lines are:
+The framework sends two message kinds to the lead. A job that sets `compact` also gets the handoff message (see *The handoff message*). Each message starts with a header. The header lines are:
 
 - `phase: scribe` or `phase: dream`.
 - `trigger: on-demand`, on a dream that the user started early.
@@ -125,6 +125,20 @@ The framework sends only two message kinds to the lead. Each message starts with
 - `uploads:`, the list of the mount paths of the uploads of the message, under `/mnt/session/uploads/`. After a failed turn, the next message lists the uploads of that turn again.
 
 A scribe message ends with the text that new files are synced, or that no new file is synced. A dream message ends with the text to run the dream of the job. Before a dream message, the framework can send one scribe message in its own turn, when the uploads hold transcript lines that no scribe message carried. The dream message follows after that turn. The lead routes by `phase`. The framework never names a cursor. Keep each cursor in the memory store, and give the instruction in the prompt.
+
+### The handoff message
+
+A thread keeps each earlier turn in its context, so the cost of each turn grows. The `compact` key sets a threshold in tokens for each thread that the framework compacts: `lead` or a helper name of the roster. After a scribe turn or a dream turn, a thread at or above its threshold gets a handoff message. The thread writes its handoff note, and then the framework starts it again with an empty context. When the lead is at its threshold, the list names the lead and each helper that has a thread, and the framework starts each of them again.
+
+The header of a handoff message holds `phase: handoff`, `date:`, `time:`, `utc-offset:` and `threads:`, the list of the thread names, for example `threads: [lead, scribe, dream]`. The message holds no upload.
+
+The framework never reads, writes or names a handoff note. A job that sets `compact` must hold this prompt text:
+
+- The lead routes a handoff message to each named helper, as a handoff task. When the list names `lead`, the lead also writes its own handoff note.
+- Each named thread writes its handoff note, in the path and the format of the job. The note holds only the context that the next thread needs and that the other store files of the job do not hold, for example open work, the meaning of names and terms, the decisions of the user and the style rules of the helper.
+- A new thread reads its handoff note before its first task, when the note exists.
+
+The templates keep each note in `<store>/handoff/<thread>.md` and set a threshold of 80000 tokens. To select a threshold, find the prompt size at which the price of the model changes, for example Haiku 5.5 above 100,000 tokens. Set the threshold below that size, with room for the growth of one turn. A job with no `compact` key gets no handoff message.
 
 ## The copy of the uploads into /workspace
 

@@ -37,6 +37,7 @@ A note from template v2 has the form `- <timestamp> [<session-id>] <text>`, with
 - `<store>/notes/<date>/from-v2.md`: the notes that you take from a v2 entry (step 1). When this file is near 100 KB, write the next notes to `<store>/notes/<date>/from-v2-<n>.md`, with `<n>` from 2.
 - `<store>/notes/<date>/from-v2.done`: one line, `done`. It is the marker of a complete move of a v2 entry (step 1).
 - `<store>/journal/<date>.md`: the journal entry of one date.
+- `<store>/handoff/dream.md`: your handoff note. See *The handoff note*.
 - `/mnt/session/outputs/journal--<date>.md`: a copy of the journal entry of the date. The framework copies it into the project.
 - `/mnt/session/outputs/journal--.gitignore`: one line, `*`. The framework copies it into the journal directory of the project, so that git ignores that directory.
 
@@ -149,6 +150,19 @@ speed. The top speed is now 200.
 - Open: the car control work and the mechanic pair work both need Studio. Set their order.
 ```
 
+## The handoff note
+
+`<store>/handoff/dream.md` is your handoff note. The framework starts your thread again with an empty context from time to time. The note keeps the context that the next thread needs.
+
+- At the first task of a thread, read your handoff note before you do the task, when the file exists. A thread has its first task when it holds no earlier task.
+- A task with the task line `Task: write your handoff note.` is a handoff task. Write your handoff note now, and do no other work. The new note replaces the earlier note.
+
+The note holds only the context that the next thread needs and that the other store files of the job do not hold. Keep it short: about 2,000 words at most. For example, keep:
+
+- Each style decision of the user about the journal, for example from a `note:` line.
+- Each thread of work that runs over many days: its task, its state and its open items.
+- The name of each task code that you found, and where you found it.
+
 ## No questions
 
 No person reads your reply during the turn, and no person answers a question. Never ask a question, never offer a choice and never wait for an answer. Each task is complete. An earlier question or hold in this thread does not apply to a new task. When the rules of this prompt do not settle a case, keep each pending file of that case, write no output for it, and name the case in one line of the reply.
@@ -160,3 +174,5 @@ A dream header can hold the line `note: <text>`. Treat the text as an extra requ
 ## The reply
 
 Reply to the lead with each date that you wrote and the count of the new notes of that date.
+
+After a handoff task, reply to the lead with the path of your handoff note, and nothing else.

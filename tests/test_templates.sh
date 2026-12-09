@@ -83,17 +83,20 @@ test_template_keys() {
   assert_eq '<project-root>/daily-journal' "$(printf '%s' "$fm" | jq -r '."write-back"[0].to')"
   assert_eq asd-ste100-patches "$(printf '%s' "$fm" | jq -r '.skills[1].name')"
   assert_eq 5msg "$(printf '%s' "$fm" | jq -r '."scribe-cadence"')"
-  assert_eq daily-journal@v3 "$(printf '%s' "$fm" | jq -r '.template')"
+  assert_eq daily-journal@v4 "$(printf '%s' "$fm" | jq -r '.template')"
+  assert_eq '{"lead":"80000","scribe":"80000","dream":"80000"}' "$(printf '%s' "$fm" | jq -c '.compact')"
   fm=$(ss_fm_json "$EX/doc-updater/agent.md")
   assert_eq 6h "$(printf '%s' "$fm" | jq -r '."dream-schedule"')"
   assert_eq copy "$(printf '%s' "$fm" | jq -r '."write-back"[0].method')"
-  assert_eq doc-updater@v1 "$(printf '%s' "$fm" | jq -r '.template')"
+  assert_eq doc-updater@v2 "$(printf '%s' "$fm" | jq -r '.template')"
+  assert_eq '{"lead":"80000","scribe":"80000","dream":"80000"}' "$(printf '%s' "$fm" | jq -c '.compact')"
   fm=$(ss_fm_json "$EX/insight-observer/agent.md")
   assert_eq git "$(printf '%s' "$fm" | jq -r '."write-back"[0].method')"
   assert_eq scribe/insight-observer "$(printf '%s' "$fm" | jq -r '."write-back"[0].ref')"
   assert_eq null "$(printf '%s' "$fm" | jq -c '."write-back"[0].allow')"
   assert_eq copy "$(printf '%s' "$fm" | jq -r '."write-back"[1].method')"
-  assert_eq insight-observer@v1 "$(printf '%s' "$fm" | jq -r '.template')"
+  assert_eq insight-observer@v2 "$(printf '%s' "$fm" | jq -r '.template')"
+  assert_eq '{"lead":"80000","scribe":"80000","dream":"80000","reviewer":"80000"}' "$(printf '%s' "$fm" | jq -c '.compact')"
   local j
   for j in $TPL_JOBS; do
     assert_eq "$j" "$(ss_fm_value "$EX/$j/agent.md" cc-session-scribe)"
@@ -437,4 +440,74 @@ test_template_doc_patch_dir_is_sub_dir() {
   load_lib
   assert_eq '~/.cc-session-scribe/<project-id>/doc-updater/patches' \
     "$(ss_fm_json "$EX/doc-updater/agent.md" | jq -r '."write-back"[0].to')"
+}
+
+# --- Compaction: the compact key and the handoff prompt text (dream -> Compaction) ---
+
+# tpl_compact_names <lead>: each thread name of the compact key of a lead, one on each line.
+tpl_compact_names() { ss_fm_json "$1" | jq -r '.compact // {} | keys_unsorted[]'; }
+
+# tpl_compact_bad <job dir>: each compact name that is not lead or a helper dir of the job.
+tpl_compact_bad() {
+  local n
+  for n in $(tpl_compact_names "$1/agent.md"); do
+    [ "$n" = lead ] || [ -f "$1/$n/agent.md" ] || printf '%s\n' "$n"
+  done
+}
+
+# Each compact name of a template is lead or a helper of its roster.
+test_template_compact_names_roster() {
+  load_lib
+  local j
+  for j in $TPL_JOBS; do
+    assert_ne '' "$(tpl_compact_names "$EX/$j/agent.md")" "$j compact"
+    assert_eq '' "$(tpl_compact_bad "$EX/$j")" "$j compact names"
+  done
+}
+
+# Positive twin: a copy with a name that is not a helper fails the same check.
+test_template_compact_names_check_is_active() {
+  load_lib
+  cp -R "$EX/daily-journal" "$HOME/dj"
+  sed 's/^compact: {lead: 80000,/compact: {lead: 80000, writer: 80000,/' "$EX/daily-journal/agent.md" > "$HOME/dj/agent.md"
+  assert_eq writer "$(tpl_compact_bad "$HOME/dj")"
+}
+
+# Each template that sets compact routes a handoff message, and each named thread has its note path.
+test_template_handoff_prompts() {
+  load_lib
+  local j n
+  for j in $TPL_JOBS; do
+    has_line "$EX/$j/agent.md" 'phase: handoff'
+    has_line "$EX/$j/agent.md" '`threads:`'
+    has_line "$EX/$j/agent.md" 'Task: write your handoff note.'
+    for n in $(tpl_compact_names "$EX/$j/agent.md"); do
+      if [ "$n" = lead ]; then
+        has_line "$EX/$j/agent.md" '/mnt/memory/*/handoff/lead.md'
+      else
+        has_line "$EX/$j/$n/agent.md" "<store>/handoff/$n.md"
+        has_line "$EX/$j/$n/agent.md" 'Task: write your handoff note.'
+      fi
+    done
+  done
+}
+
+# Positive twin: a helper prompt with no note path fails the same check.
+test_template_handoff_prompts_check_is_active() {
+  sed 's#<store>/handoff/scribe\.md#<store>/notes/scribe.md#g' "$EX/daily-journal/scribe/agent.md" > "$HOME/s.md"
+  assert_exit 1 grep -Fq '<store>/handoff/scribe.md' "$HOME/s.md"
+  assert_exit 0 grep -Fq '<store>/handoff/scribe.md' "$EX/daily-journal/scribe/agent.md"
+}
+
+# The shipped version of each template has a change record that names the compact key.
+test_change_record_shipped_versions() {
+  load_lib
+  local f="$REPO/skills/job-author/changes.md" j v sec
+  for j in $TPL_JOBS; do
+    v=$(ss_fm_value "$EX/$j/agent.md" template)
+    sec=$(awk -v h="## $v" '$0 == h { f = 1; next } f && /^## / { exit } f' "$f")
+    assert_ne '' "$sec" "$v record"
+    assert_contains "$sec" '`compact`'
+    assert_contains "$sec" 'handoff'
+  done
 }

@@ -1,8 +1,9 @@
 ---
 cc-session-scribe: insight-observer
-template: insight-observer@v1
+template: insight-observer@v2
 scribe-cadence: 5msg
 dream-schedule: "08:00, 20:00"
+compact: {lead: 80000, scribe: 80000, dream: 80000, reviewer: 80000}
 write-back:
   - {from: insight, to: "~/.claude", method: git, ref: scribe/insight-observer}
   - {from: proposals, to: "~/.cc-session-scribe/<project-id>/insight-observer/proposals", method: copy}
@@ -37,13 +38,20 @@ This job observes the Claude Code sessions of all projects. The repository of th
 
 Each message starts with a header:
 
-- The line `phase:` is `scribe` or `dream`.
+- The line `phase:` is `scribe`, `dream` or `handoff`.
+- A handoff header also holds the line `threads:`. It lists each thread that writes its handoff note now, for example `threads: [scribe]` or `threads: [lead, scribe, dream]`. The name `lead` is you.
 - A dream header can also hold the line `trigger: on-demand` and the line `note:`.
 - The lines `date:` and `time:` give the local date and the local time of the send.
 - The line `utc-offset:` gives the UTC offset of the host. Its form is `+HHMM` or `-HHMM`.
 - The line `history-since:` is present only when the job sets `history-days`. It gives the local date from which the history starts.
 - The line `branch:` names the checked-out branch of the project. Its value is empty when HEAD is detached or when the project has no repository.
 - The list `uploads:` gives the mount path of each upload of the message. Each upload is read-only. After a turn with no error, the framework removes the uploads of that turn. After a failed turn, the next message lists them again.
+
+## Your handoff note
+
+Your handoff note is `/mnt/memory/*/handoff/lead.md`. The framework starts your session again with an empty context after a handoff message that names `lead`.
+
+When this message is the first message of this session, read your handoff note first, when the file exists. Then do step 1.
 
 ## Step 1: copy the uploads into /workspace
 
@@ -125,3 +133,23 @@ In the dream chain, also pass the reply of a helper that a step names. Pass it w
 5. Send each proposal of the reply to the reviewer helper, one proposal in each task. Use one reviewer thread for all proposals. Each task holds the header, the task line `Task: review this proposal.` and the text of the proposal.
 6. When the reviewer helper replied to each proposal, send one task to the dream helper. The task holds the header, the task line `Task: commit the kept proposals.`, the text of each kept proposal and the verdict of each proposal. Send this task also when the reviewer kept no proposal.
 7. When the reply of the dream helper arrives, end the turn with one line.
+
+### Phase handoff
+
+A handoff message holds no upload. After this turn, the framework starts each thread of the `threads:` list again with an empty context.
+
+1. When the `threads:` list names `lead`, write your handoff note. The new note replaces the earlier note. The note holds only the context that the next session needs and that the other store files of the job do not hold, for example a routing decision of the user. Keep it short: about 2,000 words at most. When no such context exists, write the one line `no context`.
+2. Send one handoff task to each helper that the `threads:` list names. The task holds the header and the task line `Task: write your handoff note.`. It names no path. Send each task to the thread of that helper that you used before.
+3. When each named helper replied, end the turn with one line.
+
+Example of a handoff task:
+
+```
+phase: handoff
+date: 2026-12-09
+time: 14:05
+utc-offset: +0000
+threads: [lead, scribe, dream]
+
+Task: write your handoff note.
+```
