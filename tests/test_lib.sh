@@ -253,6 +253,7 @@ test_value_tables() {
   assert_eq 22 "$SS_THREAD_ROTATE_AT"
   assert_eq 86400 "$SS_UPLOAD_EXPIRY_SECS"
   assert_eq 10 "$SS_LOCK_WAIT"
+  assert_eq 2400 "$SS_DREAM_LOCK_WAIT"
   assert_eq 0.05 "$SS_HOOK_FILE_LOCK_WAIT"
   assert_eq 250 "$SS_HOOK_MAX_MS"
   assert_eq 523239424 "$SS_UPLOAD_MAX"

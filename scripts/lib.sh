@@ -39,9 +39,10 @@ SS_UPLOAD_EXPIRY_SECS="${SS_UPLOAD_EXPIRY_SECS:-86400}"
 # A key block BEGIN line with no END in the next N lines is a mention, not a block.
 SS_KEY_BLOCK_MAX_LINES="${SS_KEY_BLOCK_MAX_LINES:-200}"
 SS_LOCK_WAIT="${SS_LOCK_WAIT:-10}"
-# The chained dream of a flush (dream -> The flush) waits longer for a busy sender lock.
-# Provisional, not measured: a collect or an upload batch can hold the lock for minutes.
-SS_CHAIN_LOCK_WAIT="${SS_CHAIN_LOCK_WAIT:-300}"
+# A scheduled dream send and each chained (--after-flush) dream send wait this long for a busy
+# sender lock. A direct on-demand dream does not. A holder can keep the lock up to the waiter bound
+# (SS_WAIT_BOUND_SECS, 1800 s), plus a margin of 600 s for the collect and the uploads.
+SS_DREAM_LOCK_WAIT="${SS_DREAM_LOCK_WAIT:-2400}"
 SS_HOOK_FILE_LOCK_WAIT="${SS_HOOK_FILE_LOCK_WAIT:-0.05}"
 SS_LIST_RETRIES="${SS_LIST_RETRIES:-2}"
 SS_LIST_RETRY_SLEEP="${SS_LIST_RETRY_SLEEP:-2}"

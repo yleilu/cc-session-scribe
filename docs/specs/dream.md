@@ -74,7 +74,16 @@ The trigger is the schedule entry of `dream-schedule`, or the on-demand command 
 dream*). The schedule entries are in [[cc-session-scribe/docs/specs/overview|overview]] → *Schedule entries*.
 
 1. The sender takes the sender lock of the job pair and runs the housekeeping (scribe → *The
-   sender*).
+   sender*). A scheduled dream send and a chained dream send wait up to `SS_DREAM_LOCK_WAIT` for
+   the lock (default 2400 s: the waiter bound of 1800 s plus a margin of 600 s). A holder can keep
+   the lock up to the waiter bound. The sender holds no lock while it waits. When the lock is
+   still held at the end of the bound, the sender writes `skip reason=sender-lock` to the log and
+   writes one notice line, and it exits. The notice says that the dream did not start, because a
+   different process held the sender lock for more than the bound, and that the user can run
+   `/cc-session-scribe:run <job> dream` to start it now. A direct on-demand dream send (from the
+   run command, with no flush chain) waits only a short time, as a scribe send does. A chained
+   dream send waits up to the long bound whatever its trigger, because the waiter starts it in the
+   background.
 2. The sender collects the earlier results of the job pair (see *Collect*).
 3. The sender runs the checks of step 2 of scribe → *The sender*.
 4. The sender uploads the changes (scribe → *Sync in*).
@@ -157,10 +166,9 @@ The rules of the flush:
   bundle and the `sync` files, still go in its `uploads:` list. A message that arrives during the
   scribe turn stays past the uploaded end of its transcript in the manifest. So the next scribe
   send or the next flush carries it, and the next dream sees it.
-- The chained dream send waits longer for the sender lock than other sends, because a collect or
-  an upload of a different send can hold the lock when the chain starts. The builder sets the
-  bound (`SS_CHAIN_LOCK_WAIT`, default 300 s). At the end of the bound, the send skips with the log
-  line `skip reason=sender-lock`, as other sends do.
+- The chained dream send waits for the sender lock as a scheduled dream send does (see *The dream
+  turn*), because a collect or an upload of a different send can hold the lock when the chain
+  starts.
 - After a failed scribe turn, at the wall-clock bound of the waiter, when the session is not
   found, or at another exit of the waiter, the waiter still starts the dream send one time. It
   writes `dream-chain after=<reason>` to the log. The reasons are `done`, `failed`, `bound`,
@@ -581,6 +589,7 @@ host that runs the schedule entry. The `dream-schedule` grammar is in [[cc-sessi
 
 - [ ] A `Stop` hook in project P sends to the session in `~/.cc-session-scribe/<claude-id>/jobs` for a global job. `~/.cc-session-scribe/<P-id>/jobs` holds no row for that job — intent 3.
 - [ ] Run one scheduled dream send with no new or changed file. The event list holds one new dream `user.message`, and `~/.cc-session-scribe/` holds no file with the time of the last dream — intent 4.
+- [ ] Hold the sender lock in a second process at the time of a scheduled dream, and release it before `SS_DREAM_LOCK_WAIT` ends. The dream send waits, then sends after the release. Hold the lock past the bound. The log holds `skip reason=sender-lock`, and a notice exists — intent 4.
 - [ ] Write a `dispatch` file with 10 unread messages for each of two Claude Code sessions of one count-form job with the count 20, and run one scheduled dream send. The event list holds one scribe `user.message` with the new transcript parts. A dream `user.message` follows only after the `session.status_idle` of that scribe turn. Each `dispatch` file holds the unread count 0 — intent 25.
 - [ ] Interrupt a dream turn. The memory list still holds the pending notes, and the next dream trigger processes them — intent 7.
 - [ ] Set `monthly-budget-usd` of job A below its ledger total, and run one dream trigger for each job. Job A gets no new `user.message`, and job B gets one — intent 8.

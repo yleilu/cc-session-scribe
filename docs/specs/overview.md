@@ -258,9 +258,15 @@ Serves intent 8 and 19.
 Each lock is a directory under `~/.cc-session-scribe/locks/`. The four lock kinds:
 
 - **The sender lock** of a job pair. The sender, the waiter and the rotation step take it before
-  they write the manifest. A sender that finds the lock held waits a short time, then exits. The
-  next trigger sends the changes. A waiter that finds the lock held waits for it, and never exits
-  before its collect, because no other process collects its turn.
+  they write the manifest. A scribe send that finds the lock held waits a short time, then exits.
+  The next trigger sends the changes. A scheduled dream send and a chained dream send wait up to
+  `SS_DREAM_LOCK_WAIT` (default 2400 s: the waiter bound of 1800 s plus a margin of 600 s for a
+  collect and the uploads). At the end of that bound, the send skips and writes a notice (dream →
+  *The dream turn*). The next dream trigger can be up to a day later. A short wait
+  could lose the dream of the day. A direct on-demand dream send keeps the short wait, because the
+  user waits at the screen and can run it again. A chained dream send waits long whatever its
+  trigger, because the waiter starts it in the background. A waiter that finds the lock held waits for it, and
+  never exits before its collect, because no other process collects its turn.
 - **The apply lock** of a job pair. The background apply and the `apply` program take it. A sender
   that holds the sender lock and finds the apply lock held waits a short time. Then it removes the
   sender lock and exits, so that it never sends to a session of an old version.
@@ -289,9 +295,9 @@ runs the same check again.
 The rotation step can hold the sender lock, and in an apply also the apply lock, for up to the
 waiter bound, while it waits for the current turn of the old session. This causes no deadlock:
 
-- A sender that finds the sender lock held waits a short time, then exits. The chained dream send
-  of a flush waits longer, up to a bound (dream → *The flush*). It holds no other lock while it
-  waits.
+- A scribe send or a direct on-demand dream send that finds the sender lock held waits a short time,
+  then exits. A scheduled dream send and a chained dream send wait longer, up to
+  `SS_DREAM_LOCK_WAIT` (dream → *The dream turn*). They hold no other lock while they wait.
 - The waiter of the old session holds no lock while it waits for `session.status_idle`. When it
   then waits for the sender lock, it holds no other lock.
 - The rotation step holds no file lock while it waits.

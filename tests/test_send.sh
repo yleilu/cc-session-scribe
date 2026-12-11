@@ -1157,24 +1157,105 @@ test_send_scribe_after_flush_lines_uploads_transcript() {
   assert_contains "$(msg_text 2)" '/transcript/'
 }
 
-# The chained dream waits longer for a busy sender lock than another send does.
+# A scheduled dream send and each chained (--after-flush) dream send wait for a busy sender lock
+# up to SS_DREAM_LOCK_WAIT. A direct on-demand dream does not.
 test_send_after_flush_waits_longer_for_lock() {
   setup_send
   send_r scribe
   hold_lock "send.$PID.j" 3
-  SS_LOCK_WAIT=1 SS_CHAIN_LOCK_WAIT=30 send_r dream --after-flush
+  SS_LOCK_WAIT=0 SS_DREAM_LOCK_WAIT=30 send_r dream --after-flush
   assert_eq 2 "$(msg_count)"
   assert_contains "$(msg_text 2)" 'phase: dream'
   assert_not_contains "$(log_text)" 'reason=sender-lock'
 }
 
-# The longer wait has a bound: at its end, the send skips with the usual log line. Negative twin
-# of test_send_after_flush_waits_longer_for_lock.
-test_send_after_flush_lock_wait_bound() {
+test_send_scheduled_dream_waits_for_lock() {
   setup_send
   send_r scribe
   hold_lock "send.$PID.j" 3
-  SS_LOCK_WAIT=0 SS_CHAIN_LOCK_WAIT=1 send_r dream --after-flush
+  SS_LOCK_WAIT=0 SS_DREAM_LOCK_WAIT=30 send_r dream
+  assert_eq 2 "$(msg_count)"
+  assert_contains "$(msg_text 2)" 'phase: dream'
+  assert_not_contains "$(log_text)" 'reason=sender-lock'
+  assert_no_file "$SS_STATE_DIR/$PID/j/notice"
+}
+
+# The wait has a bound: at its end, the send skips with the usual log line and a notice line.
+# Negative twin of test_send_scheduled_dream_waits_for_lock.
+test_send_scheduled_dream_lock_wait_bound_writes_notice() {
+  setup_send
+  hold_lock "send.$PID.j" 4
+  SS_LOCK_WAIT=0 SS_DREAM_LOCK_WAIT=1 send_r dream
+  assert_eq 0 "$(msg_count)"
+  assert_contains "$(log_text)" 'reason=sender-lock'
+  assert_contains "$(cat "$SS_STATE_DIR/$PID/j/notice")" 'The dream did not start, because a different process held the sender lock for more than 1 s.'
+  assert_contains "$(cat "$SS_STATE_DIR/$PID/j/notice")" 'Run /cc-session-scribe:run j dream to start it now.'
+}
+
+test_send_after_flush_lock_wait_bound() {
+  setup_send
+  send_r scribe
+  hold_lock "send.$PID.j" 4
+  SS_LOCK_WAIT=0 SS_DREAM_LOCK_WAIT=1 send_r dream --after-flush
   assert_eq 1 "$(msg_count)"
   assert_contains "$(log_text)" 'reason=sender-lock'
+}
+
+# The chained dream starts in the background, so it waits long also with an on-demand trigger.
+test_send_after_flush_on_demand_waits_for_lock() {
+  setup_send
+  send_r scribe
+  hold_lock "send.$PID.j" 3
+  SS_LOCK_WAIT=0 SS_DREAM_LOCK_WAIT=30 send_r dream --after-flush --trigger on-demand
+  assert_eq 2 "$(msg_count)"
+  assert_contains "$(msg_text 2)" 'phase: dream'
+  assert_not_contains "$(log_text)" 'reason=sender-lock'
+}
+
+test_send_after_flush_on_demand_lock_wait_bound_writes_notice() {
+  setup_send
+  send_r scribe
+  hold_lock "send.$PID.j" 4
+  SS_LOCK_WAIT=0 SS_DREAM_LOCK_WAIT=1 send_r dream --after-flush --trigger on-demand
+  assert_eq 1 "$(msg_count)"
+  assert_contains "$(log_text)" 'reason=sender-lock'
+  assert_contains "$(cat "$SS_STATE_DIR/$PID/j/notice")" 'The dream did not start,'
+}
+
+# The notice does not depend on the two wait values differing.
+test_send_dream_lock_wait_equal_to_short_wait_still_notifies() {
+  setup_send
+  hold_lock "send.$PID.j" 4
+  SS_LOCK_WAIT=1 SS_DREAM_LOCK_WAIT=1 send_r dream
+  assert_eq 0 "$(msg_count)"
+  assert_contains "$(cat "$SS_STATE_DIR/$PID/j/notice")" 'The dream did not start,'
+}
+
+# An on-demand dream keeps the short wait and writes no notice: the user sees the skip.
+test_send_on_demand_dream_keeps_short_lock_wait() {
+  setup_send
+  hold_lock "send.$PID.j" 4
+  SS_LOCK_WAIT=0 SS_DREAM_LOCK_WAIT=30 send_r dream --trigger on-demand
+  assert_eq 0 "$(msg_count)"
+  assert_contains "$(log_text)" 'reason=sender-lock'
+  assert_no_file "$SS_STATE_DIR/$PID/j/notice"
+}
+
+# A scribe send and a --continue send keep the short wait, and write no notice.
+test_send_scribe_keeps_short_lock_wait() {
+  setup_send
+  hold_lock "send.$PID.j" 4
+  SS_LOCK_WAIT=0 SS_DREAM_LOCK_WAIT=30 send_r scribe
+  assert_eq 0 "$(msg_count)"
+  assert_contains "$(log_text)" 'reason=sender-lock'
+  assert_no_file "$SS_STATE_DIR/$PID/j/notice"
+}
+
+test_send_continue_dream_keeps_short_lock_wait() {
+  setup_send
+  hold_lock "send.$PID.j" 4
+  SS_LOCK_WAIT=0 SS_DREAM_LOCK_WAIT=30 send_r dream --continue
+  assert_eq 0 "$(msg_count)"
+  assert_contains "$(log_text)" 'reason=sender-lock'
+  assert_no_file "$SS_STATE_DIR/$PID/j/notice"
 }

@@ -78,8 +78,17 @@ line=$(ss_job_set "$S_ROOT" | awk -F'\t' -v j="$S_JOB" '($1 "") == (j "") { prin
 PID=$(printf '%s\n' "$line" | cut -f2)
 ROOT=$(printf '%s\n' "$line" | cut -f3)
 JD=$(printf '%s\n' "$line" | cut -f4)
-lw=$SS_LOCK_WAIT; [ "$S_AFTER" = 0 ] || lw=$SS_CHAIN_LOCK_WAIT
-ss_lock_take "send.$PID.$S_JOB" "$lw" || skip sender-lock
+# A dream trigger can be up to a day apart, so a dream send waits long for the lock, and a skip
+# tells the user. A chained dream (--after-flush) starts in the background, so it waits long also
+# with an on-demand trigger.
+lw=$SS_LOCK_WAIT long=0
+if [ "$S_PHASE" = dream ] && { [ "$S_AFTER" = 1 ] || [ "$S_TRIGGER" != on-demand ]; }; then
+  lw=$SS_DREAM_LOCK_WAIT long=1
+fi
+if ! ss_lock_take "send.$PID.$S_JOB" "$lw"; then
+  [ "$long" = 0 ] || ss_wb_error "$PID" "$S_JOB" "The dream did not start, because a different process held the sender lock for more than $lw s. Run /cc-session-scribe:run $S_JOB dream to start it now."
+  skip sender-lock
+fi
 S_LOCK="send.$PID.$S_JOB"
 S_TMP=$(mktemp -d "${TMPDIR:-/tmp}/ss-send.XXXXXX") || skip tmp-failed
 # With no key, each cloud call fails. A schedule entry runs a login shell, so the usual cause is
