@@ -28,19 +28,19 @@ are in other specs, and this spec does not repeat them.
 
 ### Intent
 
-1. *(proposed)* The `Stop` hook must return exit 0 in less than 250 ms, must never wait for a send or a collect, and must do the scribe work in a background process.
-3. *(proposed)* The framework must send a scribe message for a job only when the `scribe-cadence` of that job is due. A trigger that is not due, or that finds no new or changed file, must send no message, except the resend of intent 11.
-4. *(proposed)* Each scribe send must give the job session the sync input of the job pair and nothing else. It must upload only the new or changed parts of that input.
-5. *(proposed)* Each scribe message of a job pair must go to the one job session of that job pair, from each Claude Code session that the job observes.
-8. *(proposed)* The advance check must read only the paths and the `content_sha256` values of the memory store, never the content of a memory.
-11. *(proposed)* The framework must keep no scribe cursor, and a failed scribe turn must lose no content. After a failed turn, the next trigger must send a message also when no file is new or changed.
-12. *(proposed)* A new trigger must never interrupt a running turn of the job session.
-18. *(proposed)* The sender must remove the `dispatch` file of an ended Claude Code session only after a send uploaded the transcript of that session up to its current size.
-20. *(proposed)* Each send of a global job must sync the transcript of each Claude Code session that has a `dispatch` file of that job, from each project.
-21. *(proposed)* The sender must never upload a file of the Claude Code data or of a `sync` path that matches the deny list. A job can add a deny-list pattern, but it can never remove one.
-22. *(proposed)* Before each upload, the sender must replace each secret-like string in a transcript with `[REDACTED]`. No job can turn the redaction off.
-23. *(proposed)* The framework must keep the file resources of a job session below the limit of 500 with a resource lifecycle, not with a session rotation at a resource count. An upload must stay attached only until the collect of the turn that processed its message, and the sender must never attach a file past the limit.
-24. *(proposed)* A job that sets `history-days` must give the sender a time window. The sender must leave out of the sync list each file of the Claude Code data of the project that is older than the window, so that a new session of a project with a long history uploads only the recent files. The window must never delete a file, release an upload, or apply to the repository bundle or to a `sync` path.
+1. The `Stop` hook must return exit 0 in less than 250 ms, must never wait for a send or a collect, and must do the scribe work in a background process.
+3. The framework must send a scribe message for a job only when the `scribe-cadence` of that job is due. A trigger that is not due, or that finds no new or changed file, must send no message, except the resend of intent 11.
+4. Each scribe send must give the job session the sync input of the job pair and nothing else. It must upload only the new or changed parts of that input.
+5. Each scribe message of a job pair must go to the one job session of that job pair, from each Claude Code session that the job observes.
+8. The advance check must read only the paths and the `content_sha256` values of the memory store, never the content of a memory.
+11. The framework must keep no scribe cursor, and a failed scribe turn must lose no content. After a failed turn, the next trigger must send a message also when no file is new or changed.
+12. A new trigger must never interrupt a running turn of the job session.
+18. The sender must remove the `dispatch` file of an ended Claude Code session only after a send uploaded the transcript of that session up to its current size.
+20. Each send of a global job must sync the transcript of each Claude Code session that has a `dispatch` file of that job, from each project.
+21. The sender must never upload a file of the Claude Code data or of a `sync` path that matches the deny list. A job can add a deny-list pattern, but it can never remove one.
+22. Before each upload, the sender must replace each secret-like string in a transcript with `[REDACTED]`. No job can turn the redaction off.
+23. The framework must keep the file resources of a job session below the limit of 500 with a resource lifecycle, not with a session rotation at a resource count. An upload must stay attached only until the collect of the turn that processed its message, and the sender must never attach a file past the limit.
+24. A job that sets `history-days` must give the sender a time window. The sender must leave out of the sync list each file of the Claude Code data of the project that is older than the window, so that a new session of a project with a long history uploads only the recent files. The window must never delete a file, release an upload, or apply to the repository bundle or to a `sync` path.
 
 ## Design
 

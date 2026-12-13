@@ -21,16 +21,16 @@ related:
 This spec traces three reference jobs end to end through the scribe and dream pipeline. The traces are the test harness of the design. The three jobs are also the templates that the plugin ships.
 
 ### Intent
-1. *(proposed)* The reference fixtures must together cover both job placements, both roster shapes, the three acts and both write-back methods of the coverage matrix.
-2. *(proposed)* Each fixture must trace end to end through the current scribe and dream mechanism. A step that the mechanism cannot express must be recorded as a design gap.
-3. *(proposed)* A change to a fixture must pass a dedicated fixture review for design validation before the change lands in a commit.
-5. *(proposed)* The daily-journal fixture must be a project job. Its dream must write one date-keyed journal entry into a gitignored directory of the project through a copy write-back, and a re-run over the same notes must not duplicate a fact of the entry.
-6. *(proposed)* The doc-updater fixture must be a project job. Its dream must deliver a reviewable patch through a copy write-back to a declared patch directory, and it must never edit the working tree of the project.
-7. *(proposed)* The insight-observer fixture must be the only global fixture. Its dream must stage only the proposals that its reviewer helper keeps, as a git write-back to a declared ref of `~/.claude`, so that the user reviews them with their own git.
-8. *(proposed)* Each fixture must keep the template defaults of the safety envelope: `always_allow`, web tools off, `workflows` and `inline_agents` off, and `limited` networking with no `allowed_hosts`. Its declared write-back entries must be its only opt-ins.
-9. *(proposed)* Each fixture must use the template default models: Claude Haiku 5.5 for the lead, Claude Sonnet 5.5 for the scribe helper and the reviewer helper, and Claude Opus 5.5 for the dream helper.
-10. *(proposed)* Each fixture lead must end a scheduled dream with no helper call when the pending notes are empty. On an on-demand dream, it must run the dream helper also when the pending notes are empty.
-11. *(proposed)* Each fixture lead must pass to a helper only the message header, the task and the paths, and must add no instruction of its own to a task.
+1. The reference fixtures must together cover both job placements, both roster shapes, the three acts and both write-back methods of the coverage matrix.
+2. Each fixture must trace end to end through the current scribe and dream mechanism. A step that the mechanism cannot express must be recorded as a design gap.
+3. A change to a fixture must pass a dedicated fixture review for design validation before the change lands in a commit.
+5. The daily-journal fixture must be a project job. Its dream must write one date-keyed journal entry into a gitignored directory of the project through a copy write-back, and a re-run over the same notes must not duplicate a fact of the entry.
+6. The doc-updater fixture must be a project job. Its dream must deliver a reviewable patch through a copy write-back to a declared patch directory, and it must never edit the working tree of the project.
+7. The insight-observer fixture must be the only global fixture. Its dream must stage only the proposals that its reviewer helper keeps, as a git write-back to a declared ref of `~/.claude`, so that the user reviews them with their own git.
+8. Each fixture must keep the template defaults of the safety envelope: `always_allow`, web tools off, `workflows` and `inline_agents` off, and `limited` networking with no `allowed_hosts`. Its declared write-back entries must be its only opt-ins.
+9. Each fixture must use the template default models: Claude Haiku 5.5 for the lead, Claude Sonnet 5.5 for the scribe helper and the reviewer helper, and Claude Opus 5.5 for the dream helper.
+10. Each fixture lead must end a scheduled dream with no helper call when the pending notes are empty. On an on-demand dream, it must run the dream helper also when the pending notes are empty.
+11. Each fixture lead must pass to a helper only the message header, the task and the paths, and must add no instruction of its own to a task.
 
 ## Design
 

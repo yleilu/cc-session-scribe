@@ -27,20 +27,20 @@ and [[cc-session-scribe/docs/principles|the principles]] govern it.
 
 ### Intent
 
-1. *(proposed)* The plugin must ship only glue, one plugin command and authoring aids. The agents of each job must come from the job files of the user, never from agents that the framework owns.
-4. *(proposed)* The scripts must find the plugin root from their own path, and must never depend only on `${CLAUDE_PLUGIN_ROOT}`.
-5. *(proposed)* Each time trigger must be a schedule entry of one job pair that runs the platform-agnostic sender. The apply must install, update and remove the entries through one scheduling command that picks the scheduler of the platform.
-7. *(proposed)* The framework must never run a local `claude` process for a turn, so that the hook never observes a session that the framework started.
-8. *(proposed)* The glue must run on macOS bash 3.2 and on Linux, with forms that work with both the BSD tools and the GNU tools, and with `mkdir`-based locks.
-9. *(proposed)* The framework must keep its local state under `~/.cc-session-scribe/`, outside each repository. The state must hold no job definition and no fact that the API or the lock file can give.
-14. *(proposed)* Each trigger must send through one sender path, and each send must collect through one waiter. The sender and the waiter must run only bash and `ant`.
-19. *(proposed)* Two senders of one job pair must never write one manifest at the same time, and two writers must never write one shared state file at the same time. A lock whose holder is not alive must never block a process.
-21. *(proposed)* Only the apply gate of the `Stop` hook and the `apply` program must run `ant apply`. A new job, a changed job that no repository tracks, and a lost lock file must ask the user first. A committed change of an applied job must apply with no question. An uncommitted edit of a tracked job must never apply.
-22. *(proposed)* After a lost lock file, the `apply` program must find the existing cloud pieces of the job pair by their names before it creates any piece, so that the memory store data survives.
-23. *(proposed)* The project of a Claude Code session must be the Claude Code encoding of its project root. Under `worktrees: merge`, the default, a linked worktree must belong to the project of its main repository. Under `worktrees: separate`, a linked worktree must be a project of its own. The job set of a session must hold the jobs of its project and the global jobs of the `~/.claude` project, minus each name in `disabled-jobs`. A project job must win on a name clash.
-24. *(proposed)* The plugin command `/cc-session-scribe:run <job> scribe|dream [note]` must run one of the two phases early, for one job. It must skip only the time gate, and it must accept no other phase and no free-form request.
-25. *(proposed)* Each send must check three budget layers: the session budget (default $20), the monthly budget of the job pair (no default) and the total monthly cap (default $150). A job at a reached budget must pause, with no upload and no message. When it resumes, it must process the content that it did not process during the pause.
-27. *(proposed)* The framework must never archive or delete a session, an agent, an environment or a memory store without an explicit request of the user.
+1. The plugin must ship only glue, one plugin command and authoring aids. The agents of each job must come from the job files of the user, never from agents that the framework owns.
+4. The scripts must find the plugin root from their own path, and must never depend only on `${CLAUDE_PLUGIN_ROOT}`.
+5. Each time trigger must be a schedule entry of one job pair that runs the platform-agnostic sender. The apply must install, update and remove the entries through one scheduling command that picks the scheduler of the platform.
+7. The framework must never run a local `claude` process for a turn, so that the hook never observes a session that the framework started.
+8. The glue must run on macOS bash 3.2 and on Linux, with forms that work with both the BSD tools and the GNU tools, and with `mkdir`-based locks.
+9. The framework must keep its local state under `~/.cc-session-scribe/`, outside each repository. The state must hold no job definition and no fact that the API or the lock file can give.
+14. Each trigger must send through one sender path, and each send must collect through one waiter. The sender and the waiter must run only bash and `ant`.
+19. Two senders of one job pair must never write one manifest at the same time, and two writers must never write one shared state file at the same time. A lock whose holder is not alive must never block a process.
+21. Only the apply gate of the `Stop` hook and the `apply` program must run `ant apply`. A new job, a changed job that no repository tracks, and a lost lock file must ask the user first. A committed change of an applied job must apply with no question. An uncommitted edit of a tracked job must never apply.
+22. After a lost lock file, the `apply` program must find the existing cloud pieces of the job pair by their names before it creates any piece, so that the memory store data survives.
+23. The project of a Claude Code session must be the Claude Code encoding of its project root. Under `worktrees: merge`, the default, a linked worktree must belong to the project of its main repository. Under `worktrees: separate`, a linked worktree must be a project of its own. The job set of a session must hold the jobs of its project and the global jobs of the `~/.claude` project, minus each name in `disabled-jobs`. A project job must win on a name clash.
+24. The plugin command `/cc-session-scribe:run <job> scribe|dream [note]` must run one of the two phases early, for one job. It must skip only the time gate, and it must accept no other phase and no free-form request.
+25. Each send must check three budget layers: the session budget (default $20), the monthly budget of the job pair (no default) and the total monthly cap (default $150). A job at a reached budget must pause, with no upload and no message. When it resumes, it must process the content that it did not process during the pause.
+27. The framework must never archive or delete a session, an agent, an environment or a memory store without an explicit request of the user.
 
 ## Design
 
@@ -302,7 +302,7 @@ waiter bound, while it waits for the current turn of the old session. This cause
   then waits for the sender lock, it holds no other lock.
 - The rotation step holds no file lock while it waits.
 
-*(proposed)* The compaction step of a waiter can also hold the sender lock for up to the waiter
+The compaction step of a waiter can also hold the sender lock for up to the waiter
 bound, while it waits for the handoff turn (dream → *Compaction*). It takes the sender lock with no
 wait, after its collect, when it holds no other lock. It takes no other lock while it holds the
 sender lock, except the file lock of `jobs` for `rotate-pending`. So the reasons above also apply to

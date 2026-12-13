@@ -24,18 +24,18 @@ for the dev and test work of the maintainer.
 
 ### Intent
 
-1. *(proposed)* The `job-author` skill must guide a user to author a valid job: the job dir, the framework keys of the lead frontmatter, the roster and the routing prompt, the two entry points and the safety envelope.
-2. *(proposed)* The `job-author` skill must run `job-verify` on the job dir before the user commits the job, and must show each finding to the user.
-3. *(proposed)* The plugin must ship the three reference jobs of the fixture spec as templates. A template must never run as a job until a user copies it into a project.
-4. *(proposed)* The README must cover the requirements, the install at project scope, the copy of a job from a template, the first apply, the API credential, the service credentials and the budgets.
-5. *(proposed)* A user must install the plugin through the Claude Code plugin system and enable it at project scope, so that its `Stop` hook runs in the sessions of that project.
-6. *(proposed)* The maintainer reinstall script must apply the working tree to an install the same way each time, and must check that the cache equals the source.
-7. *(proposed)* An end user must never need the maintainer reinstall script.
-9. *(proposed)* All plugin testing must run on the test VM, never on the dev machine that runs the live plugin, so that test work never mixes with the live system.
-10. *(proposed)* A user must install a job as a copy of a template in the project. The copy must record its source template and version in the `template` key. `job-verify` must report a newer template with its changes, and must never merge the template into the copy.
-11. *(proposed)* A user may enable the plugin at user scope in `~/.claude`, but the install docs must recommend the project scope.
-14. *(proposed)* The framework must migrate no state, no job and no output of the old system. A new install starts with no state from the old system.
-15. *(proposed)* Each `ant` call of the maintainer that costs money or changes a cloud piece must run only after a yes of the maintainer. All VM test sessions together must spend at most $20 of the monthly API credit.
+1. The `job-author` skill must guide a user to author a valid job: the job dir, the framework keys of the lead frontmatter, the roster and the routing prompt, the two entry points and the safety envelope.
+2. The `job-author` skill must run `job-verify` on the job dir before the user commits the job, and must show each finding to the user.
+3. The plugin must ship the three reference jobs of the fixture spec as templates. A template must never run as a job until a user copies it into a project.
+4. The README must cover the requirements, the install at project scope, the copy of a job from a template, the first apply, the API credential, the service credentials and the budgets.
+5. A user must install the plugin through the Claude Code plugin system and enable it at project scope, so that its `Stop` hook runs in the sessions of that project.
+6. The maintainer reinstall script must apply the working tree to an install the same way each time, and must check that the cache equals the source.
+7. An end user must never need the maintainer reinstall script.
+9. All plugin testing must run on the test VM, never on the dev machine that runs the live plugin, so that test work never mixes with the live system.
+10. A user must install a job as a copy of a template in the project. The copy must record its source template and version in the `template` key. `job-verify` must report a newer template with its changes, and must never merge the template into the copy.
+11. A user may enable the plugin at user scope in `~/.claude`, but the install docs must recommend the project scope.
+14. The framework must migrate no state, no job and no output of the old system. A new install starts with no state from the old system.
+15. Each `ant` call of the maintainer that costs money or changes a cloud piece must run only after a yes of the maintainer. All VM test sessions together must spend at most $20 of the monthly API credit.
 
 ## Design
 

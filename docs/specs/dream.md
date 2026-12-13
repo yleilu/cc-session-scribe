@@ -29,23 +29,23 @@ rotation, and the compaction. The sender and the sync in are in the scribe spec.
 
 ### Intent
 
-3. *(proposed)* Each job pair must dream on its own. A global job must dream once for all projects, as a job of the `~/.claude` project.
-4. *(proposed)* The framework must keep no dream due-ness state and must send each scheduled dream.
-7. *(proposed)* A failed dream must leave the pending notes in the memory store, so that the next dream processes them.
-8. *(proposed)* A failure of one job pair must never block a different job pair or cause its reprocessing.
-9. *(proposed)* A job that appends or rewrites output in its dream phase must write idempotently, so that a dream that runs again over the same notes never duplicates an entry or a fact of an entry.
-10. *(proposed)* The dream helper must run in one persistent thread of the job session, so that it keeps its understanding of the repository across dreams. A compaction (intent 23) can start the thread again. Then the handoff note of the job carries that understanding.
-12. *(proposed)* The framework must treat a turn as done only at `session.status_idle`, with each sent `user.message` processed. It must never read a completion line from the text of the agent.
-13. *(proposed)* A waiter that dies, or that reaches its wall-clock bound, must lose no result. The next waiter or the next scheduled trigger of the job pair must collect the results. The default bound is 30 minutes. The one exception: when the download of one file fails 3 times, the collect skips that file, and writes a WARN line to the log and one notice line.
-14. *(proposed)* The waiter must write the raw session status, the `stop_reason` and each `session.error` event of each turn to the log.
-17. *(proposed)* Review helpers, review rounds and consensus must stay in the workflow of the job, never in the framework.
-19. *(proposed)* A clock time in `dream-schedule` must use the local time zone of the host.
+3. Each job pair must dream on its own. A global job must dream once for all projects, as a job of the `~/.claude` project.
+4. The framework must keep no dream due-ness state and must send each scheduled dream.
+7. A failed dream must leave the pending notes in the memory store, so that the next dream processes them.
+8. A failure of one job pair must never block a different job pair or cause its reprocessing.
+9. A job that appends or rewrites output in its dream phase must write idempotently, so that a dream that runs again over the same notes never duplicates an entry or a fact of an entry.
+10. The dream helper must run in one persistent thread of the job session, so that it keeps its understanding of the repository across dreams. A compaction (intent 23) can start the thread again. Then the handoff note of the job carries that understanding.
+12. The framework must treat a turn as done only at `session.status_idle`, with each sent `user.message` processed. It must never read a completion line from the text of the agent.
+13. A waiter that dies, or that reaches its wall-clock bound, must lose no result. The next waiter or the next scheduled trigger of the job pair must collect the results. The default bound is 30 minutes. The one exception: when the download of one file fails 3 times, the collect skips that file, and writes a WARN line to the log and one notice line.
+14. The waiter must write the raw session status, the `stop_reason` and each `session.error` event of each turn to the log.
+17. Review helpers, review rounds and consensus must stay in the workflow of the job, never in the framework.
+19. A clock time in `dream-schedule` must use the local time zone of the host.
 20. The write-back must do only what the job declares in `write-back`, and the job contract must decide where a merge happens. The framework must merge in the local repository only for a git entry that grants `allow: [merge]`. With no `allow`, it must only create or fast-forward the declared ref. It must never force a ref.
-21. *(proposed)* A rotation must lose no output and no cost of the old session. The rotation step must wait for the current turn of the old session, collect that session one time, and only then clear `session-id`. The one exception: after 3 failed rotation tries for one session, the rotation step clears `session-id`, and writes a WARN line to the log and one notice line.
-22. *(proposed)* Each job pair must have one always-on job session, which its scribe messages and its dream messages share.
-23. *(proposed)* The framework must compact a thread only when the `compact` key of the job sets a threshold for that thread. To compact a thread, the framework must first send a handoff message, so that the thread writes its handoff note. Then it must start the thread again with an empty context: it archives the thread of a helper, and it rotates the session for the lead. The job prompts must decide the content and the place of each handoff note.
+21. A rotation must lose no output and no cost of the old session. The rotation step must wait for the current turn of the old session, collect that session one time, and only then clear `session-id`. The one exception: after 3 failed rotation tries for one session, the rotation step clears `session-id`, and writes a WARN line to the log and one notice line.
+22. Each job pair must have one always-on job session, which its scribe messages and its dream messages share.
+23. The framework must compact a thread only when the `compact` key of the job sets a threshold for that thread. To compact a thread, the framework must first send a handoff message, so that the thread writes its handoff note. Then it must start the thread again with an empty context: it archives the thread of a helper, and it rotates the session for the lead. The job prompts must decide the content and the place of each handoff note.
 24. The framework must catch each write-back error, for each method. On an error, it must undo its partial action, write nothing partial, write the error to the log and report it to the user. It must leave the result not written back, so that the next collect tries again. It must never guess a target and never invent a ref name.
-25. *(proposed)* A dream must see each message that the job pair observed before the dream trigger.
+25. A dream must see each message that the job pair observed before the dream trigger.
 
 ## Design
 
@@ -491,7 +491,7 @@ failure of one job pair never blocks a different job pair. The stale-lock rule i
 
 Serves intents 10 and 23.
 
-*(proposed)* A thread keeps each earlier turn in its context, so its context grows in each turn.
+A thread keeps each earlier turn in its context, so its context grows in each turn.
 Turns of a job pair are usually hours apart, so the 5-minute prompt cache is gone at the start of a
 turn. Each turn then writes the whole context to the cache again, and the cost of each turn grows
 with the size of the context, not with the new content. Managed Agents compacts a thread by itself,
@@ -623,11 +623,11 @@ host that runs the schedule entry. The `dream-schedule` grammar is in [[cc-sessi
 - [ ] Declare a copy entry with `to: "~/.cc-session-scribe/<project-id>/<job>"`, and run one dream turn that writes an output of that entry. The job dir holds no new file, the log holds the error, the `notice` file holds one line, and the manifest holds no `down` line for the output — intent 24.
 - [ ] Run one daily-journal dream that writes `/mnt/session/outputs/journal--<date>.md`. The waiter writes `<project-root>/daily-journal/<date>.md` — intent 20.
 - [ ] Run `credential set` for a job pair with a live session. After the command, `jobs` holds an empty `session-id`, and the log holds the rotation step. The next send creates a session whose `vault_ids` holds the vault of the job pair — intent 22.
-- [ ] *(proposed)* With no `compact` key, run three scribe turns and one dream turn. The event list holds no handoff `user.message`, and the thread list holds no archived thread — intent 23.
-- [ ] *(proposed)* Set `compact: {scribe: 20000}`, and run scribe turns until the scribe thread reaches 20,000 tokens. After the collect of that turn, the event list holds one handoff `user.message` with `threads: [scribe]`, the old scribe thread is archived, and the log holds `compact-handoff` and `compact-archive`. The next scribe turn runs in a new scribe thread whose first model request holds less than 20,000 tokens — intent 23.
-- [ ] *(proposed)* Set `compact: {lead: 20000}`, and run turns until the primary thread reaches 20,000 tokens. The handoff message names the lead and each helper with a live thread, the `jobs` row holds `rotate-pending`, and the next send goes to a new session ID — intent 23.
-- [ ] *(proposed)* Hold the sender lock in a second process when a thread reaches its threshold. The log holds `compact-skip reason=sender-lock`, no handoff message goes out, and the waiter of the next turn sends it — intent 23.
-- [ ] *(proposed)* Make the handoff turn fail. The log holds a WARN line, and no thread is archived — intent 23.
+- [ ] With no `compact` key, run three scribe turns and one dream turn. The event list holds no handoff `user.message`, and the thread list holds no archived thread — intent 23.
+- [ ] Set `compact: {scribe: 20000}`, and run scribe turns until the scribe thread reaches 20,000 tokens. After the collect of that turn, the event list holds one handoff `user.message` with `threads: [scribe]`, the old scribe thread is archived, and the log holds `compact-handoff` and `compact-archive`. The next scribe turn runs in a new scribe thread whose first model request holds less than 20,000 tokens — intent 23.
+- [ ] Set `compact: {lead: 20000}`, and run turns until the primary thread reaches 20,000 tokens. The handoff message names the lead and each helper with a live thread, the `jobs` row holds `rotate-pending`, and the next send goes to a new session ID — intent 23.
+- [ ] Hold the sender lock in a second process when a thread reaches its threshold. The log holds `compact-skip reason=sender-lock`, no handoff message goes out, and the waiter of the next turn sends it — intent 23.
+- [ ] Make the handoff turn fail. The log holds a WARN line, and no thread is archived — intent 23.
 
 ## Open questions
 

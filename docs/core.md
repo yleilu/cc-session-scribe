@@ -25,17 +25,17 @@ document.
 
 ### Intent
 
-1. *(proposed)* The framework must run exactly two phases, scribe and dream. Each phase must have the shape trigger, then user process, then output.
-2. *(proposed)* The framework must own only the trigger, the gate, the dispatch, the persist step and the scope that it grants to a job.
-3. *(proposed)* The job-agent of the user must own all analysis and all decisions in each phase.
-4. *(proposed)* The framework must never read or dictate where or what scribe and dream write. Its persist step must move output bytes only to the local paths and the git refs that the job declares, with no judgment on them. It must never read the content of an output file or of the memory store of a job.
-5. *(proposed)* A job must be one job dir that holds a lead agent and the helper agents of the job. The job must set which helpers exist and the order of their calls.
-6. *(proposed)* A job must be able to take part in the scribe phase only, the dream phase only, or both phases.
-7. *(proposed)* The frontmatter of the lead `agent.md` of a job must hold the parameters that the framework reads, for example the scribe cadence and the dream schedule.
-8. *(proposed)* The scribe phase must run on session activity, at the scribe cadence of the job, and a cheap gate must skip a trigger that has no new input.
-9. *(proposed)* The dream phase must run on the dream schedule of each job. The job, not the framework, must decide from its own state which scribe output a dream analyzes.
-10. *(proposed)* Each job must run independently of the other jobs.
-11. *(proposed)* A dream act must be whatever the job decides. The framework must never require a report as a separate output.
+1. The framework must run exactly two phases, scribe and dream. Each phase must have the shape trigger, then user process, then output.
+2. The framework must own only the trigger, the gate, the dispatch, the persist step and the scope that it grants to a job.
+3. The job-agent of the user must own all analysis and all decisions in each phase.
+4. The framework must never read or dictate where or what scribe and dream write. Its persist step must move output bytes only to the local paths and the git refs that the job declares, with no judgment on them. It must never read the content of an output file or of the memory store of a job.
+5. A job must be one job dir that holds a lead agent and the helper agents of the job. The job must set which helpers exist and the order of their calls.
+6. A job must be able to take part in the scribe phase only, the dream phase only, or both phases.
+7. The frontmatter of the lead `agent.md` of a job must hold the parameters that the framework reads, for example the scribe cadence and the dream schedule.
+8. The scribe phase must run on session activity, at the scribe cadence of the job, and a cheap gate must skip a trigger that has no new input.
+9. The dream phase must run on the dream schedule of each job. The job, not the framework, must decide from its own state which scribe output a dream analyzes.
+10. Each job must run independently of the other jobs.
+11. A dream act must be whatever the job decides. The framework must never require a report as a separate output.
 
 ## Design
 
