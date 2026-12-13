@@ -1,0 +1,451 @@
+#!/usr/bin/env bash
+# apply: the apply program. Serves docs/specs/overview.md -> Apply gate, The background apply,
+# Recovery after a lost lock file, and docs/specs/dream.md -> Session lifecycle and rotation.
+#   apply <job>                           the plan (a dry run). The project is $PWD (C1).
+#   apply <job> --yes                     the apply, after the yes of the user, then the orphan report.
+#   apply --background <project-root> <job>  the apply of the Stop hook. Output to the log only.
+# Exit: 0 done. 1 an export, an ant or a state error. 2 a usage error or an unknown job.
+# It never adds --force or --prune, never names a directory, never archives or deletes a piece.
+set -uo pipefail
+SS_SELF_DIR="$(cd "$(dirname "$0")" && pwd)"
+. "$SS_SELF_DIR/lib.sh"
+
+# The Stop hook and the Bash tool of Claude Code can lack a key that a login profile exports.
+# With no key, apply runs itself one time in a login shell, before any other work (the same rule
+# as the sender, docs/specs/overview.md -> Send and collect).
+ss_login_reexec apply-login-env "$0" "$@"
+
+AP_BG=0 AP_PID=- AP_JOB=- AP_ROOT='' AP_JD='' AP_ED='' AP_SOURCE='' AP_KEYS=''
+AP_FILES=''          # the files that ant apply names, one per line
+AP_OMIT_STORE=0      # 1: leave src/memory_store.yaml out (D15)
+AP_FOUND=''          # the agent and environment files that the recovery found, one per line
+AP_REC_STORE=''      # the memory store ID that the recovery found
+AP_KEPT_STORE=''     # the memory store that the apply keeps out of ant apply (D15)
+
+say() { [ "$AP_BG" = 1 ] || printf '%s\n' "$*"; }
+err() {
+  [ "$AP_BG" = 1 ] || printf 'apply: %s\n' "$*" >&2
+  ss_log "$AP_PID" "$AP_JOB" ERROR "$*"
+}
+
+
+# _find_job <cwd> <job>: set AP_PID, AP_ROOT and AP_JD from the job set. Exit 1 when no such job.
+_find_job() {
+  local line
+  line=$(ss_job_set "$1" | awk -F'\t' -v j="$2" '($1 "") == (j "") { print; exit }')
+  [ -n "$line" ] || return 1
+  AP_PID=$(printf '%s\n' "$line" | cut -f2)
+  AP_ROOT=$(printf '%s\n' "$line" | cut -f3)
+  AP_JD=$(printf '%s\n' "$line" | cut -f4)
+}
+
+# _skill_hash_err: the error of a failed skill hash. A skill that does not resolve gets the same
+# message as in the skill export.
+_skill_hash_err() {
+  local n
+  while IFS= read -r n; do
+    [ -n "$n" ] || continue
+    if ! ss_skill_resolve "$AP_ROOT" "$n" >/dev/null 2>&1; then
+      ss_log "$AP_PID" "$AP_JOB" ERROR skill-missing "name=$n"
+      err "a declared skill does not resolve (see the log)"
+      return 0
+    fi
+  done <<< "$(_ss_skill_names "$AP_KEYS" 2>/dev/null)"
+  err "hash of the declared skills failed"
+}
+
+# _export: steps 1 to 5. Sets AP_ED, AP_SOURCE, AP_KEYS, AP_FILES, AP_JH and AP_SH. The hashes
+# come before the copy: a commit during the apply then shows as a change at the next Stop.
+_export() {
+  local rc=0 vault
+  AP_SOURCE=$(ss_job_source "$AP_JD")
+  AP_JH=$(ss_job_hash "$AP_JD" "$AP_SOURCE") || { err "hash of the job files failed"; return 1; }
+  AP_FILES=$(ss_export "$AP_PID" "$AP_JOB" "$AP_JD" "$AP_SOURCE") || { err "export of the job files failed"; return 1; }
+  AP_ED=$(ss_export_dir "$AP_PID" "$AP_JOB") || return 1
+  AP_KEYS=$(cat "$AP_ED/keys.json") || return 1
+  # The skill hash reads the skill files before their copy, the same as the job hash.
+  AP_SH=$(ss_skill_hash "$AP_ROOT" "$AP_KEYS" 2>/dev/null) || { _skill_hash_err; return 1; }
+  ss_export_skills "$AP_PID" "$AP_JOB" "$AP_ROOT" || rc=$?
+  case $rc in
+    0) ;;
+    4) err "a declared skill does not resolve (see the log)"; return 1 ;;
+    *) err "export of the declared skills failed (exit $rc)"; return 1 ;;
+  esac
+  vault=$(ss_export_services "$AP_PID" "$AP_JOB") || { err "export of the services failed (exit $?)"; return 1; }
+  [ -z "$vault" ] || AP_FILES="$AP_FILES$SS_NL$vault"
+}
+
+# _kept_store: when the lock file holds no memory store of the job pair, print the ID of a
+# store of the pair in the cloud (by name or metadata). That store stays out of ant apply, and
+# the session create finds it by name (D15). Exit 1 on a list error: never risk a second store.
+_kept_store() {
+  [ -z "$(ss_lock_ids "$AP_PID" "$AP_JOB" | jq -r '.memory_store // empty')" ] || return 0
+  ss_store_by_name "$AP_PID" "$AP_JOB" || { err "the memory store list failed, nothing applied"; return 1; }
+}
+
+# _use_kept_store: set AP_KEPT_STORE and AP_OMIT_STORE from the lock file and the cloud.
+_use_kept_store() {
+  AP_KEPT_STORE=$(_kept_store) || return 1
+  [ -z "$AP_KEPT_STORE" ] || AP_OMIT_STORE=1
+}
+
+# _ant_apply <lock> <flag>...: ant apply from the export dir, on each named file. Output on stdout.
+# Each call that names the lock file of the project holds the project file lock (the last lock
+# of the lock order), so two applies of two jobs never write that file at the same time.
+_ant_apply() {
+  local rc=0 pl=''
+  if [ "$1" = "$(ss_lockfile "$AP_PID")" ]; then
+    pl="file.claude-lock.$AP_PID"
+    ss_lock_take "$pl" "$SS_PROJECT_LOCK_WAIT" || { echo "the project lock file is busy"; return 1; }
+  fi
+  [ -z "$pl" ] || _prune_stale_keys "$1" || { ss_lock_drop "$pl"; echo "the prune of the lock file failed"; return 1; }
+  _ant_apply_run "$@" || rc=$?
+  [ -z "$pl" ] || ss_lock_drop "$pl"
+  return "$rc"
+}
+
+# SS_JQ_STALE: jq function stale($c; $o): true for a key of the job pair under an export root
+# other than the current one. $c is the current key prefix, $o is "/export/<project-id>/<job>/".
+SS_JQ_STALE='def stale($c; $o): (startswith($c) | not) and (("/" + .) | contains($o));'
+
+# _prune_stale_keys <lock>: remove each entry of the job pair under an earlier export root. Such
+# an entry holds the ID of a piece of the current root with an old version, and ant apply then
+# refuses the update as an edit outside the config. The caller holds the project file lock.
+_prune_stale_keys() {
+  local c o n out
+  [ -f "$1" ] || return 0
+  c="$(ss_export_dir_rel "$AP_PID" "$AP_JOB")/" || return 1
+  o="/export/$AP_PID/$AP_JOB/"
+  n=$(jq --arg c "$c" --arg o "$o" "$SS_JQ_STALE"' [.resources // {} | keys[] | select(stale($c; $o))] | length' "$1") || return 1
+  [ "$n" != 0 ] || return 0
+  out=$(jq --arg c "$c" --arg o "$o" "$SS_JQ_STALE"' .resources |= with_entries(select(.key | stale($c; $o) | not))' "$1") \
+    && [ -n "$out" ] || return 1
+  printf '%s\n' "$out" | ss_atomic_write "$1" || return 1
+  ss_log "$AP_PID" "$AP_JOB" lock-stale-keys "removed=$n"
+}
+
+_ant_apply_run() {
+  local lock="$1" f files=()
+  shift
+  while IFS= read -r f; do
+    [ -n "$f" ] || continue
+    [ "$AP_OMIT_STORE" = 1 ] && [ "$f" = src/memory_store.yaml ] && continue
+    files+=("$f")
+  done <<< "$AP_FILES"
+  (cd "$AP_ED" && ss_ant apply "$@" --lock-file "$lock" "${files[@]}") 2>&1
+}
+
+# --- Recovery after a lost lock file ---
+
+# _key_prefix <dir>: the prefix of a lock key, for a lock file in <dir>. The lock file of the
+# project and the plan lock in the export dir are the two dirs. ant apply 2.14.0 refuses a key
+# that does not start with ./, ../ or https://, so a key in the export dir starts with ./.
+_key_prefix() {
+  local d
+  d=$(cd "$1" && pwd -P) || return 1
+  if [ "$d" = "$AP_ED" ]; then echo './'
+  elif [ "$d" = "$(cd "$SS_STATE_DIR/$AP_PID" && pwd -P)" ]; then echo "$(ss_export_dir_rel "$AP_PID" "$AP_JOB")/"
+  else return 1; fi
+}
+
+# _write_lock <out-lock> <resources-json>: a lock file in the form of lock-spike.json.
+_write_lock() {
+  jq -n --argjson r "$2" --arg ws "${ANTHROPIC_WORKSPACE_ID:-}" --arg url "${ANTHROPIC_BASE_URL:-https://api.anthropic.com}" '
+    {version: 1, origin: ({base_url: $url} + (if $ws != "" then {workspace_id: $ws} else {} end)), resources: $r}' |
+    ss_atomic_write "$1"
+}
+
+# ss_recover <project-id> <job> <out-lock>: find the cloud pieces of the job pair by their names
+# and write their IDs into <out-lock>, each key relative to the dir of <out-lock>. Prints
+# "recovered <kind> <id>" or "new <kind>" for each piece. Exit 1 on a list error: then it
+# writes no lock file, so that no apply creates a second piece.
+ss_recover() {
+  local pid="$1" job="$2" out="$3" name="cc-session-scribe/$1/$2" prefix agents envs stores
+  local vaults='' res='{}' hit spec file kind rows n id ver h
+  prefix=$(_key_prefix "$(dirname "$out")") || { err "recovery: no key form for $out"; return 1; }
+  agents=$(ss_ant_list beta:agents list) || return 1
+  envs=$(ss_ant_list beta:environments list) || return 1
+  stores=$(ss_ant_list beta:memory-stores list) || return 1
+  if [ -f "$AP_ED/src/vault.yaml" ]; then vaults=$(ss_ant_list beta:vaults list) || return 1; fi
+  spec="src/agent.md agent $name"
+  for h in "$AP_ED"/src/*/agent.md; do
+    [ -f "$h" ] || continue
+    h=$(basename "$(dirname "$h")")
+    spec="$spec${SS_NL}src/$h/agent.md agent $name/$h"
+  done
+  spec="$spec${SS_NL}src/environment.yaml environment $name${SS_NL}src/memory_store.yaml memory_store $name"
+  if [ -f "$AP_ED/src/vault.yaml" ]; then spec="$spec${SS_NL}src/vault.yaml vault $name"; fi
+  while read -r file kind n; do
+    case $kind in agent) rows=$agents ;; environment) rows=$envs ;; memory_store) rows=$stores ;; *) rows=$vaults ;; esac
+    hit=$(printf '%s\n' "$rows" | jq -sr --arg n "$n" --arg k "$kind" --arg p "$pid" --arg j "$job" '
+      map(select(type == "object" and .archived_at == null and
+        (if $k == "vault" then .display_name == $n and .metadata.project == $p and .metadata.job == $j
+         else .name == $n end)))
+      | first | if . == null then empty else "\(.id)\t\(.version // "" | tostring)" end') || return 1
+    if [ -z "$hit" ]; then
+      say "new $kind"
+      continue
+    fi
+    id=$(printf '%s\n' "$hit" | cut -f1)
+    ver=$(printf '%s\n' "$hit" | cut -f2)
+    res=$(printf '%s' "$res" | jq -c --arg key "$prefix$file" --arg kind "$kind" --arg id "$id" --arg v "$ver" '
+      . + {($key): ({kind: $kind, id: $id} + (if $v != "" then {version: $v} else {} end))}') || return 1
+    case $kind in
+      agent | environment) AP_FOUND="$AP_FOUND$file$SS_NL" ;;
+      memory_store) AP_REC_STORE=$id ;;
+    esac
+    say "recovered $kind $id"
+  done <<< "$spec"
+  _write_lock "$out" "$res"
+}
+
+# _fallback_needed <plan>: exit 0 when the plan creates a file that the recovery found.
+# A plan path is relative to the lock file. Its part after the last "src/" (else after its
+# first dir) is compared with the export path after "src/".
+_fallback_needed() {
+  [ -n "$AP_FOUND" ] || return 1
+  printf '%s\n' "$1" | FOUND="$AP_FOUND" awk '
+    BEGIN { n = split(ENVIRON["FOUND"], f, "\n"); for (i = 1; i <= n; i++) if (f[i] != "") want[substr(f[i], 5)] = 1 }
+    $1 == "+" && $3 == "create" {
+      p = $2
+      while (sub(/^\.\.?\//, "", p)) ;
+      k = 0; t = p
+      while ((i = index(t, "src/")) > 0) { k += i + 3; t = substr(t, i + 4) }
+      if (k) p = substr(p, k + 1); else sub(/^[^\/]*\//, "", p)
+      if (p in want) { hit = 1 }
+    }
+    END { exit !hit }'
+}
+
+# _recover_into <out-lock> <replan 0|1>: the recovery, a dry run with its lock file and the
+# fallback (D15). With replan 1, a fallback runs the dry run again, so that the user sees the
+# plan of the fallback. Prints the last plan on stdout. Exit 1 on an error. Call it with no
+# command substitution: the fallback sets AP_OMIT_STORE. Never in the background mode.
+_recover_into() {
+  local lock="$1" replan="$2" plan
+  ss_recover "$AP_PID" "$AP_JOB" "$lock" || { err "recovery: a list call failed, nothing applied"; return 1; }
+  plan=$(_ant_apply "$lock" --dry-run -v) || { printf '%s\n' "$plan"; err "ant apply --dry-run failed"; return 1; }
+  if _fallback_needed "$plan"; then
+    _write_lock "$lock" '{}' || return 1
+    # Keep the store out only when the recovery found one. Else this apply creates it.
+    if [ -n "$AP_REC_STORE" ]; then AP_OMIT_STORE=1 AP_KEPT_STORE=$AP_REC_STORE; fi
+    say 'recovery fallback: only the memory store is kept'
+    ss_log "$AP_PID" "$AP_JOB" recovery-fallback
+    [ "$replan" = 1 ] || { printf '%s\n' "$plan"; return 0; }
+    plan=$(_ant_apply "$lock" --dry-run -v) || { printf '%s\n' "$plan"; err "ant apply --dry-run failed"; return 1; }
+  fi
+  printf '%s\n' "$plan"
+}
+
+# _has_lead: exit 0 when the lock file of the project holds the lead agent of the job pair.
+# This is the recovery trigger, for each job: a missing lock file, or a lock file that only
+# other job pairs wrote, both take the recovery.
+_has_lead() {
+  [ -n "$(ss_lock_ids "$AP_PID" "$AP_JOB" | jq -r '.lead // empty')" ]
+}
+
+# _merge_lock <new-lock> <lock>: write <lock> with the entries of <new-lock> and the entries of
+# the other job pairs in <lock>. The old entries of this job pair go.
+_merge_lock() {
+  local rc=0
+  ss_lock_take "file.claude-lock.$AP_PID" "$SS_PROJECT_LOCK_WAIT" || return 1
+  _merge_lock_run "$@" || rc=$?
+  ss_lock_drop "file.claude-lock.$AP_PID"
+  return "$rc"
+}
+
+_merge_lock_run() {
+  local p out
+  [ -f "$2" ] || { mv "$1" "$2"; return; }
+  p="$(ss_export_dir_rel "$AP_PID" "$AP_JOB")/" || return 1
+  # The jq result goes to a variable first: a failed jq never writes an empty lock file.
+  # The old entries of this job pair go, also the ones under an earlier export root.
+  out=$(jq -s --arg p "$p" --arg o "/export/$AP_PID/$AP_JOB/" "$SS_JQ_STALE"' .[0] as $old | .[1]
+    | .resources = (($old.resources // {} | with_entries(select((.key | startswith($p)) or (.key | stale($p; $o)) | not))) + .resources)' \
+    "$2" "$1") && [ -n "$out" ] || return 1
+  printf '%s\n' "$out" | ss_atomic_write "$2" || return 1
+  rm -f "$1"
+}
+
+# --- The modes ---
+
+do_plan() {
+  local lock plan
+  _export || return 1
+  lock=$(ss_lockfile "$AP_PID")
+  if _has_lead; then
+    _use_kept_store || return 1
+    plan=$(_ant_apply "$lock" --dry-run -v) || { say "$plan"; err "ant apply --dry-run failed"; return 1; }
+  else
+    # No $(...) here: the fallback sets AP_OMIT_STORE in this shell.
+    _recover_into "$AP_ED/claude-lock.json" 1
+    return
+  fi
+  say "$plan"
+}
+
+# _orphans: overview -> the orphan report. Each agent, environment, memory store, vault and
+# custom skill of the job pair (by name or metadata) whose ID the lock file does not hold, minus
+# the kept store. A kind whose list holds no metadata is skipped, with a log line. It only reads.
+_orphans() {
+  local ids rows kind cmd opts
+  ids=$(jq -r '.resources[].id' "$(ss_lockfile "$AP_PID")" 2>/dev/null) || ids=''
+  [ -z "$AP_KEPT_STORE" ] || ids="$ids$SS_NL$AP_KEPT_STORE"
+  # One line for each kind: <kind> <list command> [<option>...]. ss_ant closes the stdin of ant.
+  while read -r kind cmd opts; do
+    # shellcheck disable=SC2086 # opts is a fixed word list of this function
+    rows=$(ss_ant_list "$cmd" list $opts 2>/dev/null) || {
+      say "orphan report: the $kind list failed"
+      continue
+    }
+    if ! printf '%s\n' "$rows" | jq -se 'any(.[]; type == "object" and has("metadata"))' >/dev/null; then
+      ss_log "$AP_PID" "$AP_JOB" orphan-report-skip "kind=$kind" reason=no-metadata
+      continue
+    fi
+    printf '%s\n' "$rows" | jq -r --arg n "cc-session-scribe/$AP_PID/$AP_JOB" --arg p "$AP_PID" --arg j "$AP_JOB" '
+      select(type == "object" and .archived_at == null)
+      | (.name // .display_name // .display_title // "") as $x
+      | select((.metadata.project == $p and .metadata.job == $j) or $x == $n or ($x | startswith($n + "/")))
+      | "\(.id)\t\($x)"' | while IFS= read -r line; do
+      printf '%s\n' "$ids" | grep -Fxq -- "${line%%"$SS_TAB"*}" || say "orphan $kind ${line%%"$SS_TAB"*} ${line#*"$SS_TAB"}"
+    done
+  done <<'EOF'
+agent beta:agents
+environment beta:environments
+memory_store beta:memory-stores
+vault beta:vaults
+skill beta:skills --source custom
+EOF
+}
+
+# _rotate_pending <rc> <sid>: after a rotation that did not end (exit 1 or 2), set the marker that
+# makes the next send rotate.
+_rotate_pending() {
+  case $1 in
+    0 | 3) ;;
+    *) ss_jobs_set "$AP_PID" "$AP_JOB" rotate-pending=1 || err "write of rotate-pending failed"
+       err "rotation of $2 ended with exit $1 (the next send rotates)" ;;
+  esac
+}
+
+# do_yes: steps 1 to 10. The caller holds the apply lock.
+do_yes() {
+  local lock tmp out rc=0 before after sid jh sh state ds cad sched="$SS_PLUGIN_ROOT/scripts/schedule"
+  _export || return 1
+  lock=$(ss_lockfile "$AP_PID")
+  if _has_lead; then
+    _use_kept_store || return 1
+  elif [ "$AP_BG" = 1 ]; then
+    ss_log "$AP_PID" "$AP_JOB" apply-skip reason=no-lead
+    return 0
+  else
+    mkdir -p "$SS_STATE_DIR/$AP_PID" || return 1
+    tmp=$(mktemp "$SS_STATE_DIR/$AP_PID/.claude-lock.XXXXXX") || return 1
+    _recover_into "$tmp" 0 || { rm -f "$tmp"; return 1; }
+    _merge_lock "$tmp" "$lock" || { rm -f "$tmp"; return 1; }
+  fi
+  before=$(ss_lock_ids "$AP_PID" "$AP_JOB" | jq -c .versions) || return 1
+  out=$(_ant_apply "$lock" --yes) || rc=$?
+  if [ "$rc" != 0 ]; then
+    ss_log "$AP_PID" "$AP_JOB" apply-failed "rc=$rc" "output=$out"
+    if printf '%s\n' "$out" | grep -qi 'outside this config'; then
+      err "ant apply refused: $(printf '%s\n' "$out" | grep -i 'outside this config' | head -n 1)"
+      ss_wb_error "$AP_PID" "$AP_JOB" "ant apply refused the job $AP_JOB: a cloud piece changed outside this lock file, for example by a manual edit or by an apply with a different lock file. Check the change. To take the cloud state, move $(ss_lockfile "$AP_PID") aside, then run the apply again: it finds the pieces of each job by name."
+    else
+      say "$out"
+      err "ant apply failed (exit $rc)"
+    fi
+    return 1
+  fi
+  say "$out"
+  ss_log "$AP_PID" "$AP_JOB" apply-done
+  # Step 7.
+  jh=$AP_JH sh=$AP_SH
+  # A failed list keeps an applied state. Only a first apply writes needs-credential then.
+  state=$(ss_cred_state "$AP_PID" "$AP_JOB" "$AP_JD") || {
+    state=$(ss_jobs_get "$AP_PID" "$AP_JOB" | cut -f4) || state=''
+    case $state in applied | needs-credential) ;; *) state=needs-credential ;; esac
+    err "the credential list failed, the state is $state"
+  }
+  ss_jobs_set "$AP_PID" "$AP_JOB" "job-hash=$jh" "skill-hash=$sh" "state=$state" || { err "write of the jobs row failed"; return 1; }
+  [ "$state" = applied ] || say "needs-credential: run $(_q "$SS_PLUGIN_ROOT/scripts/credential") set $(_q "$AP_JOB") <service> for each service that has no credential"
+  # Step 8.
+  after=$(ss_lock_ids "$AP_PID" "$AP_JOB" | jq -c .versions) || return 1
+  sid=$(ss_jobs_get "$AP_PID" "$AP_JOB" | cut -f5)
+  if [ "$before" != "$after" ] && [ -n "$sid" ]; then
+    rc=0
+    ss_rotate_locked "$AP_PID" "$AP_JOB" "$AP_ROOT" "$sid" || rc=$?
+    _rotate_pending "$rc" "$sid"
+  fi
+  # Step 9.
+  rc=0
+  ds=$(printf '%s' "$AP_KEYS" | jq -r '."dream-schedule" // empty')
+  if [ -n "$ds" ]; then "$sched" install "$AP_PID" "$AP_JOB" dream "$ds" "$AP_ROOT" >/dev/null || rc=1
+  else "$sched" remove "$AP_PID" "$AP_JOB" dream >/dev/null || rc=1; fi
+  cad=$(printf '%s' "$AP_KEYS" | jq -r --arg d "$SS_SCRIBE_CADENCE_DEFAULT" '."scribe-cadence" // $d')
+  "$sched" install "$AP_PID" "$AP_JOB" scribe "$cad" "$AP_ROOT" >/dev/null || rc=1
+  [ "$rc" = 0 ] || { err "a schedule entry failed"; return 1; }
+}
+
+# _no_key: the reason that apply calls no ant. Background: a log line and a notice line.
+# Foreground: stderr. The caller exits.
+_no_key() {
+  local why="ANTHROPIC_API_KEY is empty for the apply, and no login shell ran, so it ran nothing."
+  [ -z "${SS_LOGIN_RAN:-}" ] || why="A login shell found no ANTHROPIC_API_KEY for the apply, so it ran nothing."
+  why="$why Export the key in a file that every zsh reads, ~/.zshenv or ~/.zprofile, or for bash in ~/.bash_profile or ~/.profile."
+  ss_log "$AP_PID" "$AP_JOB" apply-skip reason=no-api-key
+  if [ "$AP_BG" = 1 ]; then
+    ss_wb_error "$AP_PID" "$AP_JOB" "$why"
+  else
+    printf 'apply: %s\n' "$why" >&2
+  fi
+}
+
+# --- Main ---
+case "${1:-}" in
+  --background)
+    [ "$#" = 3 ] || { echo 'usage: apply --background <project-root> <job>' >&2; exit 2; }
+    AP_BG=1 AP_JOB=$3
+    exec >/dev/null 2>&1
+    _find_job "$2" "$3" || { err "no job $3 in $2"; exit 2; }
+    if ! _has_lead; then
+      ss_log "$AP_PID" "$AP_JOB" apply-skip reason=no-lead
+      exit 0
+    fi
+    ;;
+  '' | -*) echo 'usage: apply <job> [--yes] | apply --background <project-root> <job>' >&2; exit 2 ;;
+  *)
+    AP_JOB=$1
+    case "$#:${2:-}" in 1:|2:--yes) ;; *) echo 'usage: apply <job> [--yes]' >&2; exit 2 ;; esac
+    _find_job "$PWD" "$1" || { echo "apply: no job $1 in $PWD" >&2; exit 2; }
+    ;;
+esac
+
+if [ -z "${ANTHROPIC_API_KEY:-}" ]; then
+  _no_key
+  exit 1
+fi
+
+AP_LOCK="apply.$AP_PID.$AP_JOB"
+if ! ss_lock_take "$AP_LOCK" "$SS_LOCK_WAIT"; then
+  ss_log "$AP_PID" "$AP_JOB" apply-skip reason=apply-lock
+  [ "$AP_BG" = 1 ] && exit 0
+  echo "apply: an other apply of $AP_JOB runs. Try again later." >&2
+  exit 1
+fi
+trap 'ss_lock_drop "$AP_LOCK"' EXIT
+
+rc=0
+if [ "$AP_BG" = 0 ] && [ "${2:-}" != --yes ]; then
+  do_plan || rc=$?
+  ss_lock_drop "$AP_LOCK"
+  trap - EXIT
+  [ "$rc" = 0 ] || exit "$rc"
+  say "After the yes of the user, run: cd $(_q "$AP_ROOT") && $(_q "$SS_PLUGIN_ROOT/scripts/apply") $(_q "$AP_JOB") --yes"
+  exit 0
+fi
+do_yes || rc=$?
+ss_lock_drop "$AP_LOCK"
+trap - EXIT
+[ "$AP_BG" = 1 ] || [ "$rc" != 0 ] || _orphans
+exit "$rc"

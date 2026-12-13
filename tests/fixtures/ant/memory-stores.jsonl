@@ -1,0 +1,1 @@
+{"archived_at":null,"created_at":"2026-11-28T16:48:01.617307Z","description":"Spike store. Holds the pending notes of the spike job under /pending/.","id":"memstore_01TEST1","metadata":{"job":"spikejob","project":"spike","spike":"cc-session-scribe-spike"},"name":"cc-session-scribe/-test-project/testjob","type":"memory_store","updated_at":"2026-11-28T16:48:01.617307Z"}

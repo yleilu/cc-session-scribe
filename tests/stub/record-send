@@ -1,0 +1,9 @@
+#!/usr/bin/env bash
+# Stub of scripts/send: appends its argv to $HOME/.stub/send.log and its stdin, or "empty",
+# to $HOME/.stub/send.stdin, one line for each call.
+mkdir -p "$HOME/.stub"
+in=''
+[ -t 0 ] || in=$(cat)
+[ -n "$in" ] || in=empty
+printf '%s\n' "$in" >> "$HOME/.stub/send.stdin"
+printf '%s\n' "$*" >> "$HOME/.stub/send.log"

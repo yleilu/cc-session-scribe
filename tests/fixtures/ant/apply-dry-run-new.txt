@@ -1,0 +1,44 @@
+First apply  /home/test/state/job-lock.json does not exist yet and will be created
+
+Resources will be created with
+  credentials   API key (ANTHROPIC_API_KEY)
+  host          api.anthropic.com
+  organization  00000000-0000-0000-0000-000000000000
+  workspace     
+
+Preview  /home/test/state/job-lock.json (new)
+
+± Name                                           Plan
++ ../job/environment.yaml   create
+    config: {"networking":{"type":"limited"},"type":"cloud"}
+    metadata: {"job":"spikejob","project":"spike","spike":"cc-session-scribe-spike"}
+    name: "cc-session-scribe/-test-project/testjob"
+
++ ../job/memory_store.yaml  create
+    description: "Spike store. Holds the pending notes of the spike job under /pending/."
+    metadata: {"job":"spikejob","project":"spike","spike":"cc-session-scribe-spike"}
+    name: "cc-session-scribe/-test-project/testjob"
+
++ ../job/dream/agent.md     create
+    metadata: {"helper":"dream","job":"spikejob","project":"spike","spike":"cc-session-scribe-spike"}
+    model: {"effort":"low","id":"claude-opus-5-5"}
+    name: "cc-session-scribe/-test-project/testjob/dream"
+    system: "You are the dream helper. List the files `/mnt/memory/*/pending/*.md`.\n\n- When there is no pending note, reply `dream: nothing to do` and stop.\n- Otherwise write one summary of at most five lines to `/mnt/session/outputs/journal/summary.md`. Then remove each pending note that you read. Reply with the summary path and the count of notes."
+    tools: [{"configs":[{"enabled":false,"name":"web_fetch"},{"enabled":false,"name":"web_search"}],"default_config":{"enabled":true,"permission_policy":{"type":"always_allow"}},"type":"agent_toolset_20260401"}]
+
++ ../job/scribe/agent.md    create
+    metadata: {"helper":"scribe","job":"spikejob","project":"spike","spike":"cc-session-scribe-spike"}
+    model: {"effort":"low","id":"claude-sonnet-5-5"}
+    name: "cc-session-scribe/-test-project/testjob/scribe"
+    system: "You are the scribe helper. Read each file that the task names. For each file, write one note of at most three lines to `\u003cmemory mount\u003e/pending/\u003cfile name\u003e.md`. Create the `pending` directory when it does not exist. Reply with the paths that you wrote, and nothing else."
+    tools: [{"configs":[{"enabled":false,"name":"web_fetch"},{"enabled":false,"name":"web_search"}],"default_config":{"enabled":true,"permission_policy":{"type":"always_allow"}},"type":"agent_toolset_20260401"}]
+
++ ../job/agent.md           create
+    metadata: {"job":"spikejob","project":"spike","spike":"cc-session-scribe-spike"}
+    model: {"effort":"low","id":"claude-haiku-5-5"}
+    multiagent: {"subagents":{"inline_agents":{"type":"disabled"},"predefined_agents":[{"id":"(known after apply)","type":"agent","version":"(known after apply)"},{"id":"(known after apply)","type":"agent","version":"(known after apply)"}],"type":"enabled"},"type":"multiagent_20261001","workflows":{"type":"disabled"}}
+    name: "cc-session-scribe/-test-project/testjob"
+    system: "You are a router. You do no job work yourself. You have two helpers in your roster: the scribe helper (its name ends in `/scribe`) and the dream helper (its name ends in `/dream`).\n\nEach user message starts with a header. The line `phase:` is `scribe` or `dream`. A dream header can also hold the line `trigger: on-demand`.\n\nThe memory store is mounted under `/mnt/memory/`. Pending notes are the files `/mnt/memory/*/pending/*.md`.\n\nRules:\n\n1. Phase `scribe`: send one task to the scribe helper. Put the upload paths of the header and the memory mount path in the task. Wait for its report. Then end your turn with one line.\n2. Phase `dream` with no `trigger: on-demand` line: list the pending notes with one glob call. When there is no pending note, reply `no pending notes` and end your turn. Do not send a task to any helper. When there are pending notes, send one task to the dream helper with their paths. Wait for its report. Then end your turn with one line.\n3. Phase `dream` with the line `trigger: on-demand`: always send one task to the dream helper, also when there is no pending note. Wait for its report. Then end your turn with one line.\n4. Always send a task to the thread of that helper that you used before, when one exists. Never start a second thread for the same helper."
+    tools: [{"configs":[{"enabled":true,"name":"read"},{"enabled":true,"name":"glob"},{"enabled":true,"name":"bash"}],"default_config":{"enabled":false,"permission_policy":{"type":"always_allow"}},"type":"agent_toolset_20260401"}]
+
+Resources  + 5 to create

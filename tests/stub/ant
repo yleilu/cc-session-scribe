@@ -1,0 +1,102 @@
+#!/usr/bin/env bash
+# Stub of the ant CLI. See tests/lib/sandbox.sh for the stub_ant_* helpers.
+# Key of a call: the first two non-flag words joined with ".", for example
+# beta:sessions:events.send or files.upload. "apply" and "version" take one word.
+# Reply: next file of $STUB_ANT_DIR/<key>/ (moved to used/), else
+# $STUB_ANT_DIR/<key>.default, else {}. "<name>.exit" beside a reply sets the exit code.
+for a in "$@"; do
+  if [ "$a" = "--help" ]; then echo stub; exit 0; fi
+done
+
+words=()
+skip=0
+for a in "$@"; do
+  if [ "$skip" = 1 ]; then skip=0; continue; fi
+  case "$a" in
+    --format|--beta|--transform|--base-url|--api-key|--workspace-id) skip=1; continue ;;
+    -*) continue ;;
+  esac
+  words+=("$a")
+  case "${words[0]}" in
+    apply|version) break ;;
+  esac
+  [ "${#words[@]}" -ge 2 ] && break
+done
+key=""
+for w in "${words[@]}"; do key="${key:+$key.}$w"; done
+
+mkdir -p "$STUB_ANT_DIR" "$(dirname "$STUB_ANT_LOG")"
+# Read all of stdin first, the same as the real ant.
+stdin_file=$(mktemp "$STUB_ANT_DIR/stdin.XXXXXX")
+if [ -t 0 ]; then : > "$stdin_file"; else cat > "$stdin_file"; fi
+argv_json=$(printf '%s\0' "$@" | jq -Rs 'split("\u0000")[:-1]')
+jq -nc --arg key "$key" --argjson argv "$argv_json" --rawfile stdin "$stdin_file" \
+  '{key:$key, argv:$argv, stdin:$stdin}' >> "$STUB_ANT_LOG"
+rm -f "$stdin_file"
+
+# STUB_ANT_SLEEP=<secs>: hang after the log line, as a stuck launch does. exec makes the sleep
+# the stub process, so a TERM stops it. STUB_ANT_IGNORE_TERM=1 ignores TERM, so only KILL stops it.
+if [ -n "${STUB_ANT_SLEEP:-}" ]; then
+  if [ -n "${STUB_ANT_IGNORE_TERM:-}" ]; then
+    trap '' TERM
+    while :; do sleep 1; done
+  fi
+  exec sleep "$STUB_ANT_SLEEP"
+fi
+
+# ant apply 2.14.0 refuses a lock file with a key outside these forms (Task 24, on the VM).
+if [ "$key" = apply ]; then
+  prev="" lock=""
+  for a in "$@"; do
+    [ "$prev" = "--lock-file" ] && lock="$a"
+    prev="$a"
+  done
+  if [ -n "$lock" ] && [ -f "$lock" ]; then
+    bad=$(jq -r '.resources // {} | keys[] | select(test("^(\\./|\\.\\./|https://)") | not)' "$lock" | head -n 1)
+    if [ -n "$bad" ]; then
+      printf '%s: entry "%s": resource keys start with ./, ../ or https://\n' "$lock" "$bad" >&2
+      exit 1
+    fi
+  fi
+fi
+
+reply="" code=0 reply_path=""
+q="$STUB_ANT_DIR/$key"
+if [ -d "$q" ]; then
+  first=$(ls "$q" 2>/dev/null | grep -E '^[0-9]{4}$' | sort | head -n 1)
+  if [ -n "$first" ]; then
+    reply="$q/$first"
+    [ ! -f "$reply.exit" ] || code=$(cat "$reply.exit")
+    mkdir -p "$q/used"
+    out=$(cat "$reply")
+    mv "$reply" "$q/used/"
+    reply_path="$q/used/$first"
+    [ ! -f "$q/$first.exit" ] || mv "$q/$first.exit" "$q/used/"
+  fi
+fi
+if [ -z "${out+x}" ]; then
+  if [ -f "$STUB_ANT_DIR/$key.default" ]; then
+    out=$(cat "$STUB_ANT_DIR/$key.default")
+    reply_path="$STUB_ANT_DIR/$key.default"
+    [ ! -f "$STUB_ANT_DIR/$key.default.exit" ] || code=$(cat "$STUB_ANT_DIR/$key.default.exit")
+  else
+    out='{}'
+  fi
+fi
+
+case "$key" in files.download|beta:files.download)
+  prev=""; target=""
+  for a in "$@"; do
+    [ "$prev" = "--output" ] && target="$a"
+    case "$a" in --output=*) target="${a#--output=}" ;; esac
+    prev="$a"
+  done
+  if [ -n "$target" ]; then
+    # Copy the bytes of the reply file. A shell variable would drop NUL bytes.
+    if [ -n "$reply_path" ]; then cp "$reply_path" "$target"; else printf '{}\n' > "$target"; fi
+    exit "$code"
+  fi
+  ;;
+esac
+printf '%s\n' "$out"
+exit "$code"

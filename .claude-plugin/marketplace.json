@@ -1,0 +1,14 @@
+{
+  "name": "cc-session-scribe-dev",
+  "description": "Local marketplace for the cc-session-scribe plugin (dev/test install).",
+  "owner": { "name": "Lei" },
+  "plugins": [
+    {
+      "name": "cc-session-scribe",
+      "description": "Observe Claude Code sessions and act on them on a schedule — a thin bash framework driven by user-authored jobs.",
+      "version": "0.1.0",
+      "source": "./",
+      "author": { "name": "Lei" }
+    }
+  ]
+}

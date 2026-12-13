@@ -1,0 +1,234 @@
+{
+  "agent": {
+    "description": null,
+    "execution_identity": {
+      "type": "service_account"
+    },
+    "id": "agent_01TEST2",
+    "mcp_servers": [],
+    "model": {
+      "effort": {
+        "type": "low"
+      },
+      "id": "claude-haiku-5-5",
+      "speed": "standard"
+    },
+    "multiagent": {
+      "advisor": {
+        "type": "disabled"
+      },
+      "subagents": {
+        "inline_agents": {
+          "type": "disabled"
+        },
+        "predefined_agents": [
+          {
+            "description": null,
+            "execution_identity": {
+              "type": "service_account"
+            },
+            "id": "agent_01TEST3",
+            "mcp_servers": [],
+            "model": {
+              "effort": {
+                "type": "low"
+              },
+              "id": "claude-sonnet-5-5",
+              "speed": "standard"
+            },
+            "name": "cc-session-scribe/-test-project/testjob/scribe",
+            "skills": [],
+            "system": "Test system prompt.",
+            "tools": [
+              {
+                "configs": [
+                  {
+                    "enabled": false,
+                    "name": "web_fetch",
+                    "permission_policy": {
+                      "type": "always_allow"
+                    },
+                    "type": "web_fetch",
+                    "url_sources": null
+                  },
+                  {
+                    "enabled": false,
+                    "name": "web_search",
+                    "permission_policy": {
+                      "type": "always_allow"
+                    },
+                    "type": "web_search"
+                  }
+                ],
+                "default_config": {
+                  "enabled": true,
+                  "permission_policy": {
+                    "type": "always_allow"
+                  }
+                },
+                "type": "agent_toolset_20260401"
+              }
+            ],
+            "type": "agent",
+            "version": 1
+          },
+          {
+            "description": null,
+            "execution_identity": {
+              "type": "service_account"
+            },
+            "id": "agent_01TEST4",
+            "mcp_servers": [],
+            "model": {
+              "effort": {
+                "type": "low"
+              },
+              "id": "claude-opus-5-5",
+              "speed": "standard"
+            },
+            "name": "cc-session-scribe/-test-project/testjob/dream",
+            "skills": [],
+            "system": "Test system prompt.",
+            "tools": [
+              {
+                "configs": [
+                  {
+                    "enabled": false,
+                    "name": "web_fetch",
+                    "permission_policy": {
+                      "type": "always_allow"
+                    },
+                    "type": "web_fetch",
+                    "url_sources": null
+                  },
+                  {
+                    "enabled": false,
+                    "name": "web_search",
+                    "permission_policy": {
+                      "type": "always_allow"
+                    },
+                    "type": "web_search"
+                  }
+                ],
+                "default_config": {
+                  "enabled": true,
+                  "permission_policy": {
+                    "type": "always_allow"
+                  }
+                },
+                "type": "agent_toolset_20260401"
+              }
+            ],
+            "type": "agent",
+            "version": 1
+          }
+        ],
+        "type": "enabled"
+      },
+      "type": "multiagent_20261001",
+      "workflows": {
+        "type": "disabled"
+      }
+    },
+    "name": "cc-session-scribe/-test-project/testjob",
+    "skills": [],
+    "system": "Test system prompt.",
+    "tools": [
+      {
+        "configs": [
+          {
+            "enabled": true,
+            "name": "read",
+            "permission_policy": {
+              "type": "always_allow"
+            },
+            "type": "read"
+          },
+          {
+            "enabled": true,
+            "name": "glob",
+            "permission_policy": {
+              "type": "always_allow"
+            },
+            "type": "glob"
+          },
+          {
+            "enabled": true,
+            "name": "bash",
+            "permission_policy": {
+              "type": "always_allow"
+            },
+            "type": "bash"
+          }
+        ],
+        "default_config": {
+          "enabled": false,
+          "permission_policy": {
+            "type": "always_allow"
+          }
+        },
+        "type": "agent_toolset_20260401"
+      }
+    ],
+    "type": "agent",
+    "version": 1
+  },
+  "budget": {
+    "max_list_cost": {
+      "amount": "2000",
+      "currency": "USD"
+    },
+    "type": "limit"
+  },
+  "created_at": "2026-11-28T16:50:56.410780Z",
+  "environment_id": "env_01TEST1",
+  "id": "sesn_01TEST1",
+  "metadata": {},
+  "outcome_evaluations": [],
+  "resources": [
+    {
+      "created_at": "2026-11-28T16:50:56.406687021Z",
+      "file_id": "file_01TEST1",
+      "id": "sesrsc_01TEST4",
+      "mount_path": "/mnt/session/uploads/transcripts/t1.jsonl.part-0",
+      "type": "file",
+      "updated_at": "2026-11-28T16:50:56.406687021Z"
+    },
+    {
+      "access": "read_write",
+      "description": "Spike store. Holds the pending notes of the spike job under /pending/.",
+      "memory_store_id": "memstore_01TEST1",
+      "mount_path": "/mnt/memory/cc-session-scribe-spike-spike-spikejob",
+      "name": "cc-session-scribe/-test-project/testjob",
+      "type": "memory_store"
+    }
+  ],
+  "stats": {
+    "active_seconds": 63.840999999999994,
+    "duration_seconds": 2368.831042
+  },
+  "status": "running",
+  "title": "cc-session-scribe/-test-project/testjob",
+  "type": "session",
+  "updated_at": "2026-11-28T17:30:25.241822Z",
+  "usage": {
+    "active_seconds": 61.466,
+    "cache_creation": {
+      "ephemeral_1h_input_tokens": 0,
+      "ephemeral_5m_input_tokens": 80225
+    },
+    "cache_read_input_tokens": 397388,
+    "input_tokens": 108,
+    "list_cost": {
+      "amount": "3",
+      "currency": "USD"
+    },
+    "output_tokens": 6103,
+    "server_tool_use": {
+      "web_fetch_requests": 0,
+      "web_search_requests": 0
+    }
+  },
+  "vault_ids": [],
+  "archived_at": null
+}

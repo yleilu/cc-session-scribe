@@ -1,0 +1,2 @@
+{"type":"file","id":"file_01TEST20","size_bytes":146,"created_at":"2026-11-29T05:00:00.000000Z","expires_at":null,"filename":"t1.jsonl.part-0","mime_type":"application/x-ndjson","downloadable":false,"scope":{"type":"session","id":"sesn_01TEST2"}}
+{"type":"file","id":"file_01TEST21","size_bytes":6,"created_at":"2026-11-29T05:04:40.000000Z","expires_at":null,"filename":"journal--2026-11-29.md","mime_type":"text/markdown","downloadable":true,"scope":{"type":"session","id":"sesn_01TEST2"}}

@@ -1,0 +1,4 @@
+#!/usr/bin/env bash
+# Stub of launchctl: logs its argv to $HOME/.stub/launchctl.log.
+mkdir -p "$HOME/.stub"
+echo "$*" >> "$HOME/.stub/launchctl.log"

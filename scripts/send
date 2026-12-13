@@ -1,0 +1,479 @@
+#!/usr/bin/env bash
+# send: the sender. Serves docs/specs/scribe.md -> The sender, The dispatch files, Sync in,
+# Resource lifecycle, A failed turn, docs/specs/dream.md -> The dream turn, Session lifecycle and
+# rotation, and docs/specs/overview.md -> Send and collect, Budgets and the ledger, Locks.
+#   send <project-root> <job> <scribe|dream> [--cc-session <id> --lines <n>]
+#        [--trigger on-demand] [--note <text>] [--continue] [--after-flush]
+# Exit: 0 sent or skipped (each skip writes "skip reason=<r>" to the log). 2 a usage error.
+# --continue sends the next scribe batch: no collect, and never a dream message.
+# --after-flush marks the dream send that a waiter starts after a flush: it never flushes again.
+set -uo pipefail
+SS_SELF_DIR="$(cd "$(dirname "$0")" && pwd)"
+. "$SS_SELF_DIR/lib.sh"
+
+# A schedule entry records the PATH of the install in SS_PATH. Prepend it before any other work:
+# a login shell can lack the directories of ant, jq and git, and path_helper can reorder PATH.
+[ -z "${SS_PATH:-}" ] || PATH="$SS_PATH:$PATH"
+
+# The Stop hook gives send the environment of Claude Code, which can lack a key that a login
+# profile exports. With no key, send runs itself one time in a login shell, with the same
+# arguments, stdin and stdout. SS_LOGIN_ENV stops a second run. The workspace comes with the key.
+# Only a POSIX shell runs the script: fish or csh would parse it wrong and end the send silently.
+ss_login_reexec send-login-env "$0" "$@"
+
+usage() {
+  echo 'usage: send <project-root> <job> <scribe|dream> [--cc-session <id> --lines <n>] [--trigger on-demand] [--note <text>] [--continue] [--after-flush]' >&2
+  exit 2
+}
+
+[ "$#" -ge 3 ] || usage
+S_ROOT=$1 S_JOB=$2 S_PHASE=$3
+shift 3
+case "$S_PHASE" in scribe | dream) ;; *) usage ;; esac
+S_CC='' S_LINES='' S_TRIGGER='' S_NOTE='' S_NOTE_SET=0 S_CONT=0 S_AFTER=0
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --cc-session) [ "$#" -ge 2 ] && _ss_name_ok "$2" || usage; S_CC=$2; shift 2 ;;
+    --lines) [[ "${2:-}" =~ ^[0-9]+$ ]] || usage; S_LINES=$2; shift 2 ;;
+    --trigger) [ "${2:-}" = on-demand ] || usage; S_TRIGGER=on-demand; shift 2 ;;
+    --note) [ "$#" -ge 2 ] || usage; S_NOTE=$(printf '%s' "$2" | tr '\r\n' '  '); S_NOTE_SET=1; shift 2 ;;
+    --continue) S_CONT=1; shift ;;
+    --after-flush) S_AFTER=1; shift ;;
+    *) usage ;;
+  esac
+done
+{ [ -z "$S_CC" ] && [ -z "$S_LINES" ]; } || { [ -n "$S_CC" ] && [ -n "$S_LINES" ]; } || usage
+[ "$S_AFTER" = 0 ] || { [ "$S_PHASE" = dream ] && [ "$S_CONT" = 0 ]; } || usage
+# A --continue send is the next scribe batch, whatever the phase argument.
+[ "$S_CONT" = 0 ] || S_PHASE=scribe
+
+PID=- S_LOCK='' S_TMP='' SID='' STATUS='' STORE='' VAULT='' FP=- MORE=0 N=0 FLUSH=0
+W_CHAIN=() U_KIND=() U_ABS=() U_PATH=() U_OFF=() U_LEN=() U_HASH=() U_MOUNT=() U_FID=() U_COPY=() U_RID=() U_DEL=()
+
+cleanup() {
+  local f
+  if [ -n "$S_TMP" ]; then
+    # Each bundle file of the plan goes: an uploaded one is no longer necessary, and a later
+    # plan makes a new one for an item that this send did not upload.
+    if [ -f "$S_TMP/plan" ]; then
+      while IFS= read -r f <&3; do rm -f "$f"; done 3< <(awk -F'\t' '$1 == "bundle" { print $2 }' "$S_TMP/plan")
+    fi
+    rm -rf "$S_TMP"
+  fi
+  [ -z "$S_LOCK" ] || ss_lock_drop "$S_LOCK"
+}
+trap cleanup EXIT
+
+# skip <reason> [k=v ...]: one log line, then exit 0.
+skip() {
+  local r=$1
+  shift
+  ss_log "$PID" "$S_JOB" skip "reason=$r" "$@"
+  exit 0
+}
+
+# --- Step 1: the job and the sender lock ---
+line=$(ss_job_set "$S_ROOT" | awk -F'\t' -v j="$S_JOB" '($1 "") == (j "") { print; exit }')
+[ -n "$line" ] || skip no-job "root=$S_ROOT"
+PID=$(printf '%s\n' "$line" | cut -f2)
+ROOT=$(printf '%s\n' "$line" | cut -f3)
+JD=$(printf '%s\n' "$line" | cut -f4)
+# A dream trigger can be up to a day apart, so a dream send waits long for the lock, and a skip
+# tells the user. A chained dream (--after-flush) starts in the background, so it waits long also
+# with an on-demand trigger.
+lw=$SS_LOCK_WAIT long=0
+if [ "$S_PHASE" = dream ] && { [ "$S_AFTER" = 1 ] || [ "$S_TRIGGER" != on-demand ]; }; then
+  lw=$SS_DREAM_LOCK_WAIT long=1
+fi
+if ! ss_lock_take "send.$PID.$S_JOB" "$lw"; then
+  [ "$long" = 0 ] || ss_wb_error "$PID" "$S_JOB" "The dream did not start, because a different process held the sender lock for more than $lw s. Run /cc-session-scribe:run $S_JOB dream to start it now."
+  skip sender-lock
+fi
+S_LOCK="send.$PID.$S_JOB"
+S_TMP=$(mktemp -d "${TMPDIR:-/tmp}/ss-send.XXXXXX") || skip tmp-failed
+# With no key, each cloud call fails. A schedule entry runs a login shell, so the usual cause is
+# an export that no login profile holds. The notice line reaches the user at the next Stop.
+if [ -z "${ANTHROPIC_API_KEY:-}" ]; then
+  if [ -n "${SS_LOGIN_RAN:-}" ]; then
+    ss_wb_error "$PID" "$S_JOB" "A login shell found no ANTHROPIC_API_KEY for the send, so it sent nothing. Export the key in a file that every zsh reads, ~/.zshenv or ~/.zprofile, or for bash in ~/.bash_profile or ~/.profile."
+  else
+    ss_wb_error "$PID" "$S_JOB" "ANTHROPIC_API_KEY is empty for the send, and no login shell ran, so it sent nothing. Export the key in a file that every zsh reads, ~/.zshenv or ~/.zprofile, or for bash in ~/.bash_profile or ~/.profile."
+  fi
+  skip no-api-key
+fi
+KEYS=$(ss_fm_json "$JD/agent.md" 2>/dev/null) || skip lead-unreadable
+BUDGET=$(printf '%s' "$KEYS" | jq -r --arg d "$SS_SESSION_BUDGET_USD" '."session-budget-usd" // $d')
+BUDGET=$(ss_usd_to_cents "$BUDGET") || skip bad-session-budget
+SID=$(ss_jobs_get "$PID" "$S_JOB" | cut -f5)
+
+# --- Step 2: the housekeeping ---
+# _monthly_reset: the first send of the month raises the budget of a session at its budget to
+# the current cost plus session-budget-usd. The reset-month column records the month of the
+# check, so a ledger row that a waiter wrote after midnight never skips the reset (C11). It runs
+# before the collect.
+_monthly_reset() {
+  local json cost month
+  [ -n "$SID" ] || return 0
+  month=$(ss_month)
+  [ "$(ss_jobs_get "$PID" "$S_JOB" | cut -f9)" != "$month" ] || return 0
+  json=$(ss_session_json "$SID" 2>/dev/null) || return 0
+  if ss_at_budget "$json"; then
+    cost=$(ss_cost_cents "$json") || return 0
+    ss_ant beta:sessions update --session-id "$SID" --format json \
+      --budget "{type: limit, max_list_cost: {amount: $(ss_cents_amount $((cost + BUDGET))), currency: USD}}" >/dev/null || return 0
+    ss_log "$PID" "$S_JOB" monthly-reset "session=$SID" "budget=$((cost + BUDGET))"
+  fi
+  ss_jobs_set "$PID" "$S_JOB" "reset-month=$month" || ss_log "$PID" "$S_JOB" reset-month-write-failed
+}
+
+ss_dispatch_cleanup "$PID" "$S_JOB"
+_monthly_reset
+
+# --- Step 3: the collect of a schedule entry or a dream ---
+if [ "$S_CONT" = 0 ] && [ -n "$SID" ] && { [ "$S_PHASE" = dream ] || { [ -z "$S_CC" ] && [ -z "$S_TRIGGER" ]; }; }; then
+  ss_collect "$PID" "$S_JOB" "$ROOT" "$SID" >/dev/null || true
+fi
+
+# --- Step 4: the apply lock ---
+tries=0
+max=$(awk -v w="$SS_LOCK_WAIT" -v s="$SS_LOCK_STEP" 'BEGIN { printf "%d", (w / s) + 0.5 }')
+while ss_lock_held "apply.$PID.$S_JOB"; do
+  if [ "$tries" -ge "$max" ]; then
+    ss_lock_drop "$S_LOCK"
+    S_LOCK=''
+    skip apply-lock
+  fi
+  tries=$((tries + 1))
+  sleep "$SS_LOCK_STEP"
+done
+
+# --- Step 5: the checks ---
+row=$(ss_jobs_get "$PID" "$S_JOB") || row=''
+[ "$(printf '%s\n' "$row" | cut -f4)" = applied ] || skip state
+SID=$(printf '%s\n' "$row" | cut -f5)
+json=''
+if [ -n "$SID" ]; then
+  if json=$(ss_session_json "$SID" 2>"$S_TMP/err"); then
+    STATUS=$(ss_session_status "$json")
+  elif grep -q not_found "$S_TMP/err"; then
+    STATUS=terminated json=''
+  else
+    skip retrieve-failed "session=$SID"
+  fi
+fi
+if why=$(ss_budget_stop "$PID" "$S_JOB" "$KEYS" "$json"); then :
+else
+  case $why in session-*) skip "$why" "session=$SID" ;; *) skip "$why" ;; esac
+fi
+
+# --- Step 6: the rotation ---
+# rotate-pending: an apply or a credential command could not end its rotation.
+if [ -n "$SID" ]; then
+  rot=''
+  if [ "$STATUS" = terminated ]; then
+    rot=terminated
+  elif [ "$(printf '%s\n' "$row" | cut -f7)" = 1 ]; then
+    rot=pending
+  else
+    n=$(ss_child_threads "$SID") || skip threads-failed "session=$SID"
+    [ "$n" -lt "$SS_THREAD_ROTATE_AT" ] || rot=threads
+  fi
+  if [ -n "$rot" ]; then
+    rc=0
+    ss_rotate "$PID" "$S_JOB" "$ROOT" "$SID" || rc=$?
+    case $rc in
+      0 | 3) SID='' STATUS='' ;;
+      *) skip rotate-deferred "session=$SID" "cause=$rot" ;;
+    esac
+  fi
+fi
+
+# --- The cloud IDs of a create and of the fingerprint ---
+IDS=$(ss_lock_ids "$PID" "$S_JOB") || skip lock-file
+
+# _store_id: the memory store of the job pair, from the lock file, else by name (D15).
+_store_id() {
+  local s
+  s=$(printf '%s' "$IDS" | jq -r '.memory_store // empty')
+  [ -n "$s" ] || s=$(ss_store_by_name "$PID" "$S_JOB") || return 1
+  [ -n "$s" ] || return 1
+  printf '%s\n' "$s"
+}
+
+# --- Step 7: the plan and the batch ---
+ss_sync_list "$PID" "$S_JOB" "$ROOT" "$KEYS" > "$S_TMP/list" || skip sync-list
+ss_plan_uploads "$PID" "$S_JOB" "$SID" "$S_TMP/list" > "$S_TMP/plan" || ss_log "$PID" "$S_JOB" plan-error
+# The chained dream uploads no transcript part: its lines stay past the manifest end for a scribe.
+[ "$S_AFTER" = 0 ] || { awk -F'\t' '$1 != "transcript"' "$S_TMP/plan" > "$S_TMP/p" && mv "$S_TMP/p" "$S_TMP/plan"; }
+att=0
+[ -z "$SID" ] || att=$(_ss_attached "$PID" "$S_JOB" "$SID" | grep -c .)
+free=$((SS_FILE_RESOURCE_LIMIT - att - SS_RESOURCE_MARGIN))
+[ "$free" -ge 0 ] || free=0
+ss_batch "$S_TMP/plan" "$free" > "$S_TMP/batch" || MORE=1
+while IFS= read -r line <&3; do
+  U_KIND[N]=$(printf '%s\n' "$line" | cut -f1)
+  U_ABS[N]=$(printf '%s\n' "$line" | cut -f2)
+  U_PATH[N]=$(printf '%s\n' "$line" | cut -f3)
+  U_OFF[N]=$(printf '%s\n' "$line" | cut -f4)
+  U_LEN[N]=$(printf '%s\n' "$line" | cut -f5)
+  U_HASH[N]=$(printf '%s\n' "$line" | cut -f6)
+  U_MOUNT[N]=$(printf '%s\n' "$line" | cut -f7)
+  U_DEL[N]=0
+  N=$((N + 1))
+done 3< "$S_TMP/batch"
+
+# The flush (dream -> The flush): a dream send with content that no scribe message carried sends
+# it as a scribe send. The waiter then starts the dream send with --after-flush (no new flush).
+if [ "$S_PHASE" = dream ] && [ "$S_AFTER" = 0 ] && ss_flush_due "$PID" "$S_JOB" "$KEYS" "$S_TMP/batch"; then
+  # The trigger and the note go with the dream, not with the scribe message.
+  FLUSH=1 S_PHASE=scribe W_CHAIN=(--then-dream)
+  [ -z "$S_TRIGGER" ] || W_CHAIN+=(--trigger "$S_TRIGGER")
+  [ "$S_NOTE_SET" = 0 ] || W_CHAIN+=(--note "$S_NOTE")
+  S_TRIGGER='' S_NOTE_SET=0
+fi
+
+# With no item, a scribe send goes out only as the resend of a failed turn. A dream always goes
+# out (C7). With items that do not fit (MORE=1), the waiter forks the next send.
+# _turn_failed: exit 0 when the last turn of the session failed. One events list.
+_turn_failed() {
+  [ -n "$SID" ] && ss_events "$SID" > "$S_TMP/events" 2>/dev/null \
+    && ss_last_turn_failed "$S_TMP/events" "$STATUS"
+}
+# After a failed turn, the message lists again each upload that is still attached: the lead may
+# not have copied it (scribe intent 11). A dream message lists them too, because the release
+# after a good dream turn frees each attached upload, and the lead copies each listed upload in
+# each turn. Only a session with attached uploads costs the check.
+OLD_MOUNTS='' FAILED=''
+if [ "$N" = 0 ]; then
+  why=no-change
+  [ "$MORE" = 0 ] || why=no-slots
+  [ "$S_CONT" = 0 ] || skip "$why"
+  if [ "$S_PHASE" = scribe ]; then
+    _turn_failed || skip "$why" "attached=$att"
+    FAILED=1
+  fi
+fi
+if [ -n "$SID" ] && [ "$att" -gt 0 ]; then
+  [ -n "$FAILED" ] || ! _turn_failed || FAILED=1
+  [ -z "$FAILED" ] || OLD_MOUNTS=$(ss_attached_mounts "$PID" "$S_JOB" "$SID")
+fi
+
+if [ -z "$SID" ]; then
+  LEAD=$(printf '%s' "$IDS" | jq -r '.lead // empty')
+  ENVID=$(printf '%s' "$IDS" | jq -r '.environment // empty')
+  { [ -n "$LEAD" ] && [ -n "$ENVID" ]; } || skip no-lead-id
+  STORE=$(_store_id) || skip no-store
+  if [ "$(printf '%s' "$KEYS" | jq '(.services // []) | length')" -gt 0 ]; then
+    VAULT=$(printf '%s' "$IDS" | jq -r '.vault // empty')
+    [ -n "$VAULT" ] || skip no-vault
+  fi
+fi
+
+# --- Step 8: the store fingerprint of a scribe send with uploads ---
+if [ "$S_PHASE" = scribe ] && [ "$N" -gt 0 ]; then
+  [ -n "$STORE" ] || STORE=$(_store_id) || STORE=''
+  if [ -n "$STORE" ] && f=$(ss_store_fingerprint "$STORE"); then FP=$f
+  else ss_log "$PID" "$S_JOB" fingerprint-failed; fi
+fi
+
+# --- Step 9: upload, then create or attach ---
+_delete_file() {
+  [ "${U_DEL[$1]}" = 0 ] && [ -n "${U_FID[$1]:-}" ] || return 0
+  U_DEL[$1]=1
+  ss_ant files delete --file-id "${U_FID[$1]}" --format json >/dev/null \
+    || ss_log "$PID" "$S_JOB" file-delete-failed "file=${U_FID[$1]}"
+}
+
+# _orphan <i>: an orphan row for a resource of item i that the send could not track. The rotation
+# and the next release delete it. The row has no path, so no plan counts it as uploaded.
+_orphan() {
+  ss_manifest_add "$PID" "$S_JOB" up - "${U_LEN[$1]}" - "${U_FID[$1]:-}" "${U_COPY[$1]:-}" \
+    "${U_RID[$1]}" "$SID" orphan || ss_log "$PID" "$S_JOB" ERROR "orphan line of ${U_RID[$1]} failed"
+}
+
+# _fail <step>: delete each resource that this send attached and each workspace file, write no
+# manifest line, send no message, exit 0.
+_fail() {
+  local j=0
+  ss_log "$PID" "$S_JOB" send-failed "step=$1" "session=${SID:--}"
+  while [ "$j" -lt "$N" ]; do
+    if [ -n "${U_RID[$j]:-}" ] && [ "${U_RID[$j]}" != - ]; then
+      ss_resource_delete "$SID" "${U_RID[$j]}" "${U_COPY[$j]:-}" || {
+        ss_log "$PID" "$S_JOB" resource-delete-failed "resource=${U_RID[$j]}"
+        _orphan "$j"
+      }
+    fi
+    _delete_file "$j"
+    j=$((j + 1))
+  done
+  exit 0
+}
+
+# _upload <i>: the item to the Files API. A transcript part and a text file are redacted first.
+# A transcript and each *.jsonl take the line-local mode, each other text file the block mode.
+_upload() {
+  local i=$1 src="${U_ABS[$1]}" out
+  case "${U_KIND[$i]}" in
+    transcript | text)
+      mkdir -p "$S_TMP/u/$i" || return 1
+      src="$S_TMP/u/$i/${U_PATH[$i]##*/}"
+      if [ "${U_KIND[$i]}" = transcript ]; then
+        # No producer stops early in a pipe: under pipefail, a tail that head cut off fails.
+        tail -c +$((U_OFF[i] + 1)) "${U_ABS[$i]}" > "$S_TMP/u/$i/range" || return 1
+        head -c "${U_LEN[$i]}" "$S_TMP/u/$i/range" | ss_redact lines > "$src" || return 1
+      else
+        case "${U_ABS[$i]}" in
+          *.jsonl) ss_redact lines < "${U_ABS[$i]}" > "$src" || return 1 ;;
+          *) ss_redact < "${U_ABS[$i]}" > "$src" || return 1 ;;
+        esac
+      fi
+      ;;
+  esac
+  out=$(ss_ant files upload --file "$src" --expires-in-seconds "$SS_UPLOAD_EXPIRY_SECS" --format json) || return 1
+  U_FID[i]=$(printf '%s' "$out" | jq -er '.id') || return 1
+  rm -rf "$S_TMP/u/$i"
+}
+
+# _create_body: the session create body (dream -> Session lifecycle and rotation, step 1).
+_create_body() {
+  local j=0
+  printf 'agent: %s\nenvironment_id: %s\ntitle: %s/%s\n' "$LEAD" "$ENVID" "$PID" "$S_JOB"
+  printf 'metadata: {project: %s, job: %s}\n' "$PID" "$S_JOB"
+  printf 'budget: {type: limit, max_list_cost: {amount: %s, currency: USD}}\n' "$(ss_cents_amount "$BUDGET")"
+  [ -z "$VAULT" ] || printf 'vault_ids: [%s]\n' "$VAULT"
+  printf 'resources:\n  - {type: memory_store, memory_store_id: %s, access: read_write}\n' "$STORE"
+  while [ "$j" -lt "$N" ]; do
+    printf '  - {type: file, file_id: %s, mount_path: %s}\n' "${U_FID[$j]}" "$(jq -n --arg m "${U_MOUNT[$j]}" '$m')"
+    j=$((j + 1))
+  done
+}
+
+# _create: create the session, read the ID of each file resource by its mount path.
+_create() {
+  local out j=0 miss=0
+  out=$(_create_body | ss_ant_body beta:sessions create --format json) || _fail create
+  SID=$(printf '%s' "$out" | jq -er '.id // empty') || { SID=''; _fail create; }
+  ss_log "$PID" "$S_JOB" session-create "session=$SID"
+  # With no session-id row, the waiter adds no cost and the next send creates a second session.
+  # So a failed write fails the send: no message goes to the new session. It stays idle. The
+  # framework never archives a session (overview intent 27).
+  if ! ss_jobs_set "$PID" "$S_JOB" "session-id=$SID" last-cost= rotate-fails= rotate-pending= \
+    && ! ss_jobs_set "$PID" "$S_JOB" "session-id=$SID" last-cost= rotate-fails= rotate-pending=; then
+    ss_log "$PID" "$S_JOB" ERROR "write of session-id $SID failed"
+    _ids_from_create "$out"
+    _fail session-id
+  fi
+  _ids_from_create "$out"
+  j=0
+  while [ "$j" -lt "$N" ]; do
+    [ "${U_RID[$j]}" != - ] || miss=1
+    _delete_file "$j"
+    j=$((j + 1))
+  done
+  [ "$miss" = 0 ] || _fail create-resources
+}
+
+# _ids_from_create <create-json>: set U_RID and U_COPY of each item, by its mount path.
+_ids_from_create() {
+  local j=0 line
+  printf '%s' "$1" | jq -r '.resources[]? | select(.type == "file") | [.mount_path, .id, .file_id] | @tsv' > "$S_TMP/res"
+  printf '%s\n' "${U_MOUNT[@]+"${U_MOUNT[@]}"}" | awk -F'\t' -v OFS='\t' -v pre=/mnt/session/uploads '
+    NR == FNR { r[$1] = $2 OFS $3; next }
+    $0 == "" { next }
+    { k = pre $0; if (!(k in r)) k = $0; print ((k in r) ? r[k] : "-" OFS "-") }' "$S_TMP/res" - > "$S_TMP/ids"
+  while IFS= read -r line <&3; do
+    U_RID[j]=$(printf '%s\n' "$line" | cut -f1)
+    U_COPY[j]=$(printf '%s\n' "$line" | cut -f2)
+    j=$((j + 1))
+  done 3< "$S_TMP/ids"
+}
+
+# _attach: add each upload to the session, then delete its workspace file.
+_attach() {
+  local j=0 out
+  while [ "$j" -lt "$N" ]; do
+    out=$(ss_ant beta:sessions:resources add --session-id "$SID" --type file --file-id "${U_FID[$j]}" \
+      --mount-path "${U_MOUNT[$j]}" --format json) || _fail attach
+    out=$(printf '%s' "$out" | jq -r '[.id // "", .file_id // ""] | @tsv') || _fail attach
+    U_RID[j]=$(printf '%s\n' "$out" | cut -f1)
+    U_COPY[j]=$(printf '%s\n' "$out" | cut -f2)
+    [ -n "${U_RID[$j]}" ] || _fail attach
+    _delete_file "$j"
+    j=$((j + 1))
+  done
+}
+
+i=0
+while [ "$i" -lt "$N" ]; do
+  _upload "$i" || _fail upload
+  i=$((i + 1))
+done
+if [ -z "$SID" ]; then _create; else _attach; fi
+
+# --- Step 10: the message ---
+_message() {
+  local j=0 hdays
+  printf 'phase: %s\n' "$S_PHASE"
+  if [ "$S_PHASE" = dream ] && [ "$S_TRIGGER" = on-demand ]; then printf 'trigger: on-demand\n'; fi
+  if [ "$S_NOTE_SET" = 1 ]; then printf 'note: %s\n' "$S_NOTE"; fi
+  printf 'date: %s\ntime: %s\n' "$(ss_date)" "$(ss_hhmm)"
+  printf 'utc-offset: %s\n' "$(ss_utc_offset)"
+  # Only a job with history-days has the line. The key value is valid here: ss_sync_list checked it.
+  hdays=$(printf '%s' "$KEYS" | jq -r '."history-days" // empty | tostring' 2>/dev/null) || hdays=
+  [ -z "$hdays" ] || printf 'history-since: %s\n' "$(ss_date_back "$hdays")"
+  # The checked-out branch of the project root. Empty when HEAD is detached or no repo exists.
+  printf 'branch: %s\n' "$(git -C "$ROOT" symbolic-ref --quiet --short HEAD 2>/dev/null </dev/null || true)"
+  if [ "$N" = 0 ] && [ -z "$OLD_MOUNTS" ]; then printf 'uploads: []\n'; else printf 'uploads:\n'; fi
+  [ -z "$OLD_MOUNTS" ] || printf '%s\n' "$OLD_MOUNTS" | sed 's|^|  - /mnt/session/uploads|'
+  while [ "$j" -lt "$N" ]; do
+    printf '  - /mnt/session/uploads%s\n' "${U_MOUNT[$j]}"
+    j=$((j + 1))
+  done
+  printf '\n'
+  if [ "$S_PHASE" = dream ]; then echo 'Run the dream of this job.'
+  elif [ "$N" -gt 0 ]; then echo 'New files are synced.'
+  else echo 'No new files are synced.'; fi
+  [ -z "$OLD_MOUNTS" ] || echo 'The last turn failed. The uploads of that turn are listed again.'
+
+}
+# A failed flush message sends no dream on top of the unsent content: the dream would not see it.
+_msg_fail() {
+  [ "$FLUSH" = 0 ] || ss_log "$PID" "$S_JOB" dream-skipped reason=flush-failed "session=${SID:--}"
+  _fail message
+}
+ev=$(_message | jq -Rsc '{type: "user.message", content: [{type: "text", text: .}]}') || _msg_fail
+ss_ant beta:sessions:events send --session-id "$SID" --event "$ev" --format json >/dev/null || _msg_fail
+
+# --- Step 11: the manifest ---
+# A line that does not write after one retry becomes an orphan row, so that a rotation still
+# deletes its resource.
+_manifest_up() {
+  ss_manifest_add "$PID" "$S_JOB" up "${U_PATH[$1]}" "${U_LEN[$1]}" "${U_HASH[$1]}" "${U_FID[$1]}" \
+    "${U_COPY[$1]}" "${U_RID[$1]}" "$SID" attached "${U_MOUNT[$1]}"
+}
+i=0
+while [ "$i" -lt "$N" ]; do
+  _manifest_up "$i" || _manifest_up "$i" || {
+    ss_log "$PID" "$S_JOB" ERROR "manifest line of ${U_PATH[$i]} failed"
+    _orphan "$i"
+  }
+  i=$((i + 1))
+done
+
+# The orphan rows of a different session: no release of the current session reaches them.
+ss_release_orphans "$PID" "$S_JOB" "$SID"
+
+# --- Step 12: the dispatch file of the triggering session ---
+if [ -n "$S_CC" ]; then
+  printf '%s\n' "$S_LINES" | ss_atomic_write "$SS_STATE_DIR/$PID/$S_JOB/dispatch/$S_CC" \
+    || ss_log "$PID" "$S_JOB" dispatch-write-failed "cc-session=$S_CC"
+fi
+[ "$FLUSH" = 0 ] || ss_log "$PID" "$S_JOB" flush "cc-sessions=$(ss_dispatch_reset "$PID" "$S_JOB")" \
+  "uploads=$N" "session=$SID"
+
+# --- Step 13: the waiter ---
+ss_log "$PID" "$S_JOB" sent "phase=$S_PHASE" "uploads=$N" "session=$SID" "more=$MORE"
+"${SS_WAIT_CMD:-$SS_PLUGIN_ROOT/scripts/wait}" "$PID" "$ROOT" "$S_JOB" "$SID" "$S_PHASE" "$FP" "$MORE" \
+  ${W_CHAIN[@]+"${W_CHAIN[@]}"} \
+  </dev/null >/dev/null 2>&1 &
+exit 0

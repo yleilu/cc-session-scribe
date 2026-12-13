@@ -1,0 +1,4 @@
+{"content":[{"text":"phase: dream\ndate: 2026-11-29\ntime: 05:20\nuploads: []\n\nRun the dream of this job.\n","type":"text"}],"id":"sevt_01TEST211","processed_at":"2026-11-28T21:20:00.100000Z","type":"user.message"}
+{"id":"sevt_01TEST212","processed_at":"2026-11-28T21:20:00.200000Z","type":"session.status_running"}
+{"evaluated_permission":"ask","evaluation":{"type":"always_ask"},"id":"sevt_01TEST213","input":{"command":"ls"},"name":"bash","processed_at":"2026-11-28T21:20:02.300000Z","type":"agent.tool_use"}
+{"id":"sevt_01TEST214","processed_at":"2026-11-28T21:20:02.400000Z","stop_details":null,"stop_reason":{"event_ids":["sevt_01TEST213"],"type":"requires_action"},"type":"session.status_idle"}
